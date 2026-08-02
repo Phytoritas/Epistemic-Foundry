@@ -5,61 +5,62 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "evaluator_bundle_id": {
+    "evaluator_id": {
       "type": "string",
       "minLength": 1
     },
-    "version": {
+    "evaluator_version": {
       "type": "string",
       "minLength": 1
     },
-    "evaluator_artifact_ids": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
-      "minItems": 1
+    "code_artifact_id": {
+      "type": "string",
+      "minLength": 1
     },
-    "metric_ids": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
-      "minItems": 1
+    "code_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "metric_contract_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "environment_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "dependency_lock_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "data_contract_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "policy_bundle_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "qualification_report_id": {
+      "type": "string",
+      "minLength": 1
     },
     "holdout_manifest_id": {
       "type": "string",
       "minLength": 1
     },
-    "environment_manifest_id": {
+    "sealed_at": {
       "type": "string",
-      "minLength": 1
+      "format": "date-time"
     },
-    "policy_bundle_id": {
-      "type": "string",
-      "minLength": 1
+    "immutable": {
+      "const": true
     },
-    "metamorphic_test_ids": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      }
+    "candidate_access": {
+      "const": false
     },
-    "challenge_set_ids": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      }
-    },
-    "readable_by_candidates": {
-      "type": "boolean"
-    },
-    "mutable_during_run": {
-      "type": "boolean"
+    "mutation_allowed_for_current_run": {
+      "const": false
     },
     "bundle_hash": {
       "type": "string",
@@ -68,18 +69,22 @@
     }
   },
   "required": [
-    "evaluator_bundle_id",
-    "version",
-    "evaluator_artifact_ids",
-    "metric_ids",
+    "evaluator_id",
+    "evaluator_version",
+    "code_artifact_id",
+    "code_hash",
+    "metric_contract_hash",
+    "environment_digest",
+    "dependency_lock_hash",
+    "data_contract_hash",
+    "policy_bundle_hash",
+    "qualification_report_id",
     "holdout_manifest_id",
-    "environment_manifest_id",
-    "policy_bundle_id",
-    "metamorphic_test_ids",
-    "challenge_set_ids",
-    "readable_by_candidates",
-    "mutable_during_run",
+    "sealed_at",
+    "immutable",
+    "candidate_access",
+    "mutation_allowed_for_current_run",
     "bundle_hash"
   ],
-  "description": "평가 코드·메트릭·데이터 분할·환경·정책을 content-addressed 불변 묶음으로 봉인한다."
+  "description": "Evaluation code, metrics, data contract, environment, policy, qualification, and holdout are sealed as an immutable content-addressed bundle. A change requires a new evaluator ID/version and a future run."
 }

@@ -5,47 +5,91 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "holdout_manifest_id": {
+    "holdout_id": {
       "type": "string",
       "minLength": 1
     },
-    "dataset_or_fixture_ids": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
-      "minItems": 1
+    "evaluator_id": {
+      "type": "string",
+      "minLength": 1
     },
     "split_strategy": {
       "type": "string",
       "minLength": 1
     },
-    "selection_cutoff": {
-      "type": "string",
-      "minLength": 1
-    },
-    "access_principal_ids": {
+    "public_partition_refs": {
       "type": "array",
       "items": {
         "type": "string",
         "minLength": 1
-      }
+      },
+      "uniqueItems": true
+    },
+    "hidden_partition_handles": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "description": "Opaque handles only; hidden content must not appear in ordinary artifacts, results, or logs."
+    },
+    "ood_partition_handles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "adversarial_partition_handles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "content_hashes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      },
+      "uniqueItems": true
+    },
+    "acl_policy_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
     },
     "candidate_access": {
-      "enum": [
-        "NONE",
-        "METADATA_ONLY",
-        "AGGREGATE_ONLY"
-      ]
+      "const": false
     },
-    "unblinding_policy": {
+    "mutation_model_access": {
+      "const": false
+    },
+    "prompt_access": {
+      "const": false
+    },
+    "backend_access": {
+      "const": false
+    },
+    "log_redaction_policy": {
       "type": "string",
       "minLength": 1
     },
-    "rotation_policy": {
+    "cache_isolation_policy": {
       "type": "string",
       "minLength": 1
+    },
+    "unblinding_approval_required": {
+      "const": true
+    },
+    "sealed_at": {
+      "type": "string",
+      "format": "date-time"
     },
     "manifest_hash": {
       "type": "string",
@@ -54,15 +98,24 @@
     }
   },
   "required": [
-    "holdout_manifest_id",
-    "dataset_or_fixture_ids",
+    "holdout_id",
+    "evaluator_id",
     "split_strategy",
-    "selection_cutoff",
-    "access_principal_ids",
+    "public_partition_refs",
+    "hidden_partition_handles",
+    "ood_partition_handles",
+    "adversarial_partition_handles",
+    "content_hashes",
+    "acl_policy_hash",
     "candidate_access",
-    "unblinding_policy",
-    "rotation_policy",
+    "mutation_model_access",
+    "prompt_access",
+    "backend_access",
+    "log_redaction_policy",
+    "cache_isolation_policy",
+    "unblinding_approval_required",
+    "sealed_at",
     "manifest_hash"
   ],
-  "description": "숨은 검증 데이터·challenge split·접근권한·봉인 해시를 정의한다."
+  "description": "Sealed public, hidden, OOD, and adversarial partitions with a fail-closed evaluator firewall."
 }
