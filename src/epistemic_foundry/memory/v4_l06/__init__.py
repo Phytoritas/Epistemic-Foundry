@@ -24,6 +24,7 @@ from .gate import (
     verify_deletion_execution,
     verify_plan_hash,
 )
+from .runtime import preflight_forget_plan
 
 __all__ = [
     "FINDING_CODES",
@@ -35,6 +36,7 @@ __all__ = [
     "audit_retention_sweep",
     "hold_placement_hash",
     "place_legal_hold",
+    "preflight_forget_plan",
     "release_legal_hold",
     "require_clean_sweep",
     "require_forget_permitted",

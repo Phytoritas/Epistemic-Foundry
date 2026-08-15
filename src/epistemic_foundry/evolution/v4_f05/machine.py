@@ -38,6 +38,8 @@ from typing import Any, Final
 
 import yaml
 
+from ...contracts import ContractViolation, validate_artifact
+from ...domain.hashing import hash_excluding
 from ...evolution_chamber.checkpoint import (
     ADVERSE_STOPS,
     ORDERLY_STOPS,
@@ -298,31 +300,42 @@ def evaluate_run(
     stopped_adversely = False
     if stop_certificate is not None:
         record = _mapping(stop_certificate, "EvolutionStopCertificate")
-        reason = _text(record.get("stop_reason"), "stop_reason")
-        if reason not in stop_reasons():
-            certificate_findings["unknown_stop_reason"] = reason
-        stopped_adversely = reason in ADVERSE_STOPS
-        if not record.get("conditions_observed"):
-            certificate_findings["no_conditions_observed"] = True
-        if record.get("partial_results_visible") is not True:
-            certificate_findings["partial_work_hidden"] = True
-        certified_checkpoint = str(record.get("checkpoint_id") or "").strip()
-        if not certified_checkpoint:
-            certificate_findings["no_checkpoint"] = True
-        elif returns and certified_checkpoint not in {
-            entry["checkpoint_id"] for entry in returns
-        }:
-            # The certificate names a resume point this run never committed, so
-            # resuming from it would restore a state the run never reached.
-            certificate_findings["uncommitted_checkpoint"] = certified_checkpoint
-        # A stop that leaves work behind must say so; an empty unresolved set
-        # alongside a mid-search stop reason would hide the remaining map.
-        unresolved = record.get("unresolved_candidates") or []
-        unassessed = record.get("unassessed_niches") or []
-        certificate_findings["preserved_work"] = {
-            "unassessed_niches": len(unassessed),
-            "unresolved_candidates": len(unresolved),
-        }
+        try:
+            validate_artifact("evolution-stop-certificate", record)
+            derived_certificate_hash = hash_excluding(record, "certificate_hash")
+            if record["certificate_hash"] != derived_certificate_hash:
+                certificate_findings["certificate_hash_mismatch"] = {
+                    "declared": record["certificate_hash"],
+                    "derived": derived_certificate_hash,
+                }
+        except ContractViolation as error:
+            certificate_findings["schema_errors"] = list(error.errors)
+        else:
+            reason = _text(record.get("stop_reason"), "stop_reason")
+            if reason not in stop_reasons():
+                certificate_findings["unknown_stop_reason"] = reason
+            stopped_adversely = reason in ADVERSE_STOPS
+            if not record.get("conditions_observed"):
+                certificate_findings["no_conditions_observed"] = True
+            if record.get("partial_results_visible") is not True:
+                certificate_findings["partial_work_hidden"] = True
+            certified_checkpoint = str(record.get("checkpoint_id") or "").strip()
+            if not certified_checkpoint:
+                certificate_findings["no_checkpoint"] = True
+            elif certified_checkpoint not in {
+                entry["checkpoint_id"] for entry in returns
+            }:
+                # The certificate names a resume point this run never committed, so
+                # resuming from it would restore a state the run never reached.
+                certificate_findings["uncommitted_checkpoint"] = certified_checkpoint
+            # A stop that leaves work behind must say so; an empty unresolved set
+            # alongside a mid-search stop reason would hide the remaining map.
+            unresolved = record.get("unresolved_candidates") or []
+            unassessed = record.get("unassessed_niches") or []
+            certificate_findings["preserved_work"] = {
+                "unassessed_niches": len(unassessed),
+                "unresolved_candidates": len(unresolved),
+            }
 
     report: dict[str, Any] = {
         "counts": {

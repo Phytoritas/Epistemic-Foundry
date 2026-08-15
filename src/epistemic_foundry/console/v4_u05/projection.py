@@ -366,6 +366,24 @@ def project_pareto_front(
                 "fitness_vector_count": len(fitness_vector_ids),
             },
         )
+    if len(set(candidate_ids)) != len(candidate_ids):
+        _fail(
+            "FRONT_PAIRING_INCOMPLETE",
+            "the front does not pair every candidate with one fitness vector",
+            {
+                "candidate_count": len(candidate_ids),
+                "fitness_vector_count": len(fitness_vector_ids),
+            },
+        )
+    if len(set(fitness_vector_ids)) != len(fitness_vector_ids):
+        _fail(
+            "FRONT_PAIRING_INCOMPLETE",
+            "the front does not pair every candidate with one fitness vector",
+            {
+                "candidate_count": len(candidate_ids),
+                "fitness_vector_count": len(fitness_vector_ids),
+            },
+        )
     objective_dimensions = [str(value) for value in record["objective_dimensions"]]
     reference_point = list(record["reference_point"])
     if len(reference_point) != len(objective_dimensions):
@@ -569,6 +587,12 @@ def project_challenge_board(
                 {"errors": list(error.errors), "position": position},
             )
         genome_id = str(genome["challenge_genome_id"])
+        if genome_id in genome_ids:
+            _fail(
+                "INPUT_INVALID",
+                f"challenge genome at position {position} repeats an earlier id",
+                {"challenge_genome_id": genome_id, "position": position},
+            )
         genome_ids.add(genome_id)
         projected_genomes.append(
             {
@@ -587,6 +611,7 @@ def project_challenge_board(
     severities = challenge_severity_vocabulary()
     by_outcome: dict[str, list[str]] = {outcome: [] for outcome in outcomes}
     by_severity: dict[str, list[str]] = {severity: [] for severity in severities}
+    result_ids: set[str] = set()
     projected_results: list[dict[str, Any]] = []
     for position, candidate in enumerate(result_rows):
         result = _require_mapping(candidate, f"results[{position}]")
@@ -613,6 +638,13 @@ def project_challenge_board(
                 {"challenge_genome_id": genome_id, "position": position},
             )
         result_id = str(result["challenge_result_id"])
+        if result_id in result_ids:
+            _fail(
+                "INPUT_INVALID",
+                f"challenge result at position {position} repeats an earlier id",
+                {"challenge_result_id": result_id, "position": position},
+            )
+        result_ids.add(result_id)
         outcome = str(result[outcome_field])
         severity = str(result["severity"])
         by_outcome[outcome].append(result_id)

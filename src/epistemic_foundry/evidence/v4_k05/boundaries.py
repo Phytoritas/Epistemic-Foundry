@@ -240,6 +240,30 @@ def _require_text(value: object, label: str) -> str:
     return text
 
 
+def _require_text_sequence(
+    value: object, label: str, *, allow_empty_items: bool = False
+) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
+        value, Sequence
+    ):
+        _fail(
+            "INPUT_INVALID",
+            f"{label} must be a sequence of strings",
+            {"label": label, "submitted_type": type(value).__name__},
+        )
+    items: list[str] = []
+    for position, item in enumerate(value):  # type: ignore[union-attr]
+        if not isinstance(item, str) or (not allow_empty_items and not item.strip()):
+            requirement = "a string" if allow_empty_items else "a non-empty string"
+            _fail(
+                "INPUT_INVALID",
+                f"{label}[{position}] must be {requirement}",
+                {"label": label, "position": position},
+            )
+        items.append(item if allow_empty_items else item.strip())
+    return tuple(items)
+
+
 def _digest_body(payload: Any) -> str:
     """The hex body of a canonical digest, used to derive content-bound ids."""
     return sha256_of_payload(payload)[len(SHA256_PREFIX) :]
@@ -1093,10 +1117,7 @@ def assess_novelty_within_boundary(
         )
 
     dimensions = sorted(
-        {
-            _require_text(value, f"novelty_dimensions[{position}]")
-            for position, value in enumerate(novelty_dimensions)
-        }
+        set(_require_text_sequence(novelty_dimensions, "novelty_dimensions"))
     )
     declared_dimensions = novelty_dimension_vocabulary()
     undeclared = sorted(set(dimensions) - set(declared_dimensions))
@@ -1108,10 +1129,7 @@ def assess_novelty_within_boundary(
         )
 
     refs = sorted(
-        {
-            _require_text(value, f"closest_prior_art_refs[{position}]")
-            for position, value in enumerate(closest_prior_art_refs)
-        }
+        set(_require_text_sequence(closest_prior_art_refs, "closest_prior_art_refs"))
     )
     outside = sorted(set(refs) - set(in_scope) - set(excluded))
     if outside:
@@ -1128,11 +1146,18 @@ def assess_novelty_within_boundary(
             {"as_of_date": record.get("as_of_date"), "document_ids": late},
         )
 
+    features = list(
+        _require_text_sequence(distinguishing_features, "distinguishing_features")
+    )
     unsearched = [str(value) for value in record.get("unsearched_sources") or []]
-    if refs:
+    if refs and not features:
         status_position = PRIOR_ART_FOUND_POSITION
-    elif unsearched:
+    elif refs and unsearched:
+        status_position = SEARCH_BOUNDED_POSITION
+    elif refs:
         status_position = CORPUS_BOUNDED_POSITION
+    elif unsearched:
+        status_position = SEARCH_BOUNDED_POSITION
     else:
         status_position = SEARCH_BOUNDED_POSITION
     # Both the field names and their vocabularies come from the schema: one of
@@ -1150,12 +1175,11 @@ def assess_novelty_within_boundary(
         "assessor_ref": _require_text(assessor_ref, "assessor_ref"),
         "closest_prior_art_refs": refs,
         "corpus_snapshot_hash": str(record["corpus_snapshot_hash"]),
-        "distinguishing_features": [
-            _require_text(value, f"distinguishing_features[{position}]")
-            for position, value in enumerate(distinguishing_features)
-        ],
+        "distinguishing_features": features,
         "limitations": [
-            *(str(value) for value in limitations),
+            *_require_text_sequence(
+                limitations, "limitations", allow_empty_items=True
+            ),
             f"assessed only against corpus snapshot {record['snapshot_id']} "
             f"on or before {record['as_of_date']}",
         ],

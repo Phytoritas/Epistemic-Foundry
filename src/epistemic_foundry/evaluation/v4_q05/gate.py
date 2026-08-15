@@ -71,7 +71,10 @@ from ...statistics.search_record import (
     missing_statistical_artifacts,
     search_permits_promotion,
 )
-from ...statistics.selective import permits_promotion_without_replication
+from ...statistics.selective import (
+    build_selective_inference_report,
+    permits_promotion_without_replication,
+)
 from ...verifier_firewall.firewall import (
     CANDIDATE_GENERATING_ROLES,
     EvaluatorDrift,
@@ -137,9 +140,9 @@ FINDING_CODES: dict[str, str] = {
         "selection is refused"
     ),
     "SELECTIVE_ACCOUNTING_MISBOUND": (
-        "the statistical record's selective-inference verdict does not match the "
-        "report it claims to summarize, so its recommendation was copied from a "
-        "different accounting"
+        "the selective-inference report is not internally hash/verdict consistent, "
+        "or the statistical record's verdict does not match the report it claims "
+        "to summarize, so the selective accounting is untrustworthy"
     ),
     "SELECTION_NOT_STATISTICALLY_CLEARED": (
         "the selective-inference verdict does not permit advancement — the "
@@ -149,6 +152,7 @@ FINDING_CODES: dict[str, str] = {
 
 #: Canonical schema this gate reads a vocabulary out of rather than restating.
 FITNESS_KIND = "fitness-vector"
+SELECTIVE_REPORT_KIND = "selective-inference-report"
 
 #: Fitness-vector fields the gate reads.  These are property names, not wire
 #: values, so they are named here and verified against the schema at use.
@@ -162,6 +166,7 @@ CANDIDATE_FIELD = "candidate_id"
 RECOMMENDATION_FIELD = "promotion_recommendation"
 RISK_FIELD = "winner_curse_risk"
 RECORD_HASH_FIELD = "record_hash"
+REPORT_HASH_FIELD = "report_hash"
 
 #: The gate's own decision vocabulary.  Neither token is a canonical schema enum
 #: value (verified by the wire-literal discipline suite), so they are the gate's
@@ -240,6 +245,94 @@ def _vocab() -> dict[str, str]:
 def hard_gate_pass_token() -> str:
     """The canonical passing hard-gate status, read from the fitness schema."""
     return _vocab()["gate_pass"]
+
+
+@lru_cache(maxsize=1)
+def _selective_verdict_pairs() -> frozenset[tuple[str, str]]:
+    """Risk/recommendation pairs emitted by the owning deterministic builder.
+
+    Q05 must not copy the canonical enum vocabulary or independently restate the
+    builder's branch table.  These witnesses execute every current branch of
+    ``build_selective_inference_report``, including both outcomes of the one branch
+    that depends on replication.  The report does not persist the inputs needed to
+    decide which risk applies, but once a risk is declared its recommendation must
+    be one of the pairs the owner can actually emit.
+    """
+    witnesses = (
+        (1, 1),
+        (1, 0),
+        (100, 0),
+        (100, 1),
+        (0, 0),
+    )
+    pairs: set[tuple[str, str]] = set()
+    for candidates_considered, replication_count in witnesses:
+        report = build_selective_inference_report(
+            candidate_id=GATE_NAME,
+            selection_mechanism=GATE_NAME,
+            selection_events=[GATE_NAME],
+            naive_estimate=1.0,
+            bias_corrected_estimate=0.5,
+            correction_method=GATE_NAME,
+            uncertainty_interval=[0.0, 1.0],
+            candidates_considered=candidates_considered,
+            replication_count=replication_count,
+            report_id=GATE_ID_PREFIX,
+        )
+        pairs.add((str(report[RISK_FIELD]), str(report[RECOMMENDATION_FIELD])))
+    return frozenset(pairs)
+
+
+def _resolve_selective_report(value: object) -> dict[str, Any]:
+    """Validate one canonical, self-consistent selective-inference report.
+
+    Schema validity is the first substantive check.  The self-hash then proves
+    that the presented bytes have not merely drifted since they were sealed, and
+    the owner-derived pair table prevents a recommendation its builder could not
+    emit for the declared risk.  Neither check proves which hidden selection
+    inputs originally produced that risk; that requires provenance the current
+    report contract does not carry.
+    """
+    document = _require_mapping(value, "selective_report")
+    try:
+        validate_artifact(SELECTIVE_REPORT_KIND, document)
+    except ContractViolation as error:
+        _fail(
+            "INPUT_INVALID",
+            "the selective-inference report does not satisfy its canonical schema",
+            {"schema_errors": list(error.errors)},
+        )
+
+    stored_hash = document.get(REPORT_HASH_FIELD)
+    recomputed_hash = hash_excluding(document, REPORT_HASH_FIELD)
+    if stored_hash != recomputed_hash:
+        _fail(
+            "SELECTIVE_ACCOUNTING_MISBOUND",
+            "the selective-inference report does not re-derive its own hash",
+            {"recorded": stored_hash, "recomputed": recomputed_hash},
+        )
+
+    verdict = (
+        str(document.get(RISK_FIELD)),
+        str(document.get(RECOMMENDATION_FIELD)),
+    )
+    allowed_pairs = _selective_verdict_pairs()
+    if verdict not in allowed_pairs:
+        _fail(
+            "SELECTIVE_ACCOUNTING_MISBOUND",
+            "the recommendation is not one the owning builder can emit for the "
+            "declared winner's-curse risk",
+            {
+                RISK_FIELD: verdict[0],
+                RECOMMENDATION_FIELD: verdict[1],
+                "allowed_recommendations": sorted(
+                    recommendation
+                    for risk, recommendation in allowed_pairs
+                    if risk == verdict[0]
+                ),
+            },
+        )
+    return document
 
 
 @dataclass(frozen=True)
@@ -415,16 +508,21 @@ def _guard_statistics_integrity(
     if not complete:
         return
     stored = record.get(RECORD_HASH_FIELD)
-    if isinstance(stored, str) and stored:
-        recomputed = sha256_of_payload(
-            {key: value for key, value in record.items() if key != RECORD_HASH_FIELD}
+    if not isinstance(stored, str) or not stored:
+        _fail(
+            "SEARCH_RECORD_CONTRACT_VIOLATED",
+            "the complete statistical record carries no sealed record hash",
+            {"record_hash": stored},
         )
-        if recomputed != stored:
-            _fail(
-                "SEARCH_RECORD_CONTRACT_VIOLATED",
-                "the statistical record does not re-derive its own hash",
-                {"recorded": stored, "recomputed": recomputed},
-            )
+    recomputed = sha256_of_payload(
+        {key: value for key, value in record.items() if key != RECORD_HASH_FIELD}
+    )
+    if recomputed != stored:
+        _fail(
+            "SEARCH_RECORD_CONTRACT_VIOLATED",
+            "the statistical record does not re-derive its own hash",
+            {"recorded": stored, "recomputed": recomputed},
+        )
     record_recommendation = str(record.get(RECOMMENDATION_FIELD))
     report_recommendation = str(selective_report.get(RECOMMENDATION_FIELD))
     record_risk = str(record.get(RISK_FIELD))
@@ -523,6 +621,7 @@ def derive_selective_admissibility(
     whether it admits or refuses, so every decision over well-formed inputs is
     auditable and re-derivable.
     """
+    report = _resolve_selective_report(selective_report)
     stamp = _require_text(created_at, "created_at")
     expected = _require_text(candidate_id, CANDIDATE_FIELD)
     principal = _require_text(requesting_principal_id, "requesting_principal_id")
@@ -531,7 +630,6 @@ def derive_selective_admissibility(
     fitness = _resolve_fitness(fitness_vector, expected_candidate_id=expected)
 
     record = _require_mapping(search_statistics, "search_statistics")
-    report = _require_mapping(selective_report, "selective_report")
     for field, source in ((CANDIDATE_FIELD, record), (CANDIDATE_FIELD, report)):
         if str(source.get(field)) != expected:
             _fail(

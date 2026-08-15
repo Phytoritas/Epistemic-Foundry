@@ -410,7 +410,14 @@ def _resolve_validation(
             "the validation receipt describes a different candidate",
             {"expected": expected, "found": record.get(CANDIDATE_FIELD)},
         )
-    advanced = bool(record.get(ADVANCED_FIELD))
+    advanced_value = record.get(ADVANCED_FIELD)
+    if type(advanced_value) is not bool:
+        _fail(
+            "VALIDATION_RECEIPT_TAMPERED",
+            "the validation receipt carries no boolean advancement verdict",
+            {ADVANCED_FIELD: advanced_value},
+        )
+    advanced = advanced_value is True
     ceiling = _require_text(
         record.get(REPLICATION_CEILING_FIELD), REPLICATION_CEILING_FIELD
     )

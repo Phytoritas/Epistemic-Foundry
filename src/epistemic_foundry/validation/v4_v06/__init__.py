@@ -29,6 +29,7 @@ from .gate import (
     integration_grants_promotion,
     integration_hash_matches,
 )
+from .runtime import derive_experiment_replication_path
 
 __all__ = [
     "CONCERN_PARLIAMENT",
@@ -40,6 +41,7 @@ __all__ = [
     "GATE_NAME",
     "INTEGRATE",
     "REFUSE",
+    "derive_experiment_replication_path",
     "derive_experiment_replication_integration",
     "evaluate_experiment_replication_integration",
     "integration_grants_promotion",

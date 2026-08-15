@@ -537,6 +537,7 @@ def require_current_revision(
     revision: Mapping[str, Any],
     serving_generation: int,
     derived_records: Sequence[Mapping[str, Any]] = (),
+    cascade_id: str | None = None,
 ) -> dict[str, Any]:
     """Refuse to serve a map built for a different generation.
 
@@ -549,6 +550,7 @@ def require_current_revision(
         revision=revision,
         serving_generation=serving_generation,
         derived_records=derived_records,
+        cascade_id=cascade_id,
     )
     if not cascade["is_current"]:
         _fail(
@@ -663,9 +665,20 @@ def audit_promotion_request(
                 f"citation {position} names a schema but no artifact",
                 {"given": citation, "position": position},
             )
+        artifact_id = citation["artifact_id"]
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            _fail(
+                "INPUT_INVALID",
+                f"citation {position} must name a non-empty artifact id",
+                {
+                    "artifact_id": artifact_id,
+                    "position": position,
+                    "value_type": type(artifact_id).__name__,
+                },
+            )
         if schema in authority_schemas:
             authority_citations.append(
-                {"artifact_id": str(citation["artifact_id"]), "schema": schema}
+                {"artifact_id": artifact_id, "schema": schema}
             )
 
     cited_ranking_figures = sorted(

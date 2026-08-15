@@ -29,6 +29,7 @@ from .governance_gate import (
     integrate_evolution_security_gate,
     refuse_reward_hacking,
 )
+from .runtime import derive_evolution_security_path
 
 __all__ = [
     "CONCERN_EVALUATOR_UPDATE",
@@ -45,6 +46,7 @@ __all__ = [
     "REWARD_RECEIPT_PREFIX",
     "ROUTING_KIND",
     "GovernanceGateError",
+    "derive_evolution_security_path",
     "govern_evaluator_update",
     "integrate_evolution_security_gate",
     "refuse_reward_hacking",

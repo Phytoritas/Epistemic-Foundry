@@ -35,7 +35,11 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
-from ...contracts import default_registry
+from ...budgets.envelope import (
+    BOUNDING_ENFORCEMENT,
+    LIMIT_DIMENSIONS,
+)
+from ...contracts import default_registry, validate_artifact
 from ...evolution_chamber.reconciliation import (
     STAGES,
     TERMINAL_DISPOSITIONS,
@@ -78,8 +82,12 @@ EXACT_RELEASE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.\-]+)?$")
 #: Fields the S05 execution qualification must carry for this binding to mean
 #: anything.  They are read from the record rather than recomputed here.
 EXECUTION_FIELDS: tuple[str, ...] = (
+    "budget_enforcement",
+    "budget_hash",
+    "budget_id",
     "effect_receipt_channel_id",
     "evaluator_bundle_hash",
+    "hard_limits",
     "qualification_hash",
     "sandbox_profile",
 )
@@ -152,6 +160,7 @@ def assert_backend_pinned(manifest: Mapping[str, Any]) -> dict[str, Any]:
     provenance.
     """
     value = dict(require_mapping(manifest, "backend manifest"))
+    validate_artifact("shinka-backend-manifest", value)
     assert_hash_rederives(value, "manifest_hash", "backend manifest")
     _require_pinned(value.get("source_revision"), value.get("package_version"))
     return value
@@ -222,6 +231,68 @@ def qualify_backend_adapter(
     execution_hash = assert_hash_rederives(
         execution, "qualification_hash", "execution_qualification"
     )
+    budget_id = require_identifier(execution["budget_id"], "budget_id")
+    budget_hash = require_identifier(execution["budget_hash"], "budget_hash")
+    if (
+        execution["budget_hash"] != budget_hash
+        or CONTENT_DIGEST.fullmatch(budget_hash) is None
+    ):
+        _fail(
+            "EXECUTION_PROFILE_UNBOUND",
+            "the execution qualification does not name a canonical budget digest",
+            {"budget_hash": execution["budget_hash"]},
+        )
+    budget_enforcement = require_identifier(
+        execution["budget_enforcement"], "budget_enforcement"
+    )
+    if (
+        execution["budget_enforcement"] != budget_enforcement
+        or budget_enforcement not in BOUNDING_ENFORCEMENT
+    ):
+        _fail(
+            "EXECUTION_PROFILE_UNBOUND",
+            "the execution qualification is not governed by a bounding budget",
+            {
+                "budget_enforcement": execution["budget_enforcement"],
+                "bounding_enforcement": sorted(BOUNDING_ENFORCEMENT),
+            },
+        )
+    hard_limits = dict(require_mapping(execution["hard_limits"], "hard_limits"))
+    missing_dimensions = [
+        dimension for dimension in LIMIT_DIMENSIONS if dimension not in hard_limits
+    ]
+    unexpected_dimensions = [
+        str(dimension)
+        for dimension in hard_limits
+        if dimension not in LIMIT_DIMENSIONS
+    ]
+    if missing_dimensions or unexpected_dimensions:
+        _fail(
+            "EXECUTION_PROFILE_UNBOUND",
+            "the execution qualification does not bind every canonical hard limit",
+            {
+                "missing_dimensions": missing_dimensions,
+                "unexpected_dimensions": sorted(unexpected_dimensions),
+            },
+        )
+    normalized_limits = {
+        dimension: hard_limits[dimension] for dimension in LIMIT_DIMENSIONS
+    }
+    for dimension, limit in normalized_limits.items():
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+        ):
+            _fail(
+                "INPUT_INVALID",
+                f"hard_limits[{dimension}] must be null or a non-negative integer",
+                {"dimension": dimension, "value": limit},
+            )
+    if all(normalized_limits[dimension] is None for dimension in LIMIT_DIMENSIONS):
+        _fail(
+            "EXECUTION_PROFILE_UNBOUND",
+            "the execution qualification binds no effective hard limit",
+            {"hard_limits": normalized_limits},
+        )
     profile = require_identifier(execution["sandbox_profile"], "sandbox_profile")
     declared_classes = sandbox_classes()
     if profile not in declared_classes:
@@ -258,6 +329,9 @@ def qualify_backend_adapter(
         {
             "backend_manifest_id": qualification["backend_manifest_id"],
             "binding_id": require_identifier(binding_id, "binding_id"),
+            "budget_enforcement": budget_enforcement,
+            "budget_hash": budget_hash,
+            "budget_id": budget_id,
             "effect_receipt_channel_id": require_identifier(
                 execution["effect_receipt_channel_id"], "effect_receipt_channel_id"
             ),
@@ -299,10 +373,22 @@ def _reconciliation_input(
                 "unknown_stages": unknown,
             },
         )
-    return {
+    normalized = {
         str(stage): list(require_identifiers(values, f"candidate_identities[{stage}]"))
         for stage, values in sorted(supplied.items())
     }
+    for stage, identities in normalized.items():
+        if len(identities) != len(set(identities)):
+            seen: set[str] = set()
+            for identity in identities:
+                if identity in seen:
+                    _fail(
+                        "INPUT_INVALID",
+                        f"candidate_identities[{stage}] names {identity} more than once",
+                        {"duplicate_identity": identity, "stage": stage},
+                    )
+                seen.add(identity)
+    return normalized
 
 
 def import_shinka_run(

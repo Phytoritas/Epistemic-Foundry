@@ -474,7 +474,9 @@ class ToolService:
             )
             self._catalog.validate_result_envelope(envelope)
             return envelope, False
-        except McpContractError as error:
+        except Exception as error:  # noqa: BLE001 - final tool-call boundary
+            if not isinstance(error, McpContractError):
+                error = McpContractError("INTERNAL", "internal tool error")
             envelope = {
                 "protocol_version": PROTOCOL_VERSION,
                 "tool": tool_name

@@ -128,6 +128,19 @@ def _read_member(entry: object, position: int) -> dict[str, Any]:
     )
     if member["runs_backend"] is True:
         chain = verified_chain(member["qualification_chain"])
+        member["backend_manifest_id"] = require_identifier(
+            member["backend_manifest_id"],
+            f"members[{position}].backend_manifest_id",
+        )
+        if member["backend_manifest_id"] != chain["backend_manifest_id"]:
+            _fail(
+                "BACKEND_IDENTITY_MISMATCH",
+                f"members[{position}] describes another backend",
+                {
+                    "backend_manifest_id": member["backend_manifest_id"],
+                    "position": position,
+                },
+            )
         head = chain["records"][-1]
         if head["status"] not in usable_statuses():
             _fail(
@@ -235,7 +248,21 @@ def _declared_chain(fallback_chain: Mapping[str, Any]) -> dict[str, Any]:
             "the declared chain holds no members",
             {"chain_id": value.get("chain_id")},
         )
-    return value
+    rebuilt = declare_fallback_chain(
+        chain_id=require_identifier(value.get("chain_id"), "chain_id"),
+        members=members,
+    )
+    if rebuilt != value:
+        _fail(
+            "FALLBACK_CHAIN_MALFORMED",
+            "the supplied fallback chain is not the exact canonical declaration",
+            {
+                "chain_id": value.get("chain_id"),
+                "recorded_chain_hash": value.get("chain_hash"),
+                "rebuilt_chain_hash": rebuilt.get("chain_hash"),
+            },
+        )
+    return rebuilt
 
 
 def route_request(

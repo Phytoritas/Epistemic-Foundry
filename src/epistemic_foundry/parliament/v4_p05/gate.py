@@ -93,8 +93,9 @@ FINDING_CODES: dict[str, str] = {
         "there is no ceiling to bound the convened docket against"
     ),
     "CANDIDATE_IDENTITY_MISMATCH": (
-        "the lineage, adjudication, statistical clearance or a replication result "
-        "does not describe the one candidate this docket is convened about"
+        "the lineage, adjudication, statistical clearance, replication plan or "
+        "replication result does not describe the one candidate this docket is "
+        "convened about"
     ),
     "LINEAGE_CONTRACT_VIOLATED": (
         "the candidate's lineage does not satisfy the canonical lineage schema, so "
@@ -121,8 +122,9 @@ FINDING_CODES: dict[str, str] = {
         "the statistical accounting the docket rests on has been altered"
     ),
     "REPLICATION_RESULT_CONTRACT_VIOLATED": (
-        "a replication result does not satisfy its canonical schema, or the schema "
-        "declares no promotion-effect vocabulary to read the blocking effect from"
+        "a replication result does not satisfy its canonical schema or re-derive "
+        "its own hash, or the schema declares no promotion-effect vocabulary to "
+        "read the blocking effect from"
     ),
     "PROMOTION_DIMENSION_MISSING": (
         "the statistical-clearance dimension is absent from the docket, so "
@@ -168,6 +170,8 @@ FINDING_CODES: dict[str, str] = {
 LINEAGE_KIND = "candidate-lineage"
 ADJUDICATION_KIND = "adjudication"
 MINORITY_REPORT_KIND = "minority-report"
+CHALLENGE_RESULT_KIND = "challenge-result"
+REPLICATION_PLAN_KIND = "replication-plan"
 REPLICATION_RESULT_KIND = "replication-result"
 
 #: Property names the gate reads back.  These are field names, not wire values,
@@ -467,6 +471,18 @@ def _resolve_replication(
                 "a replication result does not satisfy its canonical schema",
                 {"position": position, "schema_errors": list(error.errors)},
             )
+        claimed_hash = document["result_hash"]
+        derived_hash = hash_excluding(document, "result_hash")
+        if derived_hash != claimed_hash:
+            _fail(
+                "REPLICATION_RESULT_CONTRACT_VIOLATED",
+                "a replication result does not re-derive its own hash",
+                {
+                    "position": position,
+                    "claimed_result_hash": claimed_hash,
+                    "derived_result_hash": derived_hash,
+                },
+            )
         if str(document.get(CANDIDATE_FIELD)) != expected:
             _fail(
                 "CANDIDATE_IDENTITY_MISMATCH",
@@ -489,9 +505,30 @@ def _resolve_red_queen(
     unresolved adversary as a win; the gate composes those verdicts rather than
     re-deriving the outcome vocabulary here.
     """
-    results = [
-        _require_mapping(item, "red_queen_results[]") for item in red_queen_results
-    ]
+    results: list[dict[str, Any]] = []
+    for position, result in enumerate(red_queen_results):
+        document = _require_mapping(result, f"red_queen_results[{position}]")
+        try:
+            validate_artifact(CHALLENGE_RESULT_KIND, document)
+        except ContractViolation as error:
+            _fail(
+                "INPUT_INVALID",
+                "a Red Queen challenge result does not satisfy its canonical schema",
+                {"position": position, "schema_errors": list(error.errors)},
+            )
+        claimed_hash = document["result_hash"]
+        derived_hash = hash_excluding(document, "result_hash")
+        if derived_hash != claimed_hash:
+            _fail(
+                "INPUT_INVALID",
+                "a Red Queen challenge result does not re-derive its own hash",
+                {
+                    "position": position,
+                    "claimed_result_hash": claimed_hash,
+                    "derived_result_hash": derived_hash,
+                },
+            )
+        results.append(document)
     matches = [
         item for item in results if str(item.get(TARGET_CANDIDATE_FIELD)) == expected
     ]
@@ -717,14 +754,41 @@ def derive_promotion_parliament(
         _require_sequence(searched_adversarial_lanes, "searched_adversarial_lanes")
     )
 
-    plan = (
-        _require_mapping(replication_plan, "replication_plan")
-        if replication_plan
-        else None
-    )
+    plan: dict[str, Any] | None = None
+    replication_plan_id: str | None = None
+    replication_plan_hash: str | None = None
     replication_hashes, replication_blocked = _resolve_replication(
         _require_sequence(replication_results, "replication_results"), expected=expected
     )
+    if replication_plan is not None:
+        plan = _require_mapping(replication_plan, "replication_plan")
+        try:
+            validate_artifact(REPLICATION_PLAN_KIND, plan)
+        except ContractViolation as error:
+            _fail(
+                "INPUT_INVALID",
+                "the replication plan does not satisfy its canonical schema",
+                {"schema_errors": list(error.errors)},
+            )
+        claimed_hash = plan["plan_hash"]
+        derived_hash = hash_excluding(plan, "plan_hash")
+        if derived_hash != claimed_hash:
+            _fail(
+                "INPUT_INVALID",
+                "the replication plan does not re-derive its own hash",
+                {
+                    "claimed_plan_hash": claimed_hash,
+                    "derived_plan_hash": derived_hash,
+                },
+            )
+        if plan["candidate_id"] != expected:
+            _fail(
+                "CANDIDATE_IDENTITY_MISMATCH",
+                "the replication plan describes a different candidate",
+                {"expected": expected, "found": plan.get("candidate_id")},
+            )
+        replication_plan_id = plan["replication_plan_id"]
+        replication_plan_hash = plan["plan_hash"]
     ceiling, ceiling_lowered = _effective_ceiling(
         requested_level,
         adaptive_search_used=bool(adaptive_search_used),
@@ -798,6 +862,8 @@ def derive_promotion_parliament(
         "red_queen_unresolved": list(red_queen_unresolved),
         "adversarial_lanes_covered": list(covered),
         "adversarial_lanes_missing": list(missing),
+        "replication_plan_id": replication_plan_id,
+        "replication_plan_hash": replication_plan_hash,
         "replication_result_hashes": list(replication_hashes),
         "replication_blocked": replication_blocked,
     }

@@ -295,6 +295,16 @@ def _resolve_cascade_status(
     refused before its verdict is trusted.
     """
     plan_record = _validate(CASCADE_PLAN_KIND, plan, "cascade_plan")
+    if hash_excluding(plan_record, "plan_hash") != plan_record.get("plan_hash"):
+        _fail(
+            "INPUT_INVALID",
+            "the cascade plan does not re-derive its own hash",
+            {
+                "cascade_plan_id": str(
+                    plan_record.get("cascade_plan_id") or ""
+                )
+            },
+        )
     plan_id = _require_text(plan_record.get(PLAN_ID_FIELD), PLAN_ID_FIELD)
     validated: list[dict[str, Any]] = []
     for position, result in enumerate(stage_results):
@@ -313,6 +323,18 @@ def _resolve_cascade_status(
                 "INPUT_INVALID",
                 "a stage result belongs to a different cascade plan",
                 {"expected": plan_id, "found": record.get(PLAN_ID_FIELD)},
+            )
+        claimed_hash = record["result_hash"]
+        derived_hash = hash_excluding(record, "result_hash")
+        if derived_hash != claimed_hash:
+            _fail(
+                "INPUT_INVALID",
+                "a stage result does not re-derive its own hash",
+                {
+                    "stage_result_id": str(record.get("stage_result_id") or ""),
+                    "claimed_result_hash": claimed_hash,
+                    "derived_result_hash": derived_hash,
+                },
             )
         validated.append(record)
     return aggregate_cascade_status(plan_record, validated)
@@ -428,6 +450,16 @@ def _resolve_replication(
         plan_record = _validate(
             REPLICATION_PLAN_KIND, replication_plan, "replication_plan"
         )
+        if hash_excluding(plan_record, "plan_hash") != plan_record.get("plan_hash"):
+            _fail(
+                "INPUT_INVALID",
+                "the replication plan does not re-derive its own hash",
+                {
+                    "replication_plan_id": str(
+                        plan_record.get("replication_plan_id") or ""
+                    )
+                },
+            )
         if str(plan_record.get(CANDIDATE_FIELD)) != candidate_id:
             _fail(
                 "CANDIDATE_IDENTITY_MISMATCH",

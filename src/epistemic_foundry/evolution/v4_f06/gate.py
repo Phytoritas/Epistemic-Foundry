@@ -61,6 +61,7 @@ from ...contracts import (
 from ...domain.hashing import (
     canonical_json,
     hash_excluding,
+    is_schema_digest,
     sha256_hex,
     sha256_of_payload,
 )
@@ -109,6 +110,10 @@ FINDING_CODES: Final[dict[str, str]] = {
     "EVALUATOR_BUNDLE_MUTATED": (
         "the run's committed checkpoints bind more than one evaluator bundle hash, "
         "so the evaluator changed mid-run and the earlier judgments are void"
+    ),
+    "EVALUATOR_BUNDLE_UNBOUND": (
+        "a committed return checkpoint binds no content-addressed evaluator bundle, "
+        "so the run has no immutable evaluator authority at that resume point"
     ),
     "SEED_INTAKE_REFUSED": (
         "the seed population the run claims does not survive I05 intake screening, "
@@ -287,17 +292,47 @@ def _f05_report(
     return report, None
 
 
-def _evaluator_bundle_hashes(run: Mapping[str, Any]) -> list[str]:
-    """The distinct evaluator bundle hashes the run's checkpoints bind."""
+def _evaluator_bundle_bindings(
+    run: Mapping[str, Any],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Return distinct evaluator hashes and any return checkpoints lacking one."""
+
+    loop_contract = run["loop_contract"]
+    exit_node_id = str(loop_contract["exit_node_id"])
+    entry_node_id = str(loop_contract["entry_node_id"])
     seen: set[str] = set()
-    for transition in run["transitions"]:
+    unbound: list[dict[str, Any]] = []
+    for position, transition in enumerate(run["transitions"]):
+        if transition.source != exit_node_id or transition.target != entry_node_id:
+            continue
         checkpoint = transition.checkpoint
         if not isinstance(checkpoint, Mapping):
+            unbound.append(
+                {
+                    "checkpoint_id": transition.checkpoint_id,
+                    "position": position,
+                    "reason": "checkpoint_payload_missing",
+                }
+            )
             continue
         value = checkpoint.get(EVALUATOR_BUNDLE_FIELD)
-        if isinstance(value, str) and value:
-            seen.add(value)
-    return sorted(seen)
+        if not is_schema_digest(value):
+            unbound.append(
+                {
+                    "checkpoint_id": transition.checkpoint_id,
+                    "position": position,
+                    "reason": "evaluator_bundle_hash_invalid",
+                }
+            )
+            continue
+        seen.add(value)
+    return sorted(seen), unbound
+
+
+def _evaluator_bundle_hashes(run: Mapping[str, Any]) -> list[str]:
+    """The distinct evaluator bundle hashes the run's checkpoints bind."""
+
+    return _evaluator_bundle_bindings(run)[0]
 
 
 def _lifecycle_finding(
@@ -570,12 +605,38 @@ def _first_finding(
         return lifecycle
 
     # Evaluator immutability (EF4-I43): one bundle across every checkpoint.
-    bundles = _evaluator_bundle_hashes(run)
+    bundles, unbound = _evaluator_bundle_bindings(run)
     if len(bundles) > 1:
+        context: dict[str, Any] = {"evaluator_bundle_hashes": bundles}
+        if unbound:
+            context["unbound_checkpoints"] = unbound
         return (
             "EVALUATOR_BUNDLE_MUTATED",
             "the run's checkpoints bind more than one evaluator bundle hash",
-            {"evaluator_bundle_hashes": bundles},
+            context,
+        )
+    if unbound:
+        return (
+            "EVALUATOR_BUNDLE_UNBOUND",
+            "a committed return checkpoint binds no canonical evaluator bundle hash",
+            {"unbound_checkpoints": unbound},
+        )
+    if len(bundles) == 0:
+        loop_contract = run["loop_contract"]
+        exit_node_id = str(loop_contract["exit_node_id"])
+        entry_node_id = str(loop_contract["entry_node_id"])
+        return_edges = sum(
+            1
+            for transition in run["transitions"]
+            if transition.source == exit_node_id and transition.target == entry_node_id
+        )
+        return (
+            "EVALUATOR_BUNDLE_UNBOUND",
+            "the run binds no content-addressed evaluator bundle",
+            {
+                "return_edges": return_edges,
+                "evaluator_bundle_hashes": bundles,
+            },
         )
 
     # Seed intake (I05): the run's seeds are exactly what intake admitted.
@@ -639,6 +700,17 @@ def derive_lifecycle_replay(
             "the FORGE session does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
         )
+    derived_state_hash = hash_excluding(session, "state_hash")
+    if session["state_hash"] != derived_state_hash:
+        _fail(
+            "FORGE_SESSION_CONTRACT_VIOLATED",
+            "the FORGE session does not re-derive its own state hash",
+            {
+                "session_id": str(session["session_id"]),
+                "declared": str(session["state_hash"]),
+                "derived": derived_state_hash,
+            },
+        )
 
     replay = _require_mapping(replay_report, "replay_report")
     try:
@@ -648,6 +720,17 @@ def derive_lifecycle_replay(
             "REPLAY_REPORT_CONTRACT_VIOLATED",
             "the replay report does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
+        )
+    derived_report_hash = hash_excluding(replay, "report_hash")
+    if replay["report_hash"] != derived_report_hash:
+        _fail(
+            "REPLAY_REPORT_CONTRACT_VIOLATED",
+            "the replay report does not re-derive its own report hash",
+            {
+                "replay_id": str(replay["replay_id"]),
+                "declared": str(replay["report_hash"]),
+                "derived": derived_report_hash,
+            },
         )
 
     validated = _validate_run(run)

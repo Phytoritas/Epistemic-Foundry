@@ -280,8 +280,22 @@ def canonical_payload_bytes(payload: Mapping[str, Any]) -> bytes:
 
 
 def parse_json_object(content: bytes, *, label: str) -> dict[str, Any]:
+    def object_from_unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        parsed: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in parsed:
+                fail(
+                    DOCUMENT_CONTRACT_INVALID,
+                    f"{label} contains a duplicate JSON object key",
+                )
+            parsed[key] = item
+        return parsed
+
     try:
-        value = json.loads(bytes(content).decode("utf-8"))
+        value = json.loads(
+            bytes(content).decode("utf-8"),
+            object_pairs_hook=object_from_unique_pairs,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         fail(
             DOCUMENT_CONTRACT_INVALID,

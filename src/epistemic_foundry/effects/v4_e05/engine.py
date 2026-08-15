@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, get_args
 
+from ...contracts import ContractViolation, validate_artifact
+from ...domain.hashing import hash_excluding
 from ...evolution_chamber.reconciliation import (
     STAGES,
     TERMINAL_DISPOSITIONS,
@@ -167,12 +169,36 @@ def _require_fields(
         )
 
 
+def _validate_receipt(
+    record: dict[str, Any], schema_name: str, label: str
+) -> None:
+    try:
+        validate_artifact(schema_name, record)
+    except ContractViolation as error:
+        _fail(
+            "INPUT_INVALID",
+            f"{label} does not satisfy the canonical {schema_name} schema",
+            {"schema_errors": list(error.errors)},
+        )
+    expected_hash = hash_excluding(record, "receipt_hash")
+    if record.get("receipt_hash") != expected_hash:
+        _fail(
+            "INPUT_INVALID",
+            f"{label} does not re-derive its own receipt hash",
+            {
+                "expected_receipt_hash": expected_hash,
+                "recorded_receipt_hash": record.get("receipt_hash"),
+            },
+        )
+
+
 def _index_effects(
     effect_receipts: Sequence[Mapping[str, Any]], table: DispositionTable
 ) -> dict[str, dict[str, Any]]:
     indexed: dict[str, dict[str, Any]] = {}
     for position, entry in enumerate(effect_receipts):
         record = _mapping(entry, f"effect_receipts[{position}]")
+        _validate_receipt(record, "effect-receipt", f"effect_receipts[{position}]")
         _require_fields(record, _EFFECT_FIELDS, f"effect_receipts[{position}]")
         receipt_id = _text(record["receipt_id"], "receipt_id")
         if receipt_id in indexed:
@@ -209,6 +235,9 @@ def _index_mutations(
     seen: set[str] = set()
     for position, entry in enumerate(mutation_receipts):
         record = _mapping(entry, f"mutation_receipts[{position}]")
+        _validate_receipt(
+            record, "mutation-receipt", f"mutation_receipts[{position}]"
+        )
         _require_fields(record, _MUTATION_FIELDS, f"mutation_receipts[{position}]")
         receipt_id = _text(record["mutation_receipt_id"], "mutation_receipt_id")
         if receipt_id in seen:

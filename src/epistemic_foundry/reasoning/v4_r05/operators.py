@@ -54,7 +54,11 @@ from ...aporia_engine.argument import (
 from ...contracts import ContractViolation, default_registry, validate_artifact
 from ...domain.hashing import hash_excluding, sha256_of_payload
 from ...domain.ids import new_id
-from ...evolution_chamber.crossover import crossover_permitted
+from ...evolution_chamber.crossover import (
+    CrossoverRejected,
+    build_crossover_report,
+    crossover_permitted,
+)
 from ...evolution_chamber.mutation import (
     FORBIDDEN_MUTATION_PATHS,
     AuthorityMutationRefused,
@@ -98,8 +102,8 @@ FINDING_CODES: dict[str, str] = {
         "unassessed or repair-pending axis is not permission to splice"
     ),
     "CROSSOVER_REPORT_MISMATCH": (
-        "the compatibility report does not name both parents, so it assessed "
-        "some other pair and says nothing at all about this splice"
+        "the compatibility report is not the canonical re-derivable assessment "
+        "of both parents, so it says nothing authoritative about this splice"
     ),
     "GENE_FIELD_UNDECLARED_BY_SCHEMA": (
         "an operator declares a gene the canonical genome schema does not "
@@ -651,14 +655,15 @@ def require_aporia_citation(
             "the citation names no open question of the graph it cites",
             {"cited": list(cited)},
         )
-    unmatched = sorted({str(item) for item in cited} - set(left_open))
+    cited_ids = {_require_text(item, "open_question_id") for item in cited}
+    unmatched = sorted(cited_ids - set(left_open))
     if unmatched:
         _fail(
             "APORIA_CITATION_NOT_OPEN",
             "the citation names questions the graph does not leave open",
             {"left_open": list(left_open), "unmatched": unmatched},
         )
-    return graph, tuple(sorted({str(item) for item in cited}))
+    return graph, tuple(sorted(cited_ids))
 
 
 def mechanism_agreement(
@@ -692,6 +697,48 @@ def mechanism_agreement(
             {"mechanisms": sorted(declared)},
         )
     return declared.pop()
+
+
+def _validated_compatibility_report(value: object) -> dict[str, Any]:
+    report = dict(_require_mapping(value, "compatibility_report"))
+    try:
+        validate_artifact("crossover-compatibility-report", report)
+    except ContractViolation as error:
+        _fail(
+            "CROSSOVER_REPORT_MISMATCH",
+            "the compatibility report does not satisfy its canonical schema",
+            {"schema_errors": list(error.errors)},
+        )
+    try:
+        rebuilt = build_crossover_report(
+            candidate_ids=report["candidate_ids"],
+            scope_compatibility=report["scope_compatibility"],
+            measurement_compatibility=report["measurement_compatibility"],
+            causal_compatibility=report["causal_compatibility"],
+            unit_compatibility=report["unit_compatibility"],
+            conflicts=report["conflicts"],
+            required_repairs=report["required_repairs"],
+            report_id=report["report_id"],
+        )
+    except CrossoverRejected as error:
+        _fail(
+            "CROSSOVER_REPORT_MISMATCH",
+            "the compatibility report cannot be re-derived from its own axes",
+            {"reason": str(error)},
+        )
+    if rebuilt != report:
+        _fail(
+            "CROSSOVER_REPORT_MISMATCH",
+            "the compatibility report differs from its canonical derivation",
+            {REPORT_IDENTITY_FIELD: report.get(REPORT_IDENTITY_FIELD)},
+        )
+    return rebuilt
+
+
+def _resolve_child_id(value: str | None, *, id_prefix: str) -> str:
+    if value is None:
+        return new_id(id_prefix)
+    return _require_text(value, "child_genome_id")
 
 
 def _changed_fields(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
@@ -985,9 +1032,7 @@ def apply_scientific_mutation(
         )
 
     _guard_edit(operator, contract, edit)
-    child_id = _require_text(
-        child_genome_id or new_id(contract.id_prefix), "child_genome_id"
-    )
+    child_id = _resolve_child_id(child_genome_id, id_prefix=contract.id_prefix)
     child = _compose_child(
         operator, contract, document, edit, child_id=child_id, created_at=created_at
     )
@@ -1072,11 +1117,11 @@ def apply_typed_crossover(
             {PARENTS_FIELD: identities},
         )
 
-    report = dict(_require_mapping(compatibility_report, "compatibility_report"))
+    report = _validated_compatibility_report(compatibility_report)
     named = {
-        str(item)
+        _require_text(item, REPORT_PARENTS_FIELD)
         for item in _require_sequence(
-            report.get(REPORT_PARENTS_FIELD) or [], REPORT_PARENTS_FIELD
+            report[REPORT_PARENTS_FIELD], REPORT_PARENTS_FIELD
         )
     }
     if not set(identities) <= named:
@@ -1112,9 +1157,7 @@ def apply_typed_crossover(
             )
         edit[name] = donor[name]
     _guard_edit(operator, contract, edit)
-    child_id = _require_text(
-        child_genome_id or new_id(contract.id_prefix), "child_genome_id"
-    )
+    child_id = _resolve_child_id(child_genome_id, id_prefix=contract.id_prefix)
     child = _compose_child(
         operator, contract, base, edit, child_id=child_id, created_at=created_at
     )

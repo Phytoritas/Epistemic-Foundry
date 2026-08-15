@@ -42,6 +42,7 @@ from . import lexical_index
 from .lexical_index import LexicalIndexError, QueryTerm
 from .search_state import (
     ALL_LANE_RECONCILIATION_COUNT,
+    BLOCKED_STOP_REASONS,
     CANONICAL_LANES,
     CHANNEL_CITATION_GRAPH,
     CHANNEL_LEXICAL,
@@ -57,10 +58,12 @@ from .search_state import (
     LANE_MECHANISM,
     LANE_METHOD,
     LANE_NULL,
+    LANE_QUERY_FAMILIES,
     LANE_SEMANTIC,
     LANE_TEMPORAL,
     NON_VECTOR_RELEASE_ORIGINS,
     QUERY_FAMILY_FORWARD,
+    RECEIPT_STATE_BLOCKED,
     RECEIPT_KIND_EXECUTION,
     RECEIPT_KIND_SENTINEL,
     RELATION_DIRECTION_NONE,
@@ -71,6 +74,7 @@ from .search_state import (
     RUN_CEILING_PASS,
     SENTINEL_NOT_APPLICABLE,
     SENTINEL_REASONS,
+    STOP_REASON_BACKEND_UNAVAILABLE,
     STOP_REASON_EXHAUSTED_QUERY_PLAN,
     SearchState,
     coverage_summary,
@@ -93,12 +97,14 @@ EXECUTED_LANES: tuple[str, ...] = tuple(
     lane for lane in CANONICAL_LANES if lane in LANE_CHANNEL
 )
 
-#: Why each unimplemented lane is a sentinel rather than an empty result.
+#: Why this backend cannot serve each lane. The reason is the same whether the
+#: plan declined the lane (sentinel) or selected it and got nothing (blocked);
+#: only the receipt state differs.
 ABSENT_LANE_REASONS: dict[str, str] = {
     LANE_SEMANTIC: (
         "no vector backend is configured; the workflow forbids vector similarity as "
-        "a sole retrieval channel, so the non-vector lanes are built first and this "
-        "lane is declared unsearched rather than approximated lexically"
+        "a sole retrieval channel, and approximating this lane lexically would "
+        "report a different search than the one the lane names"
     ),
     LANE_MECHANISM: (
         "requires a mechanism relation graph with intermediate links; no relation "
@@ -366,7 +372,10 @@ class LaneResult:
         return tuple(document["document_id"] for document in self.documents)
 
 
-def _query_batch(lane: str, queries: Sequence[str]) -> dict[str, Any]:
+def _family_query_batch(
+    lane: str, family: str, queries: Sequence[str]
+) -> dict[str, Any]:
+    """One lane's canonical batch for exactly one query family."""
     ordered: list[str] = []
     for item in queries:
         text = str(item).strip()
@@ -374,7 +383,23 @@ def _query_batch(lane: str, queries: Sequence[str]) -> dict[str, Any]:
             ordered.append(text)
     if not ordered:
         raise LaneContractError(f"lane {lane!r} was given no query text to execute")
-    return {"lane": lane, "families": [{"family": FORWARD, "queries": ordered}]}
+    return {"lane": lane, "families": [{"family": family, "queries": ordered}]}
+
+
+def _query_batch(lane: str, queries: Sequence[str]) -> dict[str, Any]:
+    families = LANE_QUERY_FAMILIES.get(lane)
+    if not families:
+        raise LaneContractError(f"{lane!r} is not a canonical lane")
+    # The workflow fixes which families each lane accepts. A lane that takes
+    # more than one — counterevidence needs FORWARD and REVERSE — cannot be
+    # served by repeating the same query text in both directions, because a
+    # reverse search is a different search, not the same one relabelled.
+    if len(families) > 1:
+        raise LaneContractError(
+            f"lane {lane!r} accepts the query families {list(families)}; this "
+            "backend has no way to derive them from a single query batch"
+        )
+    return _family_query_batch(lane, families[0], queries)
 
 
 def _query_text_and_hash(batch: Mapping[str, Any]) -> tuple[str, str]:
@@ -394,7 +419,7 @@ def _backend_request(
         "query_plan_id": context.query_plan_id,
         "plan_hash": context.plan_hash,
         "lane": lane,
-        "query_families": [FORWARD],
+        "query_families": list(LANE_QUERY_FAMILIES[lane]),
         "canonical_query_batch": copy.deepcopy(dict(batch)),
         "query_hash": query_hash,
         "scope_filter": copy.deepcopy(dict(context.scope_filter)),
@@ -783,6 +808,122 @@ def absent_lane_receipt(
             "started_at": None,
             "finished_at": None,
         }
+    )
+
+
+def blocked_lane_receipt(
+    context: LaneContext,
+    lane: str,
+    *,
+    queries: Sequence[str],
+    stop_reason: str = STOP_REASON_BACKEND_UNAVAILABLE,
+    errors: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Seal the BLOCKED execution receipt a selected but unservable lane owes.
+
+    A lane the plan selected was promised a search. When no backend can run it,
+    the truthful report is that the search was attempted and blocked, not that
+    the lane was never required. `UNSEARCHED` is reserved for lanes the plan
+    itself declined; using it here would let an unserved obligation read as a
+    deliberate scope decision, and the certificate would then reconcile a lane
+    that nothing ever answered.
+
+    ``queries`` is the query batch the lane would have executed, in the lane's
+    own query family. It is required: a blocked receipt that named no query
+    would say a search failed without saying which search, and nothing
+    downstream could tell what went unanswered.
+
+    A lane that accepts several families, such as counterevidence, is refused
+    outright rather than sealed from one family's text. Its canonical query
+    binding covers every family, so a one-family batch would not merely be
+    incomplete — it would hash to a different search than the one the lane owes.
+    """
+    if stop_reason not in BLOCKED_STOP_REASONS:
+        raise LaneContractError(
+            f"{stop_reason!r} is not a blocked stop reason; a BLOCKED receipt "
+            f"must name one of {sorted(BLOCKED_STOP_REASONS)}"
+        )
+    families = LANE_QUERY_FAMILIES.get(lane)
+    if not families:
+        raise LaneContractError(f"{lane!r} is not a canonical lane")
+    if len(families) > 1:
+        raise LaneContractError(
+            f"lane {lane!r} binds the query families {list(families)}; a blocked "
+            "receipt sealed from one family would name a different search than "
+            "the lane owes, so this backend cannot seal one for it"
+        )
+    batch = _family_query_batch(lane, families[0], queries)
+    query_text, query_hash = _query_text_and_hash(batch)
+    # The schema requires unique errors; preserve first-occurrence order.
+    reported: list[str] = []
+    for error in errors:
+        text = str(error).strip()
+        if text and text not in reported:
+            reported.append(text)
+    if not reported:
+        reported.append(
+            ABSENT_LANE_REASONS.get(
+                lane, "this backend does not implement the lane"
+            )
+        )
+    return _seal_receipt(
+        {
+            "receipt_id": _receipt_id(context, lane),
+            "run_id": context.run_id,
+            "query_plan_id": context.query_plan_id,
+            "plan_hash": context.plan_hash,
+            "lane": lane,
+            "receipt_kind": RECEIPT_KIND_EXECUTION,
+            "sentinel_reason": None,
+            "lane_decision_evidence_ids": list(context.lane_decision_evidence_ids),
+            # The lane was selected, so the query it would have run is known and
+            # bound; only the execution is missing.
+            "query_text": query_text,
+            "query_hash": query_hash,
+            "scope_filter": copy.deepcopy(dict(context.scope_filter)),
+            "corpus_snapshot_hash": context.corpus_snapshot_hash,
+            "index_versions": dict(context.index_versions),
+            # Null, not zero: no result set was ever produced, and a count of
+            # zero would be indistinguishable from a completed empty search.
+            "result_ids": None,
+            "result_count": None,
+            "excluded_count": None,
+            "stop_reason": stop_reason,
+            "search_state": RECEIPT_STATE_BLOCKED,
+            "recall_proxy": None,
+            "errors": reported,
+            "started_at": context.started_at,
+            "finished_at": context.finished_at,
+        }
+    )
+
+
+def blocked_lane_result(
+    context: LaneContext,
+    lane: str,
+    *,
+    queries: Sequence[str],
+    stop_reason: str = STOP_REASON_BACKEND_UNAVAILABLE,
+    errors: Sequence[str] = (),
+) -> LaneResult:
+    """A selected lane no backend could serve, reported as blocked."""
+    receipt = blocked_lane_receipt(
+        context, lane, queries=queries, stop_reason=stop_reason, errors=errors
+    )
+    return LaneResult(
+        lane=lane,
+        # Coverage-wise a blocked lane is inconclusive, exactly like a failed
+        # one; the receipt carries the finer BLOCKED distinction on the wire.
+        search_state=SearchState.SEARCH_FAILED,
+        candidates=(),
+        receipt=receipt,
+        documents=(),
+        duplicate_count=0,
+        cutoff_count=0,
+        diagnostics={
+            "stop_reason": stop_reason,
+            "blocked_explanation": receipt["errors"][0],
+        },
     )
 
 
@@ -1232,6 +1373,10 @@ def reconcile_lanes(
     the reconciliation count is always eleven and a lane can never go missing
     quietly. The run ceiling follows the workflow: a release with no non-vector
     origin cannot exceed PARTIAL.
+
+    A lane the caller *did* run but no backend could serve arrives as a blocked
+    result and keeps its `BLOCKED` receipt state here. Only a lane nobody asked
+    for becomes a sentinel.
     """
     reasons = dict(sentinel_reasons or {})
     by_lane: dict[str, LaneResult] = {}
@@ -1259,6 +1404,9 @@ def reconcile_lanes(
         )
 
     lane_states = {result.lane: result.search_state for result in ordered}
+    receipt_states = {
+        result.lane: str(result.receipt["search_state"]) for result in ordered
+    }
     observed_channels = {
         channel
         for result in ordered
@@ -1290,6 +1438,9 @@ def reconcile_lanes(
         "all_lane_reconciliation_count": len(ordered),
         "lane_order": list(CANONICAL_LANES),
         "lane_states": {lane: state.value for lane, state in lane_states.items()},
+        # The wire vocabulary, which keeps BLOCKED and PARTIAL distinct from the
+        # four-state coverage projection above.
+        "receipt_states": dict(receipt_states),
         "coverage_summary": coverage_summary(lane_states),
         "receipts": [copy.deepcopy(result.receipt) for result in ordered],
         "executed_lanes": [
@@ -1301,6 +1452,11 @@ def reconcile_lanes(
             result.lane
             for result in ordered
             if result.search_state is SearchState.UNSEARCHED
+        ],
+        "blocked_lanes": [
+            lane
+            for lane in CANONICAL_LANES
+            if receipt_states[lane] == RECEIPT_STATE_BLOCKED
         ],
         "absence_of_evidence_lanes": [
             result.lane for result in ordered if result.is_absence_of_evidence

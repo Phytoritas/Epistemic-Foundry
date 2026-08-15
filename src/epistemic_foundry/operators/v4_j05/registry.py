@@ -30,6 +30,7 @@ rather than mutated, and every record re-derives its own digest.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
@@ -42,6 +43,7 @@ from ...security.v4_s05 import ThreatControlError, require_inert_mutations
 from .declarations import (
     INPUT_KINDS_FIELD,
     OPERATOR_CLASS_FIELD,
+    OPERATOR_HASH_FIELD,
     OPERATOR_ID_FIELD,
     OPERATOR_SPEC_KIND,
     OUTPUT_KIND_FIELD,
@@ -65,6 +67,103 @@ from .declarations import (
 )
 
 __all__ = ["MutationOperatorRegistry", "operator_genome_kinds"]
+
+
+def _deep_snapshot(
+    value: object, *, label: str = "value", active: set[int] | None = None
+) -> Any:
+    """Detach one JSON tree without invoking caller-defined copy callbacks."""
+    if active is None:
+        active = set()
+    if value is None or type(value) in {bool, int, str}:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            _fail(
+                "INPUT_INVALID",
+                f"{label} contains a non-finite number",
+                {"label": label},
+            )
+        return value
+    if isinstance(value, Mapping):
+        identity = id(value)
+        if identity in active:
+            _fail("INPUT_INVALID", f"{label} contains a cycle", {"label": label})
+        active.add(identity)
+        try:
+            try:
+                entries = tuple(value.items())
+            except Exception as error:
+                _fail(
+                    "INPUT_INVALID",
+                    f"{label} could not be materialized",
+                    {"error_type": type(error).__name__, "label": label},
+                )
+            copied: dict[str, Any] = {}
+            for position, entry in enumerate(entries):
+                try:
+                    key, item = entry
+                except Exception as error:
+                    _fail(
+                        "INPUT_INVALID",
+                        f"{label} contains a malformed mapping entry",
+                        {
+                            "error_type": type(error).__name__,
+                            "label": label,
+                            "position": position,
+                        },
+                    )
+                if type(key) is not str:
+                    _fail(
+                        "INPUT_INVALID",
+                        f"{label} contains a non-string mapping key",
+                        {
+                            "key_type": type(key).__name__,
+                            "label": label,
+                            "position": position,
+                        },
+                    )
+                if key in copied:
+                    _fail(
+                        "INPUT_INVALID",
+                        f"{label} contains a duplicate mapping key",
+                        {"key": key, "label": label},
+                    )
+                copied[key] = _deep_snapshot(
+                    item, label=f"{label}.{key}", active=active
+                )
+            return copied
+        finally:
+            active.remove(identity)
+    if isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        identity = id(value)
+        if identity in active:
+            _fail("INPUT_INVALID", f"{label} contains a cycle", {"label": label})
+        active.add(identity)
+        try:
+            try:
+                entries = tuple(value)
+            except Exception as error:
+                _fail(
+                    "INPUT_INVALID",
+                    f"{label} could not be materialized",
+                    {"error_type": type(error).__name__, "label": label},
+                )
+            return [
+                _deep_snapshot(
+                    item, label=f"{label}[{position}]", active=active
+                )
+                for position, item in enumerate(entries)
+            ]
+        finally:
+            active.remove(identity)
+    _fail(
+        "INPUT_INVALID",
+        f"{label} contains a non-JSON-compatible value",
+        {"label": label, "value_type": type(value).__name__},
+    )
 
 
 def operator_genome_kinds(spec: Mapping[str, Any]) -> tuple[str, ...]:
@@ -113,25 +212,22 @@ class MutationOperatorRegistry:
                     "registered": list(self.operator_ids()),
                 },
             )
-        return dict(self._records[identifier])
+        return _deep_snapshot(self._records[identifier])
 
     def records(self) -> tuple[dict[str, Any], ...]:
         """Every record, in id order."""
-        return tuple(dict(self._records[key]) for key in self.operator_ids())
+        return tuple(_deep_snapshot(self._records[key]) for key in self.operator_ids())
 
     def parameter_contract(self, operator_id: str) -> dict[str, Any]:
         """The parameter fragments an operator declared, copied."""
         self.record(operator_id)
-        return {
-            name: dict(fragment)
-            for name, fragment in self._parameters[str(operator_id)].items()
-        }
+        return _deep_snapshot(self._parameters[str(operator_id)])
 
     def proposal(self, operator_id: str) -> dict[str, Any] | None:
         """The quarantined proposal a prompt-affecting operator was registered with."""
         self.record(operator_id)
         held = self._proposals.get(str(operator_id))
-        return None if held is None else dict(held)
+        return None if held is None else _deep_snapshot(held)
 
     def registry_hash(self) -> str:
         """A digest over every record, so two registries can be compared exactly."""
@@ -151,7 +247,7 @@ class MutationOperatorRegistry:
         lookup to find.
         """
         operator_contract()
-        document = dict(_require_mapping(spec, "spec"))
+        document = _deep_snapshot(_require_mapping(spec, "spec"), label="spec")
         try:
             validate_artifact(OPERATOR_SPEC_KIND, document)
         except ContractViolation as error:
@@ -160,6 +256,7 @@ class MutationOperatorRegistry:
                 "the operator specification does not satisfy its canonical schema",
                 {"schema_errors": list(error.errors)},
             )
+        require_sealed_digest(document, OPERATOR_HASH_FIELD, OPERATOR_SPEC_KIND)
 
         identifier = _require_text(document.get(OPERATOR_ID_FIELD), OPERATOR_ID_FIELD)
         if identifier in self._records:
@@ -217,7 +314,7 @@ class MutationOperatorRegistry:
         self._parameters[identifier] = parameters
         if held_proposal is not None:
             self._proposals[identifier] = held_proposal
-        return dict(record)
+        return _deep_snapshot(record)
 
     def _validated_parameters(
         self, declared_parameters: Mapping[str, Any], operator_id: str
@@ -230,7 +327,10 @@ class MutationOperatorRegistry:
         anything, because that advertises a type contract the registry cannot
         enforce.
         """
-        declared = _require_mapping(declared_parameters, "declared_parameters")
+        declared = _deep_snapshot(
+            _require_mapping(declared_parameters, "declared_parameters"),
+            label="declared_parameters",
+        )
         contract: dict[str, Any] = {}
         for name in sorted(map(str, declared)):
             fragment = declared[name]
@@ -247,7 +347,7 @@ class MutationOperatorRegistry:
                     {OPERATOR_ID_FIELD: operator_id, "parameter": name},
                 )
             try:
-                Draft202012Validator.check_schema(dict(fragment))
+                Draft202012Validator.check_schema(fragment)
             except SchemaError as error:
                 _fail(
                     "PARAMETER_SCHEMA_MALFORMED",
@@ -258,7 +358,7 @@ class MutationOperatorRegistry:
                         "parameter": name,
                     },
                 )
-            contract[name] = dict(fragment)
+            contract[name] = fragment
         return contract
 
     def _validated_proposal(
@@ -282,7 +382,9 @@ class MutationOperatorRegistry:
                 "this operator touches no prompt genome, so no proposal applies",
                 {OPERATOR_ID_FIELD: operator_id},
             )
-        document = dict(_require_mapping(proposal, "proposal"))
+        document = _deep_snapshot(
+            _require_mapping(proposal, "proposal"), label="proposal"
+        )
         prompt_proposal_contract()
         proposal_status_vocabulary()
         try:
@@ -307,7 +409,9 @@ class MutationOperatorRegistry:
         """
         record = self.record(operator_id)
         contract = self._parameters[str(operator_id)]
-        supplied = dict(_require_mapping(arguments, "arguments"))
+        supplied = _deep_snapshot(
+            _require_mapping(arguments, "arguments"), label="arguments"
+        )
 
         missing = sorted(set(contract) - set(supplied))
         undeclared = sorted(set(supplied) - set(contract))
@@ -365,7 +469,7 @@ class MutationOperatorRegistry:
             gate = require_inert_mutations(
                 target_run_id=run,
                 active_prompt_genome_ids=(activated,),
-                proposals=(dict(proposal),),
+                proposals=(_deep_snapshot(proposal),),
             )
         except ThreatControlError as error:
             _fail(

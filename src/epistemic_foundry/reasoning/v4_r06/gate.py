@@ -356,9 +356,8 @@ def _is_scalar_boundary(spec: object) -> bool:
 def scope_scalar_fields() -> tuple[str, ...]:
     """The scope-vector scalar fields the gate compares, read from the schema.
 
-    Only the nullable-string scalars carry a comparable boundary; arrays, objects
-    and the intervention envelope are not compared for conflict.  The set is
-    filtered out of the canonical schema so a field rename tracks automatically.
+    The nullable-string scalars are compared directly.  The set is filtered out
+    of the canonical schema so a field rename tracks automatically.
     """
     document = default_registry().document(SCOPE_KIND)
     properties = document.get("properties", {})
@@ -376,6 +375,30 @@ def scope_scalar_fields() -> tuple[str, ...]:
             {"schema": SCOPE_KIND},
         )
     return tuple(sorted(scalar))
+
+
+def _scope_structured_fields(scalar_fields: tuple[str, ...]) -> tuple[str, ...]:
+    """The schema-owned non-scalar scope boundaries compared canonically."""
+    document = default_registry().document(SCOPE_KIND)
+    properties = document.get("properties", {})
+    if not isinstance(properties, Mapping) or not properties:
+        _fail(
+            "SCOPE_VECTOR_CONTRACT_VIOLATED",
+            "the scope-vector schema declares no properties",
+            {"schema": SCOPE_KIND},
+        )
+    return tuple(sorted(set(properties) - set(scalar_fields)))
+
+
+def _structured_scope_is_declared(value: object) -> bool:
+    """True when a structured boundary carries content rather than its empty form."""
+    if value is None:
+        return False
+    if isinstance(value, Mapping):
+        return bool(value)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return bool(value)
+    return True
 
 
 @dataclass(frozen=True)
@@ -463,6 +486,14 @@ def _resolve_parent(
             "SCOPE_VECTOR_CONTRACT_VIOLATED",
             "a scope vector does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
+        )
+    try:
+        canonical_json(scope_document)
+    except (TypeError, ValueError, OverflowError) as error:
+        _fail(
+            "SCOPE_VECTOR_CONTRACT_VIOLATED",
+            "a scope vector is not canonical JSON",
+            {"error_type": type(error).__name__, "scope_vector_id": scope_id},
         )
 
     measurement_ids = frozenset(
@@ -584,18 +615,17 @@ def _derive_unit(report: Mapping[str, Any]) -> tuple[str, list[str]]:
     return vocab["axis_incompatible"], reasons
 
 
-def _scope_is_empty(scope: Mapping[str, Any], scalar_fields: tuple[str, ...]) -> bool:
+def _scope_is_empty(
+    scope: Mapping[str, Any],
+    scalar_fields: tuple[str, ...],
+    structured_fields: tuple[str, ...],
+) -> bool:
     """True when a scope vector declares no boundary of any kind."""
     for field in scalar_fields:
         if scope.get(field) not in (None, ""):
             return False
-    if scope.get("intervention_or_exposure") is not None:
-        return False
-    for field in ("inclusion_criteria", "exclusion_criteria"):
-        if scope.get(field):
-            return False
-    for field in ("conditions", "domain_extensions"):
-        if scope.get(field):
+    for field in structured_fields:
+        if _structured_scope_is_declared(scope.get(field)):
             return False
     return True
 
@@ -603,11 +633,12 @@ def _scope_is_empty(scope: Mapping[str, Any], scalar_fields: tuple[str, ...]) ->
 def _derive_scope(left: _Parent, right: _Parent) -> tuple[str, list[str]]:
     """The scope axis, derived by comparing the two parents' scope vectors."""
     scalar_fields = scope_scalar_fields()
+    structured_fields = _scope_structured_fields(scalar_fields)
     left_scope = left.scope_vector
     right_scope = right.scope_vector
-    if _scope_is_empty(left_scope, scalar_fields):
+    if _scope_is_empty(left_scope, scalar_fields, structured_fields):
         return "unknown", [f"{left.genome_id}:no-declared-scope"]
-    if _scope_is_empty(right_scope, scalar_fields):
+    if _scope_is_empty(right_scope, scalar_fields, structured_fields):
         return "unknown", [f"{right.genome_id}:no-declared-scope"]
     conflicts: list[str] = []
     for field in scalar_fields:
@@ -616,6 +647,23 @@ def _derive_scope(left: _Parent, right: _Parent) -> tuple[str, list[str]]:
         if left_value in (None, "") or right_value in (None, ""):
             continue
         if left_value != right_value:
+            conflicts.append(field)
+    for field in structured_fields:
+        left_value = left_scope.get(field)
+        right_value = right_scope.get(field)
+        left_declared = _structured_scope_is_declared(left_value)
+        right_declared = _structured_scope_is_declared(right_value)
+        if not left_declared or not right_declared:
+            continue
+        try:
+            values_differ = canonical_json(left_value) != canonical_json(right_value)
+        except (TypeError, ValueError, OverflowError) as error:
+            _fail(
+                "SCOPE_VECTOR_CONTRACT_VIOLATED",
+                "a structured scope boundary is not canonical JSON",
+                {"error_type": type(error).__name__, "field": field},
+            )
+        if values_differ:
             conflicts.append(field)
     vocab = _vocab()
     if conflicts:
@@ -655,14 +703,16 @@ def _bind_crossover_report(
             {"schema_errors": list(error.errors)},
         )
     _verify_self_hash(document, REPORT_HASH_FIELD, "CROSSOVER_REPORT_CONTRACT_VIOLATED")
-    named = {str(item) for item in document.get("candidate_ids", [])}
-    if {left.genome_id, right.genome_id} - named:
+    candidate_ids = document.get("candidate_ids", [])
+    named = {str(item) for item in candidate_ids}
+    parents = {left.genome_id, right.genome_id}
+    if len(candidate_ids) != 2 or len(named) != 2 or named != parents:
         _fail(
             "CROSSOVER_REPORT_MISBOUND",
             "the crossover report does not name both parents",
             {
                 "candidate_ids": sorted(named),
-                "parents": sorted({left.genome_id, right.genome_id}),
+                "parents": sorted(parents),
             },
         )
     return document

@@ -19,9 +19,13 @@ from typing import Any, Final
 
 from ..promotion import CANONICAL_GATE_IDS
 from ...domain.vocabularies import PROMOTION_LADDER
+from ...contracts.registry import default_registry
 
 EVOLUTION_PROMOTION_WORKFLOW_ID: Final = "evolution_promotion"
 EXPECTED_PROMOTION_NODE_COUNT: Final = 23
+NODE_ID_PATTERN: Final = re.compile(
+    default_registry().document("node-contract")["properties"]["node_id"]["pattern"]
+)
 
 #: Charter section 4.2 applicability matrix.  ``R`` = substantive evidence
 #: required, ``P`` = the gate executes and needs policy-backed NOT_REQUIRED
@@ -151,6 +155,27 @@ class EvolutionAuthorityError(PermissionError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def schema_enum_token(kind: str, field: str, token: str) -> str:
+    """Resolve one canonical enum token instead of restating it (EF4-I22).
+
+    Wire vocabulary belongs to the canonical schema, so a status literal is
+    read back from the contract rather than retyped next to the code that
+    branches on it.  The lookup is by value, not by position, so a reordered
+    vocabulary fails closed instead of silently selecting a different status,
+    and a token that a schema no longer declares stops the caller rather than
+    quietly never matching.
+    """
+
+    document = default_registry().document(kind)
+    values = document.get("properties", {}).get(field, {}).get("enum")
+    if not isinstance(values, list) or token not in values:
+        raise EvolutionAuthorityError(
+            "VOCABULARY_DRIFT",
+            f"{kind}.{field} no longer declares {token!r}",
+        )
+    return token
 
 
 def applicability(gate_id: str, requested_level: str) -> str:
@@ -288,7 +313,17 @@ def _node_map(document: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     for node in nodes:
         if not isinstance(node, Mapping):
             raise EvolutionAuthorityError("WORKFLOW_INVALID", "node must be an object")
-        result[str(node.get("node_id"))] = dict(node)
+        snapshot = dict(node)
+        node_id = snapshot.get("node_id")
+        if not isinstance(node_id, str) or NODE_ID_PATTERN.fullmatch(node_id) is None:
+            raise EvolutionAuthorityError(
+                "WORKFLOW_INVALID", "node_id does not match the canonical node contract"
+            )
+        if node_id in result:
+            raise EvolutionAuthorityError(
+                "WORKFLOW_INVALID", f"duplicate node_id {node_id!r}"
+            )
+        result[node_id] = snapshot
     return result
 
 
@@ -302,6 +337,38 @@ def _ancestors(nodes: Mapping[str, Mapping[str, Any]], node_id: str) -> set[str]
                 seen.add(str(dependency))
                 stack.append(str(dependency))
     return seen
+
+
+def _resolve_owned_executor(module_path: str, attribute: str, node_id: str) -> Any:
+    """Resolve one A05-owned executor, refusing anything unresolvable.
+
+    Gate executors are generated per gate and published through the node
+    entrypoint table rather than as module attributes, so the table is the
+    authoritative lookup and the module attribute is the fallback.  The import
+    is local because the executor modules import this module for the canonical
+    gate identifiers; resolving at call time keeps that dependency one-way.
+    """
+
+    from importlib import import_module
+
+    try:
+        module = import_module(module_path)
+    except ImportError as error:
+        raise EvolutionAuthorityError(
+            "RUNTIME_BINDING_MISSING", f"cannot import {module_path!r}"
+        ) from error
+    table = getattr(module, "NODE_ENTRYPOINTS", None)
+    executor = None
+    if isinstance(table, Mapping) and attribute == node_id:
+        executor = table.get(node_id)
+    if executor is None:
+        executor = getattr(module, attribute, None)
+    if not callable(executor):
+        raise EvolutionAuthorityError(
+            "RUNTIME_BINDING_MISSING",
+            f"{module_path}:{attribute} is not a callable executor",
+        )
+    return executor
 
 
 def verify_promotion_workflow_binding(document: Mapping[str, Any]) -> dict[str, Any]:
@@ -401,14 +468,38 @@ def verify_promotion_workflow_binding(document: Mapping[str, Any]) -> dict[str, 
             f"promotion workflow does not emit: {missing_outputs}",
         )
 
-    module_prefix = "epistemic_foundry.governance.evolution_authority.nodes:"
-    unbound = sorted(
-        node_id
-        for node_id, node in nodes.items()
-        if node.get("executor_type") in {"deterministic", "policy", "human_gate"}
-        and not str(node.get("executor_ref", "")).startswith(module_prefix)
-    )
+    # Every executable node must resolve to an implementation A05 actually
+    # owns.  A string prefix is not enough: a module inside this package can
+    # hold an imported callable from anywhere, so the resolved function's own
+    # defining module is checked too.  The package, not one module, is the
+    # boundary, because A05 may split gate execution from commit orchestration.
+    package_prefix = "epistemic_foundry.governance.evolution_authority."
+    unbound: list[str] = []
+    for node_id, node in nodes.items():
+        if node.get("executor_type") not in {"deterministic", "policy", "human_gate"}:
+            continue
+        ref = str(node.get("executor_ref", ""))
+        module_path, separator, attribute = ref.partition(":")
+        if (
+            not separator
+            or not attribute
+            or not module_path.startswith(package_prefix)
+        ):
+            unbound.append(node_id)
+            continue
+        try:
+            executor = _resolve_owned_executor(module_path, attribute, node_id)
+        except EvolutionAuthorityError:
+            unbound.append(node_id)
+            continue
+        # The attribute must be this node's own entrypoint, and the callable
+        # must be defined inside A05 rather than imported from another package.
+        if attribute != node_id or not getattr(
+            executor, "__module__", ""
+        ).startswith(package_prefix):
+            unbound.append(node_id)
     if unbound:
+        unbound = sorted(unbound)
         raise EvolutionAuthorityError(
             "RUNTIME_BINDING_MISSING",
             f"nodes are not bound to the evolution-authority runtime: {unbound}",

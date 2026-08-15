@@ -1,6 +1,6 @@
 """Typed search state and adversarial lane coverage.
 
-Invariant EF4-I05 keeps four states distinct:
+Invariant EF4-I05 keeps four coverage states distinct:
 
 * `UNSEARCHED` — the lane was never queried.
 * `SEARCHED_NONE` — queried, nothing found. This is a real result.
@@ -15,11 +15,19 @@ specific inference this module exists to block.
 from __future__ import annotations
 
 from enum import Enum
+from types import MappingProxyType
 from typing import Iterable, Mapping
 
 
 class SearchState(str, Enum):
-    """The four distinct outcomes of querying one retrieval lane."""
+    """The four distinct coverage outcomes of querying one retrieval lane.
+
+    This is the coverage vocabulary, not the receipt wire vocabulary: the
+    receipt schema declares six states, and the three inconclusive ones
+    (`PARTIAL`, `BLOCKED`, `FAILED`) all project onto `SEARCH_FAILED` here,
+    because none of them answered the lane. See `RECEIPT_STATE_*` below for the
+    wire values and `v4_o05.coverage_state` for the projection.
+    """
 
     UNSEARCHED = "UNSEARCHED"
     SEARCHED_NONE = "SEARCHED_NONE"
@@ -101,6 +109,34 @@ NON_VECTOR_RELEASE_ORIGINS: frozenset[str] = frozenset(
 )
 
 QUERY_FAMILY_FORWARD = "FORWARD"
+QUERY_FAMILY_REVERSE = "REVERSE"
+QUERY_FAMILY_NULL = "NULL"
+QUERY_FAMILY_BOUNDARY = "BOUNDARY"
+QUERY_FAMILY_METHOD = "METHOD"
+QUERY_FAMILY_NOVELTY = "NOVELTY"
+
+#: Which query families each lane binds. `workflows/evidence_retrieval.workflow.yaml`
+#: states this explicitly for the four adversarial lanes (counterevidence at
+#: :429, null at :477, boundary at :525, method at :573); the full eleven-lane
+#: mapping is O01's, in `python/epistemic_foundry/retrieval/planning/contracts.py`.
+#: The adversarial lanes are not FORWARD searches wearing a different name: a
+#: NULL lane answered with a FORWARD query would report a different search than
+#: the one the lane owes, and counterevidence is complete only when both
+#: directions run. Immutable, because these values are hashed into sealed
+#: receipts and a runtime edit would silently change past query bindings.
+LANE_QUERY_FAMILIES: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    LANE_LEXICAL: (QUERY_FAMILY_FORWARD,),
+    LANE_SEMANTIC: (QUERY_FAMILY_FORWARD,),
+    LANE_CITATION: (QUERY_FAMILY_FORWARD,),
+    LANE_ENTITY_VARIABLE: (QUERY_FAMILY_FORWARD,),
+    LANE_MECHANISM: (QUERY_FAMILY_FORWARD,),
+    LANE_COUNTEREVIDENCE: (QUERY_FAMILY_FORWARD, QUERY_FAMILY_REVERSE),
+    LANE_NULL: (QUERY_FAMILY_NULL,),
+    LANE_BOUNDARY: (QUERY_FAMILY_BOUNDARY,),
+    LANE_METHOD: (QUERY_FAMILY_METHOD,),
+    LANE_TEMPORAL: (QUERY_FAMILY_FORWARD,),
+    LANE_EXTERNAL_NOVELTY: (QUERY_FAMILY_NOVELTY,),
+})
 
 FUSION_SINGLE_CHANNEL = "SINGLE_CHANNEL"
 FUSION_RRF_K60 = "RRF_K60"
@@ -119,6 +155,44 @@ SENTINEL_REASONS: frozenset[str] = frozenset(
 )
 
 STOP_REASON_EXHAUSTED_QUERY_PLAN = "exhausted_query_plan"
+STOP_REASON_BUDGET_EXHAUSTED = "budget_exhausted"
+STOP_REASON_TIME_EXHAUSTED = "time_exhausted"
+STOP_REASON_MANUAL_STOP = "manual_stop"
+STOP_REASON_POLICY_BLOCKED = "policy_blocked"
+STOP_REASON_CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+STOP_REASON_BACKEND_UNAVAILABLE = "backend_unavailable"
+
+# ---------------------------------------------------------------------------
+# Receipt wire states (`schemas/search-lane-receipt.schema.json`). Six values,
+# against the four coverage states above. `RECEIPT_STATE_BLOCKED` is the one a
+# selected lane owes when no backend can serve it: the plan promised a search,
+# so reporting `UNSEARCHED` would silently retract the obligation instead of
+# recording that it went unmet.
+# ---------------------------------------------------------------------------
+
+RECEIPT_STATE_UNSEARCHED = "UNSEARCHED"
+RECEIPT_STATE_SEARCHED_NONE = "SEARCHED_NONE"
+RECEIPT_STATE_SEARCHED_WITH_RESULTS = "SEARCHED_WITH_RESULTS"
+RECEIPT_STATE_PARTIAL = "PARTIAL"
+RECEIPT_STATE_BLOCKED = "BLOCKED"
+RECEIPT_STATE_FAILED = "FAILED"
+
+#: Stop reasons the schema admits for a `BLOCKED` receipt.
+BLOCKED_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        STOP_REASON_POLICY_BLOCKED,
+        STOP_REASON_CREDENTIAL_UNAVAILABLE,
+        STOP_REASON_BACKEND_UNAVAILABLE,
+    }
+)
+#: Stop reasons the schema admits for a `PARTIAL` receipt.
+PARTIAL_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        STOP_REASON_BUDGET_EXHAUSTED,
+        STOP_REASON_TIME_EXHAUSTED,
+        STOP_REASON_MANUAL_STOP,
+    }
+)
 
 RUN_CEILING_PASS = "PASS"
 RUN_CEILING_PARTIAL = "PARTIAL"

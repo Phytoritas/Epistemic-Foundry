@@ -27,6 +27,7 @@ from .lanes import (
     verdict_hash_matches,
     verify_schedule,
 )
+from .runtime import derive_schedule_verdict
 
 __all__ = [
     "ACTIONS",
@@ -47,6 +48,7 @@ __all__ = [
     "PROPOSAL_LANE",
     "PhaseBinding",
     "ScheduleError",
+    "derive_schedule_verdict",
     "load_lane_bounds",
     "load_phase_binding",
     "require_valid_schedule",

@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Sequence
 
-from ..contracts import validate_artifact
+from ..contracts import ContractViolation, validate_artifact
 from ..domain.hashing import hash_excluding, sha256_of_payload
 from ..domain.ids import new_id
 from ..domain.status import GateStatus
@@ -157,4 +157,13 @@ def all_passed(decisions: Sequence[dict[str, Any]]) -> bool:
 
     FAIL and BLOCK are never absorbed: a blocked gate is a truthful stop.
     """
-    return all(decision.get("status") in SATISFIED_GATE_STATUSES for decision in decisions)
+    for decision in decisions:
+        try:
+            validate_artifact("gate-decision", decision)
+        except ContractViolation:
+            return False
+        if decision["decision_hash"] != hash_excluding(decision, "decision_hash"):
+            return False
+        if decision["status"] not in SATISFIED_GATE_STATUSES:
+            return False
+    return True

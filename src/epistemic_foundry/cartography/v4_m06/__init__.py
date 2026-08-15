@@ -23,6 +23,7 @@ from .gate import (
     map_agreement_findings,
     require_current_revision,
 )
+from .runtime import derive_current_coverage_path
 
 __all__ = [
     "AUTHORITY_SCHEMA_NAMES",
@@ -37,6 +38,7 @@ __all__ = [
     "build_map_agreement_record",
     "build_map_revision",
     "build_staleness_cascade",
+    "derive_current_coverage_path",
     "map_agreement_findings",
     "require_current_revision",
 ]

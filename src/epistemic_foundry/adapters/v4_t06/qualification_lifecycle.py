@@ -50,6 +50,7 @@ from .findings import _fail, require_instant
 #: list, which is a wire literal like any other.
 STANDING_SERVING = "serving"
 STANDING_REPLACED = "replaced"
+STANDING_NOT_YET_ISSUED = "not_yet_issued"
 STANDING_EXPIRED = "expired"
 STANDING_REVOKED = "revoked"
 STANDING_DEACTIVATED = "deactivated"
@@ -60,6 +61,7 @@ STANDINGS: tuple[str, ...] = (
     STANDING_REVOKED,
     STANDING_DEACTIVATED,
     STANDING_REPLACED,
+    STANDING_NOT_YET_ISSUED,
     STANDING_EXPIRED,
     STANDING_STATUS_NOT_USABLE,
     STANDING_SERVING,
@@ -438,23 +440,42 @@ def verified_chain(chain: Mapping[str, Any]) -> dict[str, Any]:
             "the chain holds no qualification records",
             {"chain_id": value.get("chain_id")},
         )
-    return json.loads(json.dumps(value))
+    rebuilt = build_chain(
+        chain_id=require_identifier(value.get("chain_id"), "chain_id"),
+        records=records,
+    )
+    if rebuilt != value:
+        _fail(
+            "QUALIFICATION_CHAIN_BROKEN",
+            "the supplied chain is not the exact canonical record chain",
+            {
+                "chain_id": value.get("chain_id"),
+                "recorded_chain_hash": value.get("chain_hash"),
+                "rebuilt_chain_hash": rebuilt.get("chain_hash"),
+            },
+        )
+    return json.loads(json.dumps(rebuilt))
 
 
 def _record_standing(record: Mapping[str, Any], as_of: str) -> str:
+    observed = require_instant(as_of, "as_of")
+    issued = require_instant(record.get("issued_at"), "issued_at")
+    if observed < issued:
+        return STANDING_NOT_YET_ISSUED
     withdrawal = record.get("withdrawal")
     if withdrawal is not None:
-        kind = dict(require_mapping(withdrawal, "withdrawal")).get("kind")
+        withdrawal_record = dict(require_mapping(withdrawal, "withdrawal"))
+        kind = withdrawal_record.get("kind")
         if kind not in WITHDRAWAL_KINDS:
             _fail(
                 "QUALIFICATION_NOT_SERVING",
                 "the withdrawal does not say which kind of withdrawal it is",
                 {"kind": kind},
             )
-        return str(kind)
-    if require_instant(as_of, "as_of") >= require_instant(
-        record.get("expires_at"), "expires_at"
-    ):
+        effective = require_instant(withdrawal_record.get("at"), "withdrawal.at")
+        if observed >= effective:
+            return str(kind)
+    if observed >= require_instant(record.get("expires_at"), "expires_at"):
         return STANDING_EXPIRED
     if record.get("status") not in usable_statuses():
         return STANDING_STATUS_NOT_USABLE

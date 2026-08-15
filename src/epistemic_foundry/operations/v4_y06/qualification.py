@@ -106,7 +106,7 @@ FINDING_CODES: dict[str, str] = {
         "being presented as a limit (EF4-I28)"
     ),
     "BUDGET_DIMENSION_OVERRUN": (
-        "a measured cost or latency dimension exceeded the ceiling the declared "
+        "a measured resource dimension exceeded a hard ceiling the declared "
         "budget envelope sets for it, so the run overspent the resource named in "
         "the refusal rather than staying inside its envelope"
     ),
@@ -347,11 +347,10 @@ def require_bounded_qualification_budget(
 
     The Y05 bounded-budget attestation is composed first: a production-scale run
     advertises a ceiling only when its enforcement label actually bounds spend, so
-    a forecast can never be presented as a limit.  This gate then holds the run's
-    measured cost against the envelope's soft-cost figure and every measured
-    latency or resource dimension against the matching hard limit, refusing an
-    overrun by the name of the dimension it breached.  The receipt is
-    content-addressed.
+    a forecast can never be presented as a limit.  This gate records measured cost
+    descriptively and holds each measured resource dimension only against its
+    matching non-null hard limit, refusing an overrun by the name of the dimension
+    it breached.  The receipt is content-addressed.
     """
     envelope = _require_mapping(budget_envelope, "budget_envelope")
     try:
@@ -380,20 +379,6 @@ def require_bounded_qualification_budget(
     )
 
     overruns: list[dict[str, Any]] = []
-    declared_cost = envelope.get("soft_cost_amount")
-    if (
-        isinstance(declared_cost, (int, float))
-        and not isinstance(declared_cost, bool)
-        and cost > float(declared_cost)
-    ):
-        overruns.append(
-            {
-                "dimension": COST_DIMENSION,
-                "measured": cost,
-                "limit": float(declared_cost),
-            }
-        )
-
     for dimension in sorted(usage):
         if dimension not in LIMIT_DIMENSIONS:
             _fail(
@@ -415,7 +400,7 @@ def require_bounded_qualification_budget(
     if overruns:
         _fail(
             "BUDGET_DIMENSION_OVERRUN",
-            "a measured cost or latency dimension exceeded the ceiling the declared "
+            "a measured resource dimension exceeded a hard ceiling the declared "
             "budget envelope sets for it",
             {"overruns": overruns},
         )

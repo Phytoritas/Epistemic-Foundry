@@ -38,6 +38,7 @@ produces; it cannot observe the store itself.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -316,7 +317,7 @@ class LegalHoldRegister:
     def __init__(self, records: Sequence[Mapping[str, Any]] = ()) -> None:
         by_id: dict[str, dict[str, Any]] = {}
         for index, given in enumerate(records):
-            record = dict(_require_mapping(given, f"holds[{index}]"))
+            record = self._verified_copy(given, f"holds[{index}]")
             identifier = _require_id(record.get("hold_id"), f"holds[{index}].hold_id")
             if identifier in by_id:
                 _fail(
@@ -324,17 +325,72 @@ class LegalHoldRegister:
                     f"the register was given hold {identifier} twice",
                     {"hold_id": identifier},
                 )
-            declared = str(record.get("hold_hash") or "")
-            derived = hold_placement_hash(record)
-            if declared != derived:
-                _fail(
-                    "INPUT_INVALID",
-                    f"hold {identifier} does not re-derive its placement hash",
-                    {"declared": declared, "derived": derived, "hold_id": identifier},
-                )
-            _hold_authority(record.get("hold_authority"), f"holds[{index}].authority")
             by_id[identifier] = record
         self._holds = by_id
+
+    @staticmethod
+    def _verified_copy(given: Mapping[str, Any], label: str) -> dict[str, Any]:
+        record = deepcopy(dict(_require_mapping(given, label)))
+        identifier = _require_id(record.get("hold_id"), f"{label}.hold_id")
+        declared = str(record.get("hold_hash") or "")
+        derived = hold_placement_hash(record)
+        if declared != derived:
+            _fail(
+                "INPUT_INVALID",
+                f"hold {identifier} does not re-derive its placement hash",
+                {"declared": declared, "derived": derived, "hold_id": identifier},
+            )
+        placed_authority = _hold_authority(
+            record.get("hold_authority"), f"{label}.authority"
+        )
+        release_fields = ("release_authority", "released_at", "release_hash")
+        present_release_fields = tuple(
+            field for field in release_fields if field in record
+        )
+        if present_release_fields:
+            missing_release_fields = tuple(
+                field for field in release_fields if field not in record
+            )
+            if missing_release_fields:
+                _fail(
+                    "INPUT_INVALID",
+                    f"hold {identifier} has an incomplete release record",
+                    {
+                        "hold_id": identifier,
+                        "missing": list(missing_release_fields),
+                        "present": list(present_release_fields),
+                    },
+                )
+            _require_id(record.get("released_at"), f"{label}.released_at")
+            release_authority = _hold_authority(
+                record.get("release_authority"), f"{label}.release_authority"
+            )
+            if (
+                release_authority["legal_matter_id"]
+                != placed_authority["legal_matter_id"]
+            ):
+                _fail(
+                    "HOLD_AUTHORITY_MISMATCHED",
+                    f"hold {identifier} was released under a different matter",
+                    {
+                        "hold_id": identifier,
+                        "placed_under": placed_authority["legal_matter_id"],
+                        "released_under": release_authority["legal_matter_id"],
+                    },
+                )
+            declared_release = str(record.get("release_hash") or "")
+            derived_release = hash_excluding(record, "release_hash")
+            if declared_release != derived_release:
+                _fail(
+                    "INPUT_INVALID",
+                    f"hold {identifier} does not re-derive its release hash",
+                    {
+                        "declared": declared_release,
+                        "derived": derived_release,
+                        "hold_id": identifier,
+                    },
+                )
+        return record
 
     def hold_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._holds))
@@ -347,13 +403,17 @@ class LegalHoldRegister:
                 f"the register does not hold {identifier}",
                 {"hold_id": identifier, "known": list(self.hold_ids())},
             )
-        return dict(self._holds[identifier])
+        return self._verified_copy(self._holds[identifier], f"holds[{identifier}]")
 
     def standing(self) -> tuple[dict[str, Any], ...]:
         """The holds that have not been released, in id order."""
+        verified = tuple(
+            self._verified_copy(record, f"holds[{identifier}]")
+            for identifier, record in sorted(self._holds.items())
+        )
         return tuple(
-            dict(record)
-            for _, record in sorted(self._holds.items())
+            record
+            for record in verified
             if not str(record.get("released_at") or "").strip()
         )
 
@@ -451,10 +511,11 @@ def release_legal_hold(
                 "released_under": granted["legal_matter_id"],
             },
         )
+    timestamp = _require_id(released_at, "released_at")
     released: dict[str, Any] = {
         **placed,
         "release_authority": granted,
-        "released_at": str(released_at),
+        "released_at": timestamp,
     }
     released["release_hash"] = hash_excluding(released, "release_hash")
     return released
@@ -530,6 +591,12 @@ def require_forget_permitted(
     The plan's ground is recorded in the refusal context rather than consulted:
     a hold outranks every ground, so there is no ground to check against.
     """
+    if not isinstance(register, LegalHoldRegister):
+        _fail(
+            "INPUT_INVALID",
+            "register must be an L06 LegalHoldRegister",
+            {"value_type": type(register).__name__},
+        )
     record = _require_mapping(plan, "plan")
     outcomes = _planned_outcomes(record)
     targeted = sorted(set(outcomes["erased"]) | set(outcomes["tombstoned"]))
@@ -595,7 +662,7 @@ def verify_deletion_execution(
     plan: Mapping[str, Any],
     execution: Mapping[str, Any],
     verified_at: str,
-    register: LegalHoldRegister | None = None,
+    register: LegalHoldRegister,
     candidate_classes: Mapping[str, str] | None = None,
     receipt_id: str | None = None,
 ) -> dict[str, Any]:
@@ -610,11 +677,9 @@ def verify_deletion_execution(
     outcomes = _planned_outcomes(plan_record)
     with _upstream("the plan being executed"):
         require_executable_forget(plan_record)
-    holds_checked: tuple[str, ...] = ()
-    if register is not None:
-        holds_checked = require_forget_permitted(
-            plan=plan_record, register=register, candidate_classes=candidate_classes
-        )
+    holds_checked = require_forget_permitted(
+        plan=plan_record, register=register, candidate_classes=candidate_classes
+    )
 
     report = _require_mapping(execution, "execution")
     executed_at = _require_id(report.get("executed_at"), "execution.executed_at")

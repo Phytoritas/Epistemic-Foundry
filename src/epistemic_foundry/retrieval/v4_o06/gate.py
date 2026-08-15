@@ -84,6 +84,7 @@ from ..v4_o05 import (
     SELECTED_DISPOSITION_POSITION,
     UNSEARCHED_STATE_POSITION,
     canonical_lane_order,
+    derive_content_addressed_record_identity,
     plan_disposition_vocabulary,
     receipt_state_vocabulary,
     require_plan_identity,
@@ -132,7 +133,8 @@ FINDING_CODES: dict[str, str] = {
     ),
     "WORK_CLASS_LANE_RULE_VIOLATED": (
         "the required-lane set contradicts the work class's own lane rule — an "
-        "exempt class demanded lanes, or a graded class required none"
+        "exempt class demanded lanes, or a graded class omitted its canonical "
+        "floor"
     ),
     "CERTIFICATE_REFUSED": (
         "the reconciled certificate does not satisfy the canonical "
@@ -147,8 +149,9 @@ FINDING_CODES: dict[str, str] = {
         "search being certified is not the search that was reconciled"
     ),
     "CLAIM_REFUSED": (
-        "the canonical schema refused the novelty assessment, so the claim the "
-        "gate would forward is not a valid assessment"
+        "the canonical schema refused the novelty assessment, or the assessment "
+        "does not re-derive its own hash, so the claim the gate would forward "
+        "is not a valid, untampered assessment"
     ),
     "CLAIM_CERTIFICATE_MISMATCH": (
         "the novelty assessment cites a different search-completeness "
@@ -188,6 +191,9 @@ GATE_ID_PREFIX = "SNG-"
 
 #: The gate's own decision receipt name.  Not a canonical schema enum value.
 GATE_NAME = "search-completeness-novelty-integration"
+
+#: The canonical schema that owns the E0-E5 required-lane floors.
+_QUERY_PLAN_SCHEMA = "query-plan"
 
 #: Positions in the certificate's ``completion_state`` ladder, declared from the
 #: not-required state through the passing state to the three degraded states.
@@ -276,15 +282,6 @@ def _digest_body(payload: Any) -> str:
     return sha256_of_payload(payload)[len(SHA256_PREFIX) :]
 
 
-def _derive_identity(
-    record: Mapping[str, Any], prefix: str, id_field: str, hash_field: str
-) -> tuple[str, str]:
-    body = {
-        key: value for key, value in record.items() if key not in {id_field, hash_field}
-    }
-    return prefix + _digest_body(body), hash_excluding(dict(record), hash_field)
-
-
 # -- declared vocabularies, read from the canonical schema ----------------
 
 
@@ -322,6 +319,33 @@ def novelty_ceiling_vocabulary() -> tuple[str, ...]:
 def work_class_vocabulary() -> tuple[str, ...]:
     """The epistemic work classes, read from the certificate schema."""
     return _scalar_enum("work_class")
+
+
+def _work_class_lane_floor(work_class: str) -> tuple[str, ...]:
+    """The non-waivable lane floor declared for one QueryPlan work class."""
+    document = default_registry().document(_QUERY_PLAN_SCHEMA)
+    for branch in document["allOf"]:
+        selector = branch["if"]["properties"]["work_class"]
+        declared_classes = selector.get("enum", [selector.get("const")])
+        if work_class not in declared_classes:
+            continue
+        rule = branch["then"]["properties"]["required_lanes"]
+        exact_floor = rule.get("const")
+        if isinstance(exact_floor, list):
+            return tuple(str(lane) for lane in exact_floor)
+        floor = tuple(
+            str(constraint["contains"]["const"])
+            for constraint in rule.get("allOf", [])
+        )
+        if floor or rule.get("maxItems") == 0:
+            return floor
+        break
+
+    return _fail(
+        "CERTIFICATE_REFUSED",
+        "the query-plan schema declares no required-lane floor for the work class",
+        {"work_class": work_class},
+    )
 
 
 def _disposition_tokens() -> tuple[str, str, str]:
@@ -487,8 +511,8 @@ def build_search_completeness_certificate(
     completion state and both claim ceilings are derived from the reconciliation
     rather than supplied.  The work class fixes the lane rule: the exempt class
     requires no lanes and reconciles every lane as unsearched, and any graded
-    class must name at least one required lane, each of which must have been
-    selected and conclusively searched for the run to complete.
+    class must include its canonical QueryPlan lane floor, each required lane
+    having been selected and conclusively searched for the run to complete.
     """
     record = require_plan_identity(plan)
     order = canonical_lane_order()
@@ -602,6 +626,20 @@ def build_search_completeness_certificate(
                 "a graded work class must name at least one required lane",
                 {"work_class": work},
             )
+        required_floor = _work_class_lane_floor(work)
+        missing_floor = [
+            lane for lane in required_floor if lane not in declared_required
+        ]
+        if missing_floor:
+            _fail(
+                "WORK_CLASS_LANE_RULE_VIOLATED",
+                "the required-lane set omits the work class's canonical lane floor",
+                {
+                    "missing": missing_floor,
+                    "required_lanes": declared_required,
+                    "work_class": work,
+                },
+            )
         not_selected = [
             lane
             for lane in declared_required
@@ -691,7 +729,7 @@ def build_search_completeness_certificate(
 def require_certificate_identity(certificate: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute a certificate's identifier and hash from its own content."""
     record = dict(_require_mapping(certificate, "certificate"))
-    derived_id, derived_hash = _derive_identity(
+    derived_id, derived_hash = derive_content_addressed_record_identity(
         record, CERTIFICATE_ID_PREFIX, "certificate_id", "certificate_hash"
     )
     if record.get("certificate_id") != derived_id or (
@@ -883,6 +921,14 @@ def derive_search_integrity_admissibility(
             "CLAIM_REFUSED",
             "the novelty assessment does not satisfy its canonical schema",
             {"errors": list(error.errors)},
+        )
+    recorded_hash = assessment.get("assessment_hash")
+    recomputed_hash = hash_excluding(dict(assessment), "assessment_hash")
+    if recorded_hash != recomputed_hash:
+        _fail(
+            "CLAIM_REFUSED",
+            "the novelty assessment does not re-derive its own hash",
+            {"recorded": recorded_hash, "recomputed": recomputed_hash},
         )
     if str(assessment.get("search_completeness_certificate_id")) != str(
         record["certificate_id"]

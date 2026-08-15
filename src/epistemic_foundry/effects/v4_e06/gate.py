@@ -742,6 +742,9 @@ def run_concurrency_gate(
         interleavings=interleavings,
         initial_revisions=initial_revisions,
     )
+    whole_gate_admissible = bool(
+        concurrency["serializable"] and not concurrency["refused"]
+    )
     receipts_by_id = {
         action["effect_receipt_id"]: action["effect_receipt"]
         for action in normalize_actions(actions).values()
@@ -750,7 +753,7 @@ def run_concurrency_gate(
     settled_receipts: list[dict[str, Any]] = []
     reconciliation: dict[str, Any] | None = None
     refusal: dict[str, Any] | None = None
-    if concurrency["serializable"]:
+    if whole_gate_admissible:
         agreed = next(
             entry
             for entry in concurrency["settlements"]
@@ -791,7 +794,7 @@ def run_concurrency_gate(
         ),
     }
     report["reconciled"] = bool(
-        concurrency["serializable"]
+        whole_gate_admissible
         and refusal is None
         and reconciliation is not None
         and reconciliation["reconciled"]

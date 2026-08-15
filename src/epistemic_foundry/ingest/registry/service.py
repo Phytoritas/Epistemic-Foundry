@@ -600,7 +600,6 @@ def _verify_committed(
     *,
     request: Mapping[str, Any],
     ports: RegistrationPorts,
-    authorization: LeaseAuthorization | None = None,
 ) -> DocumentRegistration:
     registration = DocumentRegistration.from_payload(committed.registration)
     if registration["request_hash"] != request["request_hash"]:
@@ -618,7 +617,7 @@ def _verify_committed(
     )
     _verify_action_intent(
         intent,
-        run_id=source.effect.run_id,
+        run_id=event.run_id,
         target_ref=source.artifact_id,
         request=request,
     )
@@ -720,11 +719,11 @@ def _verify_committed(
         or cas.registration_id != registration.registration_id
         or cas.registration_hash != registration.registration_hash
         or cas.request_hash != request["request_hash"]
-        or cas.fencing_token is None
+        or isinstance(cas.fencing_token, bool)
+        or not isinstance(cas.fencing_token, int)
+        or cas.fencing_token < 1
     ):
         fail(DOCUMENT_REGISTRATION_INCOMPLETE, "committed CAS evidence is incomplete")
-    if authorization is not None and cas.fencing_token != authorization.fencing_token:
-        fail(DOCUMENT_STALE_FENCING_TOKEN, "committed registration used another fencing token")
     return registration
 
 
@@ -817,7 +816,6 @@ def register_document(
                 existing,
                 request=request_payload,
                 ports=ports,
-                authorization=authorization,
             )
         except DocumentRegistryError as error:
             if error.code == DOCUMENT_IDEMPOTENCY_CONFLICT:
@@ -836,7 +834,6 @@ def register_document(
                 existing,
                 request=request_payload,
                 ports=ports,
-                authorization=authorization,
             )
         return _result_envelope(
             invocation=node,
@@ -887,7 +884,6 @@ def register_document(
         committed,
         request=request_payload,
         ports=ports,
-        authorization=authorization,
     )
     return _result_envelope(
         invocation=node,

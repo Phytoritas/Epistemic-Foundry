@@ -59,6 +59,7 @@ from ...domain.hashing import (
     SHA256_PREFIX,
     hash_excluding,
     is_schema_digest,
+    sha256_hex,
     sha256_of_payload,
 )
 from ...evaluation.novelty_layers import NoveltyVectorRefused, build_novelty_vector
@@ -263,22 +264,32 @@ def _digest_body(payload: Any) -> str:
     return sha256_of_payload(payload)[len(SHA256_PREFIX) :]
 
 
+def derive_content_addressed_record_identity(
+    record: Mapping[str, Any], prefix: str, id_field: str, hash_field: str
+) -> tuple[str, str]:
+    """Derive a record's content-addressed identifier and canonical hash.
+
+    This is O05's authoritative derivation rule.  Verifiers must call it rather
+    than copy its implementation, so producer and verifier cannot drift.
+    """
+    body = {
+        key: value for key, value in record.items() if key not in {id_field, hash_field}
+    }
+    derived_id = prefix + _digest_body(body)
+    identified = {**body, id_field: derived_id}
+    return derived_id, hash_excluding(identified, hash_field)
+
+
 def _identified(
     record: dict[str, Any], prefix: str, id_field: str, hash_field: str
 ) -> dict[str, Any]:
     """Attach a content-derived identifier and the record's own hash."""
-    record[id_field] = prefix + _digest_body(record)
-    record[hash_field] = hash_excluding(record, hash_field)
+    derived_id, derived_hash = derive_content_addressed_record_identity(
+        record, prefix, id_field, hash_field
+    )
+    record[id_field] = derived_id
+    record[hash_field] = derived_hash
     return record
-
-
-def _derive_identity(
-    record: Mapping[str, Any], prefix: str, id_field: str, hash_field: str
-) -> tuple[str, str]:
-    body = {
-        key: value for key, value in record.items() if key not in {id_field, hash_field}
-    }
-    return prefix + _digest_body(body), hash_excluding(dict(record), hash_field)
 
 
 # -- declared vocabularies ------------------------------------------------
@@ -530,7 +541,7 @@ def build_evolution_retrieval_plan(
 def require_plan_identity(plan: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute a retrieval plan's identifier and hash from its own content."""
     record = dict(_require_mapping(plan, "plan"))
-    derived_id, derived_hash = _derive_identity(
+    derived_id, derived_hash = derive_content_addressed_record_identity(
         record, PLAN_ID_PREFIX, "plan_id", "plan_hash"
     )
     if record.get("plan_id") != derived_id or record.get("plan_hash") != derived_hash:
@@ -706,6 +717,19 @@ def emit_searched_lane_receipt(
             "the lane returned documents the pinned snapshot never pinned",
             {"document_ids": escaped, "lane": lane},
         )
+    after_as_of = sorted(
+        set(results) & set(record.get("excluded_document_ids") or [])
+    )
+    if after_as_of:
+        _fail(
+            "DOCUMENT_AFTER_AS_OF",
+            "the lane returned documents dated after the plan's as-of bound",
+            {
+                "as_of_date": record.get("as_of_date"),
+                "document_ids": after_as_of,
+                "lane": lane,
+            },
+        )
     if not isinstance(excluded_count, int) or isinstance(excluded_count, bool):
         _fail(
             "INPUT_INVALID",
@@ -744,7 +768,7 @@ def emit_searched_lane_receipt(
             )
         ],
         "plan_hash": str(record["plan_hash"]),
-        "query_hash": sha256_of_payload(text),
+        "query_hash": sha256_hex(text.encode("utf-8")),
         "query_plan_id": str(record["query_plan_id"]),
         "query_text": text,
         "recall_proxy": None,
@@ -829,6 +853,12 @@ def assess_layered_novelty(
     combination, and it is refused rather than downgraded, because a downgrade
     would leave the caller's false claim in the record.
     """
+    if type(external_search_completed) is not bool:
+        _fail(
+            "INPUT_INVALID",
+            "external_search_completed must be a boolean",
+            {"external_search_completed": external_search_completed},
+        )
     record = require_plan_identity(plan)
     try:
         bounded = require_boundary_identity(boundary)
@@ -918,7 +948,7 @@ def assess_layered_novelty(
                 "search_completeness_certificate_id",
             ),
             uncertainties=declared_uncertainties,
-            external_search_completed=bool(external_search_completed),
+            external_search_completed=external_search_completed,
             novelty_vector_id=vector_id,
             computed_at=str(assessment["assessed_at"]),
         )
@@ -933,7 +963,7 @@ def assess_layered_novelty(
         "boundary_hash": str(bounded["boundary_hash"]),
         "boundary_id": str(bounded["boundary_id"]),
         "candidate_id": subject,
-        "external_search_completed": bool(external_search_completed),
+        "external_search_completed": external_search_completed,
         "inherited_ceiling": str(assessment[ceiling_field]),
         "inherited_status": str(assessment[status_field]),
         "layer_scores": scores,
@@ -951,7 +981,7 @@ def assess_layered_novelty(
 def require_layered_novelty_identity(layered: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute a layered novelty record's identifier and hash from its content."""
     record = dict(_require_mapping(layered, "layered_novelty"))
-    derived_id, derived_hash = _derive_identity(
+    derived_id, derived_hash = derive_content_addressed_record_identity(
         record, LAYERED_ID_PREFIX, "layered_novelty_id", "layered_novelty_hash"
     )
     if record.get("layered_novelty_id") != derived_id or (
@@ -1192,7 +1222,7 @@ def require_acquisition_plan_identity(
 ) -> dict[str, Any]:
     """Recompute an acquisition plan's identifier and hash from its own content."""
     record = dict(_require_mapping(acquisition_plan, "acquisition_plan"))
-    derived_id, derived_hash = _derive_identity(
+    derived_id, derived_hash = derive_content_addressed_record_identity(
         record,
         ACQUISITION_ID_PREFIX,
         "acquisition_plan_id",

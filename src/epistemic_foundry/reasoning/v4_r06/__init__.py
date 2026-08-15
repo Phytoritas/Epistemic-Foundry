@@ -21,12 +21,14 @@ from .gate import (
     identification_statuses,
     scope_scalar_fields,
 )
+from .runtime import apply_safe_typed_crossover
 
 __all__ = [
     "COMPATIBILITY_AXES",
     "COMPATIBLE_TOKEN",
     "FINDING_CODES",
     "CrossoverSafetyRefused",
+    "apply_safe_typed_crossover",
     "derive_crossover_safety",
     "evaluate_crossover_safety",
     "genome_reference_fields",

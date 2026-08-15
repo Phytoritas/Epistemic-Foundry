@@ -661,7 +661,13 @@ def require_admissible(receipt: Mapping[str, Any]) -> None:
     one; ``context["findings"]`` is the complete answer, exactly as it appears
     in the receipt.
     """
-    record = _require_mapping(receipt, "receipt")
+    record = dict(_require_mapping(receipt, "receipt"))
+    if hash_excluding(record, "receipt_hash") != record.get("receipt_hash"):
+        _fail(
+            "INPUT_INVALID",
+            "the intake receipt does not re-derive its own hash",
+            {"receipt_id": record.get("receipt_id")},
+        )
     if record.get("admitted"):
         return
     findings = list(record.get("findings") or [])

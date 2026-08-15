@@ -288,7 +288,11 @@ def migrate_legacy_evolution_run_spec(
         raise LegacyRunSpecResolutionRequired(
             "immutable resolution evidence artifact IDs are required"
         )
-    source_run_id = str(legacy_spec.get("evolution_run_id", ""))
+    source_run_id = legacy_spec.get("evolution_run_id")
+    if not isinstance(source_run_id, str) or not source_run_id.strip():
+        raise LegacyRunSpecResolutionRequired(
+            "legacy artifact evolution_run_id must be a non-empty string"
+        )
     if not target_evolution_run_id or target_evolution_run_id == source_run_id:
         raise LegacyRunSpecResolutionRequired(
             "migration requires a distinct explicit target_evolution_run_id"

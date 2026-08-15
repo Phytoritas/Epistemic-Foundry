@@ -20,6 +20,7 @@ from .integration import (
     seal_integration_record,
     verify_integration,
 )
+from .runtime import derive_integration_record
 
 __all__ = [
     "ADMISSION_DEFERRAL",
@@ -37,6 +38,7 @@ __all__ = [
     "LockEvent",
     "WaitEdge",
     "integration_hash_matches",
+    "derive_integration_record",
     "require_integrated_run",
     "seal_integration_record",
     "verify_integration",

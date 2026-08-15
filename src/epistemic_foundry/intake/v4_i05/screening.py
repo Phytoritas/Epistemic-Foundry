@@ -361,6 +361,8 @@ def _screen_submission(submission: Any, position: int) -> dict[str, Any]:
         record = screen_genome(
             submission.get(GENOME_KEY), genome_kind=str(submission[KIND_KEY])
         )
+        record["submission_index"] = position
+        record["record_hash"] = hash_excluding(record, "record_hash")
     else:
         codes = ["SUBMISSION_MALFORMED"]
         record = {
@@ -372,9 +374,11 @@ def _screen_submission(submission: Any, position: int) -> dict[str, Any]:
             "reasons": {code: FINDING_CODES[code] for code in codes},
             "screen_detail": {"submitted_type": type(submission).__name__},
             "signature": None,
+            "record_hash": None,
+            "submission_index": position,
         }
         record["record_hash"] = hash_excluding(record, "record_hash")
-    return {**record, "submission_index": position}
+    return record
 
 
 def screen_submissions(
@@ -389,7 +393,9 @@ def screen_submissions(
     what it sent; every derived list is sorted, so the report is a pure
     function of the batch.
     """
-    if isinstance(submissions, (str, bytes, Mapping)):
+    if isinstance(submissions, (str, bytes, Mapping)) or not isinstance(
+        submissions, Sequence
+    ):
         _fail(
             "INPUT_INVALID",
             "submissions must be a sequence of submission envelopes",

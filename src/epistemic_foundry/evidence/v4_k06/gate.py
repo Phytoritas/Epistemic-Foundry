@@ -50,8 +50,10 @@ from typing import Any, Mapping, Sequence
 from ...contracts import ContractViolation, validate_artifact
 from ...domain.hashing import hash_excluding, sha256_of_payload
 from ...retrieval.v4_o05 import (
+    RECEIPT_ID_PREFIX,
     RECEIPT_SCHEMA,
     AcquisitionError,
+    derive_content_addressed_record_identity,
     require_plan_identity,
 )
 from ...security.v4_s05 import (
@@ -131,8 +133,9 @@ FINDING_CODES: dict[str, str] = {
         "this gate never re-derives a plan to obtain an admission it was denied"
     ),
     "RECEIPT_REFUSED": (
-        "the lane receipt does not validate against its canonical schema, so "
-        "whether it escaped the evidence boundary is undecidable"
+        "the lane receipt does not validate against its canonical schema or "
+        "re-derive its content-bound identity and self-hash, so whether it "
+        "escaped the evidence boundary is undecidable"
     ),
     "SNAPSHOT_REFUSED": (
         "the sealed corpus boundaries refused the snapshot's own identity, so "
@@ -227,15 +230,6 @@ def _identified(
     record[id_field] = prefix + _digest_body(record)
     record[hash_field] = hash_excluding(record, hash_field)
     return record
-
-
-def _derive_identity(
-    record: Mapping[str, Any], prefix: str, id_field: str, hash_field: str
-) -> tuple[str, str]:
-    body = {
-        key: value for key, value in record.items() if key not in {id_field, hash_field}
-    }
-    return prefix + _digest_body(body), hash_excluding(dict(record), hash_field)
 
 
 def _concealed_documents(partition: Mapping[str, Any]) -> list[str]:
@@ -467,7 +461,7 @@ def bind_evidence_holdout_version(
 def require_version_identity(version: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute a bound version's identifier and hash from its own content."""
     record = dict(_require_mapping(version, "version"))
-    derived_id, derived_hash = _derive_identity(
+    derived_id, derived_hash = derive_content_addressed_record_identity(
         record, VERSION_ID_PREFIX, "version_id", "version_hash"
     )
     if record.get("version_id") != derived_id or (
@@ -589,10 +583,10 @@ def admit_search_results_against_version(
 ) -> dict[str, Any]:
     """Admit an O05 lane receipt's results against the bound evidence version.
 
-    The receipt must validate against its canonical schema, must pin the bound
-    snapshot when it pins one at all, and must not return a document the
-    partition conceals — the case of a search escaping into the hidden holdout
-    while it ran.
+    The receipt must validate against its canonical schema, re-derive its
+    content-bound identity and self-hash, pin the bound snapshot when it pins
+    one at all, and not return a document the partition conceals — the case of
+    a search escaping into the hidden holdout while it ran.
     """
     bound = require_version_identity(version)
     lane_receipt = dict(_require_mapping(receipt, "receipt"))
@@ -603,6 +597,34 @@ def admit_search_results_against_version(
             "RECEIPT_REFUSED",
             str(error),
             {"errors": list(error.errors), "lane": lane_receipt.get("lane")},
+    )
+
+    try:
+        derived_receipt_id, derived_receipt_hash = (
+            derive_content_addressed_record_identity(
+                lane_receipt, RECEIPT_ID_PREFIX, "receipt_id", "receipt_hash"
+            )
+        )
+    except (TypeError, ValueError) as error:
+        _fail(
+            "RECEIPT_REFUSED",
+            "the lane receipt cannot be canonically hashed",
+            {"error": str(error), "lane": lane_receipt.get("lane")},
+        )
+        raise  # pragma: no cover - _fail always raises
+    if lane_receipt.get("receipt_id") != derived_receipt_id or (
+        lane_receipt.get("receipt_hash") != derived_receipt_hash
+    ):
+        _fail(
+            "RECEIPT_REFUSED",
+            "the lane receipt does not re-derive its content-bound identity",
+            {
+                "derived_receipt_hash": derived_receipt_hash,
+                "derived_receipt_id": derived_receipt_id,
+                "lane": lane_receipt.get("lane"),
+                "stated_receipt_hash": lane_receipt.get("receipt_hash"),
+                "stated_receipt_id": lane_receipt.get("receipt_id"),
+            },
         )
 
     # A sentinel receipt pins no snapshot; an execution receipt does, and it
@@ -643,7 +665,7 @@ def admit_candidate_execution_against_version(
     firewall: VerifierFirewall,
     candidate_kind: str,
     target_manifest: Mapping[str, Any],
-    hard_limits: Mapping[str, Any],
+    budget_envelope: Mapping[str, Any],
     effect_receipt_channel_id: str,
     qualification_id: str | None = None,
 ) -> dict[str, Any]:
@@ -669,7 +691,9 @@ def admit_candidate_execution_against_version(
         qualification = qualify_candidate_execution(
             candidate_kind=_require_text(candidate_kind, "candidate_kind"),
             target_manifest=dict(_require_mapping(target_manifest, "target_manifest")),
-            hard_limits=dict(_require_mapping(hard_limits, "hard_limits")),
+            budget_envelope=dict(
+                _require_mapping(budget_envelope, "budget_envelope")
+            ),
             effect_receipt_channel_id=_require_text(
                 effect_receipt_channel_id, "effect_receipt_channel_id"
             ),
@@ -686,6 +710,9 @@ def admit_candidate_execution_against_version(
         raise  # pragma: no cover - _fail always raises
 
     admission: dict[str, Any] = {
+        "budget_enforcement": qualification["budget_enforcement"],
+        "budget_hash": qualification["budget_hash"],
+        "budget_id": qualification["budget_id"],
         "candidate_kind": str(qualification["candidate_kind"]),
         "evaluator_bundle_hash": str(bound["evaluator_bundle_hash"]),
         "gate": "candidate_execution",
@@ -727,31 +754,56 @@ def admit_evaluator_feedback_against_version(
                 "firewall_sealed_hash": firewall.sealed_hash,
             },
         )
-    observed = [
-        _require_text(value, f"feedback_artifact_ids[{position}]")
-        for position, value in enumerate(
-            _require_sequence(feedback_artifact_ids, "feedback_artifact_ids")
-        )
-    ]
+    normalized_feedback_ids = sorted(
+        [
+            _require_text(value, f"feedback_artifact_ids[{position}]")
+            for position, value in enumerate(
+                _require_sequence(feedback_artifact_ids, "feedback_artifact_ids")
+            )
+        ]
+    )
+    normalized_surfaces = sorted(
+        {
+            _require_text(value, f"surfaces_checked[{position}]")
+            for position, value in enumerate(
+                _require_sequence(surfaces_checked, "surfaces_checked")
+            )
+        }
+    )
+    normalized_access_log_id = _require_text(
+        access_log_artifact_id, "access_log_artifact_id"
+    )
+    normalized_similarity_alerts = sorted(
+        [
+            _require_text(value, f"similarity_alerts[{position}]")
+            for position, value in enumerate(
+                _require_sequence(similarity_alerts, "similarity_alerts")
+            )
+        ]
+    )
+    normalized_run_or_bundle_id = _require_text(
+        run_or_bundle_id, "run_or_bundle_id"
+    )
     # A deterministic audit id keeps the receipt re-derivable: the S05 builder
     # would otherwise mint a random one, and a random field cannot be replayed.
     audit_id = LEAKAGE_AUDIT_ID_PREFIX + _digest_body(
         {
-            "feedback_artifact_ids": sorted(observed),
-            "run_or_bundle_id": str(run_or_bundle_id),
+            "access_log_artifact_id": normalized_access_log_id,
+            "feedback_artifact_ids": normalized_feedback_ids,
+            "run_or_bundle_id": normalized_run_or_bundle_id,
+            "similarity_alerts": normalized_similarity_alerts,
+            "surfaces_checked": normalized_surfaces,
             "version_id": str(bound["version_id"]),
         }
     )
     try:
         audit = build_leakage_audit(
             firewall=firewall,
-            run_or_bundle_id=_require_text(run_or_bundle_id, "run_or_bundle_id"),
-            surfaces_checked=list(surfaces_checked),
-            observed_artifact_ids=observed,
-            access_log_artifact_id=_require_text(
-                access_log_artifact_id, "access_log_artifact_id"
-            ),
-            similarity_alerts=list(similarity_alerts),
+            run_or_bundle_id=normalized_run_or_bundle_id,
+            surfaces_checked=normalized_surfaces,
+            observed_artifact_ids=normalized_feedback_ids,
+            access_log_artifact_id=normalized_access_log_id,
+            similarity_alerts=normalized_similarity_alerts,
             leakage_audit_id=audit_id,
         )
     except ThreatControlError as error:
@@ -774,7 +826,7 @@ def admit_evaluator_feedback_against_version(
         )
 
     admission: dict[str, Any] = {
-        "admitted_feedback_artifact_ids": sorted(observed),
+        "admitted_feedback_artifact_ids": normalized_feedback_ids,
         "gate": "evaluator_feedback",
         "leakage_audit": dict(audit),
         "leakage_audit_id": str(audit["leakage_audit_id"]),

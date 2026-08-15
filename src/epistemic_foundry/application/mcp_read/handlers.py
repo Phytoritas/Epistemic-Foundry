@@ -15,6 +15,7 @@ from typing import Any
 from ..mcp_common.contracts import (
     AuthContext,
     McpContractError,
+    READ_MODEL_STATES,
     ReadModelPort,
     ReadOutcome,
     ToolCatalog,
@@ -57,21 +58,50 @@ class ReadToolHandler:
             raise McpContractError(
                 "INTERNAL", "read-model provider returned a non-canonical outcome"
             )
-        if spec.confidentiality_concealment and not outcome.found:
+        if not isinstance(outcome.found, bool):
+            raise McpContractError(
+                "INTERNAL", "read-model provider returned a non-boolean found flag"
+            )
+        if not isinstance(outcome.state, str) or outcome.state not in READ_MODEL_STATES:
+            raise McpContractError(
+                "INTERNAL", "read-model provider returned an unknown read-model state"
+            )
+        if outcome.data is not None and not isinstance(outcome.data, Mapping):
+            raise McpContractError(
+                "INTERNAL", "read-model provider data must be a mapping or null"
+            )
+        if outcome.reason is not None and not isinstance(outcome.reason, str):
+            raise McpContractError(
+                "INTERNAL",
+                "read-model provider degradation reason must be a string or null",
+            )
+        if outcome.state == "READY":
+            if not outcome.found:
+                raise McpContractError("INTERNAL", "READY requires found=True")
+            if outcome.data is None:
+                raise McpContractError(
+                    "INTERNAL", "READY requires a mapping data payload"
+                )
+        elif outcome.state == "EMPTY_CONFIRMED":
+            if outcome.data is not None or outcome.reason is not None:
+                raise McpContractError(
+                    "INTERNAL",
+                    "EMPTY_CONFIRMED requires data=None and reason=None",
+                )
+        elif outcome.state == "DEGRADED" and (
+            outcome.reason is None or outcome.reason == ""
+        ):
+            raise McpContractError(
+                "INTERNAL", "DEGRADED requires a non-empty degradation reason"
+            )
+        if (
+            spec.confidentiality_concealment
+            and not outcome.found
+            and outcome.state == "EMPTY_CONFIRMED"
+        ):
             raise McpContractError(
                 "NOT_FOUND",
                 "the resource does not exist in the authorized scope",
-            )
-        if outcome.state == "EMPTY_CONFIRMED" and outcome.reason is not None:
-            raise McpContractError(
-                "INTERNAL",
-                "EMPTY_CONFIRMED cannot carry a degradation reason",
-            )
-        if outcome.state == "READY" and outcome.data is None:
-            raise McpContractError("INTERNAL", "READY requires a data payload")
-        if outcome.state in {"EMPTY_CONFIRMED"} and outcome.data is not None:
-            raise McpContractError(
-                "INTERNAL", "EMPTY_CONFIRMED cannot carry a data payload"
             )
         return result_envelope(
             spec,

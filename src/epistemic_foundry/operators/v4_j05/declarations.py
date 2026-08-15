@@ -162,6 +162,7 @@ PROMPT_HASH_FIELD = "prompt_hash"
 
 #: Operator specification fields.
 OPERATOR_ID_FIELD = "operator_id"
+OPERATOR_HASH_FIELD = "operator_hash"
 OPERATOR_CLASS_FIELD = "operator_class"
 INPUT_KINDS_FIELD = "input_genome_types"
 OUTPUT_KIND_FIELD = "output_genome_type"
@@ -282,6 +283,7 @@ def operator_contract() -> dict[str, Any]:
         OPERATOR_SPEC_KIND,
         (
             OPERATOR_ID_FIELD,
+            OPERATOR_HASH_FIELD,
             OPERATOR_CLASS_FIELD,
             INPUT_KINDS_FIELD,
             OUTPUT_KIND_FIELD,

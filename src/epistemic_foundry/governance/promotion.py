@@ -730,23 +730,34 @@ class PromotionCommitter:
             raise MissingEffectReceipt(
                 "crash or interruption before EffectReceipt reconciliation cannot promote"
             )
+        effect_receipt_record = dict(effect_receipt)
         try:
-            validate_artifact("effect-receipt", dict(effect_receipt))
+            validate_artifact("effect-receipt", effect_receipt_record)
         except ContractViolation as exc:
             raise MissingEffectReceipt(str(exc)) from exc
-        if effect_receipt.get("receipt_id") != decision.get("effect_receipt_id"):
+        claimed_receipt_hash = effect_receipt_record.get("receipt_hash")
+        derived_receipt_hash = hash_excluding(effect_receipt_record, "receipt_hash")
+        if claimed_receipt_hash != derived_receipt_hash:
+            raise MissingEffectReceipt(
+                "EffectReceipt receipt_hash mismatch: "
+                f"claimed {claimed_receipt_hash!r}; derived {derived_receipt_hash!r}"
+            )
+        if effect_receipt_record.get("receipt_id") != decision.get("effect_receipt_id"):
             raise MissingEffectReceipt("EffectReceipt ID does not resolve PromotionDecision")
-        if effect_receipt.get("intent_id") != decision.get("commit_action_intent_id"):
+        if effect_receipt_record.get("intent_id") != decision.get(
+            "commit_action_intent_id"
+        ):
             raise MissingEffectReceipt("EffectReceipt does not resolve commit ActionIntent")
-        if effect_receipt.get("idempotency_key") != key:
+        if effect_receipt_record.get("idempotency_key") != key:
             raise MissingEffectReceipt("EffectReceipt idempotency key does not match decision")
 
         verdict = str(decision["decision"])
         state_changed = verdict in {"PROMOTE", "CONDITIONAL"}
         allowed_statuses = {"SUCCEEDED"} if state_changed else {"SUCCEEDED", "NOT_EXECUTED"}
-        if effect_receipt.get("status") not in allowed_statuses:
+        if effect_receipt_record.get("status") not in allowed_statuses:
             raise MissingEffectReceipt(
-                f"EffectReceipt status {effect_receipt.get('status')!r} does not resolve commit"
+                f"EffectReceipt status {effect_receipt_record.get('status')!r} "
+                "does not resolve commit"
             )
 
         new_candidate = copy.deepcopy(dict(candidate))
@@ -762,14 +773,14 @@ class PromotionCommitter:
                     "from_level": previous_level,
                     "to_level": decision["granted_level"],
                     "candidate_revision": candidate_revision + 1,
-                    "effect_receipt_id": effect_receipt["receipt_id"],
+                    "effect_receipt_id": effect_receipt_record["receipt_id"],
                 }
             ]
 
         result = {
             "candidate": new_candidate,
             "decision_id": decision["decision_id"],
-            "effect_receipt_id": effect_receipt["receipt_id"],
+            "effect_receipt_id": effect_receipt_record["receipt_id"],
             "request_hash": request_hash,
             "state_changed": state_changed,
             "replayed": False,
@@ -780,6 +791,21 @@ class PromotionCommitter:
 
 def promoted(decision: Mapping[str, Any]) -> bool:
     """True only when this immutable decision newly grants a level."""
-    return decision.get("decision") in {"PROMOTE", "CONDITIONAL"} and decision.get(
+    decision_record = dict(decision)
+    try:
+        validate_artifact("promotion-decision", decision_record)
+    except ContractViolation as exc:
+        raise PromotionRefused(str(exc)) from exc
+    claimed_decision_hash = decision_record.get("decision_hash")
+    derived_decision_hash = hash_excluding(decision_record, "decision_hash")
+    if claimed_decision_hash != derived_decision_hash:
+        raise PromotionRefused(
+            "PromotionDecision decision_hash mismatch: "
+            f"claimed {claimed_decision_hash!r}; derived {derived_decision_hash!r}"
+        )
+    return decision_record.get("decision") in {
+        "PROMOTE",
+        "CONDITIONAL",
+    } and decision_record.get(
         "granted_level"
     ) is not None

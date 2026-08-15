@@ -28,8 +28,9 @@ score on one can never stand in for the gates on the others (EF4-I45).
   importing the ``validation`` component: doing so would close a new top-level
   ``evaluation``↔``validation`` import cycle that ADR-034's fingerprinted
   allowlist does not permit.  The receipt is instead verified as a self-sealing
-  artifact — it must re-derive its own hash, name this candidate, and carry a
-  boolean advancement verdict — and it is *bound* to this exact Q05 clearance:
+  artifact — it must name the V05 advancement gate, re-derive its own hash, name
+  this candidate, and carry a boolean advancement verdict — and it is *bound*
+  to this exact Q05 clearance:
   the advancement receipt's recorded statistical-admissibility hash must equal
   the Q05 receipt's own hash, so the two sealed verdicts provably describe one
   governed selection rather than two unrelated ones stitched together.
@@ -76,6 +77,13 @@ from ...verifier_firewall.firewall import CANDIDATE_GENERATING_ROLES
 from ..v4_q05 import ADMIT as STATISTICAL_ADMIT
 from ..v4_q05 import GATE_NAME as STATISTICAL_GATE_NAME
 
+#: The opaque V05 component identity this gate composes.  Importing V05 would
+#: close a forbidden top-level ``evaluation``↔``validation`` cycle, so the
+#: issuer name is pinned at this boundary exactly as P06 pins the same receipt.
+#: It is a component identity, not a canonical schema vocabulary token.
+COMPOSED_VALIDATION_GATE_NAME = "validation-cascade-advancement"
+COMPOSED_VALIDATION_GATE_ID_PREFIX = "VCA-"
+
 #: Every way this gate refuses, and why that refusal exists.  A refusal whose
 #: code is absent here is a bug, not a decision, so ``_fail`` checks membership
 #: and every finding code below is exercised by the negative suite.
@@ -105,9 +113,9 @@ FINDING_CODES: dict[str, str] = {
         "cannot be trusted as the statistical clearance this gate composes"
     ),
     "ADVANCEMENT_RECEIPT_UNVERIFIED": (
-        "the validation-advancement receipt does not re-derive its own hash or "
-        "carries no boolean advancement verdict, so it is not the self-sealing "
-        "advancement record this gate composes"
+        "the validation-advancement receipt does not name the owning gate, "
+        "re-derive its own hash or carry a boolean advancement verdict, so it "
+        "is not the self-sealing advancement record this gate composes"
     ),
     "ADVANCEMENT_ADMISSIBILITY_UNBOUND": (
         "the advancement receipt's recorded statistical-admissibility hash does "
@@ -295,14 +303,43 @@ def _verify_advancement(
     Importing ``validation.v4_v05`` to reuse its constants would close a new
     top-level ``evaluation``↔``validation`` import cycle outside ADR-034's
     fingerprinted allowlist.  So the advancement receipt is treated as a
-    self-sealing artifact: it must re-derive its own hash, carry a boolean
-    advancement verdict, and name this candidate.  It is then bound to this exact
-    Q05 clearance — its recorded statistical-admissibility hash must equal the
-    Q05 receipt's own hash — so a forged advancement record cannot claim a
-    clearance it never composed.  Whether the receipt *advanced* is decided in
-    the governance phase, not here.
+    self-sealing artifact: it must name the owning V05 gate, re-derive its own
+    hash, carry a boolean advancement verdict, and name this candidate.  It is
+    then bound to this exact Q05 clearance — its recorded
+    statistical-admissibility hash must equal the Q05 receipt's own hash — so a
+    foreign advancement record cannot claim a clearance it never composed.
+    Whether the receipt *advanced* is decided in the governance phase, not here.
     """
     record = _require_mapping(advancement_receipt, "advancement_receipt")
+    if str(record.get("gate")) != COMPOSED_VALIDATION_GATE_NAME:
+        _fail(
+            "ADVANCEMENT_RECEIPT_UNVERIFIED",
+            "the receipt was not produced by the validation-cascade advancement gate",
+            {"gate": record.get("gate")},
+        )
+    expected_gate_id = (
+        COMPOSED_VALIDATION_GATE_ID_PREFIX
+        + sha256_hex(
+            canonical_json(
+                {
+                    "candidate_id": record.get(CANDIDATE_FIELD),
+                    "cascade_plan_id": record.get("cascade_plan_id"),
+                    "created_at": record.get("created_at"),
+                    "decision": record.get("decision"),
+                    "statistical_admissibility_receipt_hash": record.get(
+                        ADVANCEMENT_ADMISSIBILITY_HASH_FIELD
+                    ),
+                }
+            )
+        )[len("sha256:") :]
+    )
+    supplied_gate_id = record.get("gate_id")
+    if not isinstance(supplied_gate_id, str) or supplied_gate_id != expected_gate_id:
+        _fail(
+            "ADVANCEMENT_RECEIPT_UNVERIFIED",
+            "the advancement receipt does not re-derive its V05 gate id",
+            {"recorded": supplied_gate_id, "recomputed": expected_gate_id},
+        )
     if hash_excluding(dict(record), "receipt_hash") != record.get("receipt_hash"):
         _fail(
             "ADVANCEMENT_RECEIPT_UNVERIFIED",
@@ -352,6 +389,17 @@ def _verify_calibration(
             "the calibration report does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
         )
+    claimed_report_hash = record.get("report_hash")
+    derived_report_hash = hash_excluding(record, "report_hash")
+    if derived_report_hash != claimed_report_hash:
+        _fail(
+            "CALIBRATION_CONTRACT_VIOLATED",
+            "the calibration report does not re-derive its own hash",
+            {
+                "claimed_report_hash": claimed_report_hash,
+                "derived_report_hash": derived_report_hash,
+            },
+        )
     if str(record.get(CALIBRATION_EVALUATION_FIELD)) != evaluation_id:
         _fail(
             "CALIBRATION_EVALUATION_MISMATCH",
@@ -384,6 +432,17 @@ def _verify_selective_report(
             "SELECTIVE_REPORT_CONTRACT_VIOLATED",
             "the selective-inference report does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
+        )
+    claimed_report_hash = record.get("report_hash")
+    derived_report_hash = hash_excluding(record, "report_hash")
+    if derived_report_hash != claimed_report_hash:
+        _fail(
+            "SELECTIVE_REPORT_CONTRACT_VIOLATED",
+            "the selective-inference report does not re-derive its own hash",
+            {
+                "claimed_report_hash": claimed_report_hash,
+                "derived_report_hash": derived_report_hash,
+            },
         )
     if str(record.get(CANDIDATE_FIELD)) != candidate_id:
         _fail(

@@ -136,6 +136,42 @@ const KIND_LAYER = OBJECT_FREEZE({
   RECEIPT: "ARTIFACT",
 });
 
+const IDENTITY_NAMESPACE_KIND = OBJECT_FREEZE({
+  PACKAGE_NAME: "PACKAGE",
+  SCHEMA_ID: "SCHEMA",
+  WORKFLOW_ID: "WORKFLOW",
+  WORK_PACKAGE_ID: "WORK_PACKAGE",
+  SYMBOL_ID: "CODE_SYMBOL",
+  DOCUMENT_ID: "PAPER",
+  DATASET_ID: "DATASET",
+  CLAIM_ID: "CLAIM",
+  EVIDENCE_ID: "EVIDENCE",
+  ARTIFACT_ID: "ARTIFACT",
+  TEST_ID: "TEST",
+  SKILL_ID: "SKILL",
+  HOOK_ID: "HOOK",
+  MCP_TOOL_ID: "MCP_TOOL",
+  DECISION_ID: "DECISION",
+  RECEIPT_ID: "RECEIPT",
+});
+
+const EDGE_TARGET_KINDS = OBJECT_FREEZE({
+  SCHEMA_REF: OBJECT_FREEZE(["SCHEMA"]),
+  API_CONTRACT_REF: OBJECT_FREEZE(["API_CONTRACT", "SCHEMA"]),
+  WORKFLOW_DEPENDS_ON: OBJECT_FREEZE(["WORKFLOW"]),
+  PACKAGE_DEPENDS_ON: OBJECT_FREEZE(["PACKAGE"]),
+  WORK_PACKAGE_DEPENDS_ON: OBJECT_FREEZE(["WORK_PACKAGE"]),
+  OWNS_CONTRACT: OBJECT_FREEZE(["SCHEMA", "API_CONTRACT", "WORKFLOW"]),
+  CITES: OBJECT_FREEZE(["PAPER"]),
+  PUBLICATION_VERSION_OF: OBJECT_FREEZE(["PAPER"]),
+  USES_DATASET: OBJECT_FREEZE(["DATASET"]),
+  SOURCE_SPAN_OF: OBJECT_FREEZE(["PAPER", "DATASET"]),
+  EVIDENCE_SUPPORTS_CLAIM: OBJECT_FREEZE(["CLAIM"]),
+  EVIDENCE_COUNTERS_CLAIM: OBJECT_FREEZE(["CLAIM"]),
+  SKILL_USES: OBJECT_FREEZE(["MCP_TOOL", "SCHEMA", "WORKFLOW", "CODE_SYMBOL"]),
+  HOOK_DISPATCHES: OBJECT_FREEZE(["CODE_SYMBOL", "WORKFLOW"]),
+});
+
 const FIXED_FILE_SOURCE_CLASS = OBJECT_FREEZE({
   SOURCE_FILE: "SOURCE",
   DIST_FILE: "DIST",
@@ -946,6 +982,23 @@ const validateEdgeDirection = (kind, source, target = null) => {
   }
 };
 
+const validateTargetIdentityKind = (kind, source, identity) => {
+  const targetKind = IDENTITY_NAMESPACE_KIND[identity.namespace];
+  if (targetKind === undefined) return;
+  if (kind === "SUPERSEDES") {
+    if (targetKind !== source.kind) {
+      fail("EDGE_TARGET_KIND_MISMATCH", "SUPERSEDES must retain entity kind", {
+        source_kind: source.kind,
+        target_kind: targetKind,
+      });
+    }
+    return;
+  }
+  const allowed = EDGE_TARGET_KINDS[kind];
+  if (allowed === undefined) return;
+  assertTargetKind(kind, { entity_id: null, kind: targetKind }, allowed);
+};
+
 const inventoryIndexes = (inventory) => {
   const byEntityId = new Map();
   const byIdentity = new Map();
@@ -976,6 +1029,7 @@ const resolveReference = (reference, indexes) => {
   let resolution = "UNRESOLVED";
   let unresolvedReason = "MISSING_TARGET_LOCATOR";
   if (reference.target_identity !== null) {
+    validateTargetIdentityKind(reference.kind, source, reference.target_identity);
     target = indexes.byIdentity.get(
       identityKey(reference.target_identity.namespace, reference.target_identity.value),
     ) ?? null;

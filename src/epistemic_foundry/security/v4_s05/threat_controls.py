@@ -30,8 +30,17 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
-from ...budgets.envelope import BudgetViolation, normalize_hard_limits
-from ...contracts import default_registry, repo_root, validate_artifact
+from ...budgets.envelope import (
+    BudgetViolation,
+    normalize_hard_limits,
+    spend_is_bounded,
+)
+from ...contracts import (
+    ContractViolation,
+    default_registry,
+    repo_root,
+    validate_artifact,
+)
 from ...domain.hashing import hash_excluding
 from ...domain.ids import new_id
 from ...governance.quarantine import (
@@ -294,7 +303,7 @@ def qualify_candidate_execution(
     *,
     candidate_kind: str,
     target_manifest: Mapping[str, Any],
-    hard_limits: Mapping[str, Any],
+    budget_envelope: Mapping[str, Any],
     effect_receipt_channel_id: str,
     firewall: VerifierFirewall,
     holdout_read_probe_principal: str = "S05-EXECUTION-PROBE",
@@ -372,12 +381,49 @@ def qualify_candidate_execution(
             },
         )
 
+    envelope = dict(_require_mapping(budget_envelope, "budget_envelope"))
     try:
-        limits = normalize_hard_limits(
-            dict(_require_mapping(hard_limits, "hard_limits"))
+        validate_artifact("budget-envelope", envelope)
+    except ContractViolation as error:
+        _fail("INPUT_INVALID", str(error), {"budget_envelope": envelope})
+
+    expected_budget_hash = hash_excluding(envelope, "budget_hash")
+    if envelope["budget_hash"] != expected_budget_hash:
+        _fail(
+            "INPUT_INVALID",
+            "budget_envelope.budget_hash does not match its canonical content",
+            {
+                "budget_id": envelope["budget_id"],
+                "expected_budget_hash": expected_budget_hash,
+                "submitted_budget_hash": envelope["budget_hash"],
+            },
         )
+    if not spend_is_bounded(envelope):
+        _fail(
+            "QUOTA_MISSING",
+            "the budget envelope does not declare bounded enforcement",
+            {
+                "budget_id": envelope["budget_id"],
+                "enforcement": envelope["enforcement"],
+            },
+        )
+
+    try:
+        limits = normalize_hard_limits(envelope["hard_limits"])
     except BudgetViolation as error:
-        _fail("QUOTA_MISSING", str(error), {"hard_limits": dict(hard_limits)})
+        _fail("QUOTA_MISSING", str(error), {"hard_limits": envelope["hard_limits"]})
+    for dimension, value in limits.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            _fail(
+                "INPUT_INVALID",
+                f"hard_limits.{dimension} must be a non-negative integer or null",
+                {
+                    "dimension": dimension,
+                    "submitted_type": type(value).__name__,
+                },
+            )
     if all(value is None for value in limits.values()):
         _fail(
             "QUOTA_MISSING",
@@ -404,6 +450,9 @@ def qualify_candidate_execution(
 
     register = threat_register()
     qualification: dict[str, Any] = {
+        "budget_enforcement": str(envelope["enforcement"]),
+        "budget_hash": str(envelope["budget_hash"]),
+        "budget_id": str(envelope["budget_id"]),
         "candidate_kind": candidate_kind,
         "capability_requirements": sorted(map(str, capabilities)),
         "effect_receipt_channel_id": channel,
@@ -448,10 +497,24 @@ def require_inert_mutations(
     this gate cannot drift from the proposals it polices.
     """
     active = set(map(str, active_prompt_genome_ids))
+    allowed_statuses = default_registry().document("prompt-mutation-proposal")[
+        "properties"
+    ]["status"]["enum"]
     held: list[dict[str, Any]] = []
     released = 0
     for position, candidate_proposal in enumerate(proposals):
         proposal = dict(_require_mapping(candidate_proposal, f"proposals[{position}]"))
+        status = proposal.get("status")
+        if not isinstance(status, str) or status not in allowed_statuses:
+            _fail(
+                "INPUT_INVALID",
+                f"proposals[{position}].status must be a canonical prompt-mutation-proposal status",
+                {
+                    "allowed_statuses": list(allowed_statuses),
+                    "position": position,
+                    "status": status,
+                },
+            )
         proposed = str(proposal.get("proposed_prompt_genome_id") or "")
         influences = may_influence_run(proposal)
         if proposed and proposed in active:

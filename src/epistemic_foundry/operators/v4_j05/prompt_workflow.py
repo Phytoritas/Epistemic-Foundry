@@ -139,9 +139,15 @@ def _text_list(value: object, label: str) -> list[str]:
         _fail(
             "INPUT_INVALID", f"{label} must be a sequence of strings", {"label": label}
         )
-    items = [str(item) for item in value]  # type: ignore[union-attr]
-    if any(not item.strip() for item in items):
-        _fail("INPUT_INVALID", f"{label} carries an empty entry", {"label": label})
+    items: list[str] = []
+    for index, item in enumerate(value):  # type: ignore[union-attr]
+        if not isinstance(item, str) or not item.strip():
+            _fail(
+                "INPUT_INVALID",
+                f"{label}[{index}] must be a non-empty string",
+                {"label": label, "position": index},
+            )
+        items.append(item)
     return items
 
 
@@ -318,7 +324,7 @@ def propose_prompt_genome_change(
         gate = require_inert_mutations(
             target_run_id=run,
             active_prompt_genome_ids=_text_list(
-                list(active_prompt_genome_ids), "active_prompt_genome_ids"
+                active_prompt_genome_ids, "active_prompt_genome_ids"
             ),
             proposals=(dict(proposal),),
         )
@@ -378,9 +384,7 @@ def build_activation_record(
     require_sealed_digest(document, PROPOSAL_HASH_FIELD, PROMPT_PROPOSAL_KIND)
     source_run = _require_text(source_run_id, SOURCE_RUN_FIELD)
     target_run = _require_text(target_run_id, "target_run_id")
-    evidence = _text_list(
-        list(qualification_evidence_ids), "qualification_evidence_ids"
-    )
+    evidence = _text_list(qualification_evidence_ids, "qualification_evidence_ids")
     if not evidence:
         _fail(
             "QUALIFICATION_EVIDENCE_MISSING",

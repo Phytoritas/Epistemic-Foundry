@@ -300,6 +300,18 @@ def _require_lineage_holds(
             "archive entries name candidates the lineage memory does not hold",
             {"missing_lineage": missing},
         )
+    for candidate_id, entry in index.items():
+        record = lineage.record(candidate_id)
+        if entry["lineage_id"] != record["lineage_id"]:
+            _fail(
+                "LINEAGE_BROKEN",
+                f"archive entry and lineage memory disagree for {candidate_id}",
+                {
+                    "archive_lineage_id": entry["lineage_id"],
+                    "candidate_id": candidate_id,
+                    "record_lineage_id": record["lineage_id"],
+                },
+            )
 
 
 def plan_forget(
@@ -320,7 +332,24 @@ def plan_forget(
     granted = _authority(authority)
     index = _entry_index(entries)
     _require_lineage_holds(index, lineage)
-    requested = list(dict.fromkeys(str(candidate) for candidate in candidate_ids))
+    if isinstance(candidate_ids, (str, bytes, bytearray, Mapping)) or not isinstance(
+        candidate_ids, Sequence
+    ):
+        _fail(
+            "INPUT_INVALID",
+            "candidate_ids must be a sequence of identifiers",
+            {"submitted_type": type(candidate_ids).__name__},
+        )
+    requested_items: list[str] = []
+    for position, candidate_id in enumerate(candidate_ids):
+        if not isinstance(candidate_id, str) or not candidate_id:
+            _fail(
+                "INPUT_INVALID",
+                f"candidate_ids[{position}] must be a non-empty string",
+                {"position": position},
+            )
+        requested_items.append(candidate_id)
+    requested = list(dict.fromkeys(requested_items))
     if not requested:
         _fail("INPUT_INVALID", "a forget must name at least one candidate")
 

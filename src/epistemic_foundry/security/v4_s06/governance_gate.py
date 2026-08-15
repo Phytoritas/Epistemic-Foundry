@@ -18,8 +18,8 @@ read positionally out of the schema that declares it, and the shapes it assumes
 are asserted against those schemas by the schema-and-type suite.
 
 *Reward-hacking.*  ``refuse_reward_hacking`` refuses to let a proxy score become
-authority it does not hold.  A candidate whose hard gates FAILED cannot have its
-multi-objective proxy dimensions routed as reward (EF4-I45: a combined score may
+authority it does not hold.  A candidate whose hard gates have not passed cannot
+have its multi-objective proxy dimensions routed as reward (EF4-I45: a combined score may
 order search but never promote), and a routing signal that learns only from the
 immediate proxy basis is refused (EF4-I54: reward routing learns from validated
 holdout/replication utility, not only immediate proxy score).  The reward
@@ -92,8 +92,8 @@ FINDING_CODES: dict[str, str] = {
         "reward basis would be read from a shape no contract admits"
     ),
     "REWARD_HACKING_HARD_GATE_FAILED": (
-        "the candidate failed its hard gates, so routing its proxy dimensions as "
-        "reward would let a score the gates rejected acquire search authority — "
+        "the candidate has not passed its hard gates, so routing its proxy "
+        "dimensions as reward would let a score the gates rejected acquire search authority — "
         "a combined score may order search but never promote (EF4-I45)"
     ),
     "REWARD_BASIS_IMMEDIATE_PROXY_ONLY": (
@@ -123,6 +123,11 @@ FINDING_CODES: dict[str, str] = {
         "the current run's sealed evaluator no longer hashes to its recorded "
         "digest, so an evaluator update has already mutated the run in progress "
         "instead of a future one"
+    ),
+    "EVALUATOR_CURRENT_BUNDLE_MISMATCH": (
+        "the proposal names a current evaluator bundle other than the one sealed "
+        "by the verifier firewall, so future/current qualification comparisons "
+        "would be made against a forged identity"
     ),
     "HOLDOUT_REACHABLE": (
         "a candidate-generating role can reach the hidden holdout, which lets a "
@@ -260,7 +265,7 @@ def _vocab() -> dict[str, str]:
     return {
         "proposal_approved": proposal[2],
         "future_qualified": qualification[0],
-        "hard_gate_failed": hard_gate[1],
+        "hard_gate_passed": hard_gate[0],
         "reward_immediate_proxy": reward[0],
     }
 
@@ -373,8 +378,8 @@ def refuse_reward_hacking(
 ) -> dict[str, Any]:
     """Refuse a proxy score acquiring reward authority it does not hold.
 
-    Three boundaries are composed: a candidate that failed its hard gates cannot
-    have its proxy dimensions rewarded (EF4-I45), a reward that learns only from
+    Three boundaries are composed: a candidate that has not passed its hard gates
+    cannot have its proxy dimensions rewarded (EF4-I45), a reward that learns only from
     the immediate proxy basis is refused (EF4-I54), and the reward feedback
     surface is driven through the S05 leakage audit (EF4-I44).  A clean audit is
     embedded so the receipt carries the evidence of its own clearance.
@@ -398,11 +403,19 @@ def refuse_reward_hacking(
             "the model-routing receipt does not satisfy its canonical schema",
             {"schema_errors": list(error.errors)},
         )
+    if hash_excluding(routing, "receipt_hash") != routing["receipt_hash"]:
+        _fail(
+            "ROUTING_CONTRACT_VIOLATED",
+            "the model-routing receipt self-hash does not match its content; "
+            "refusing a tampered routing receipt",
+            {"receipt_id": str(routing["receipt_id"])},
+        )
 
-    if str(fitness["hard_gate_status"]) == vocab["hard_gate_failed"]:
+    if str(fitness["hard_gate_status"]) != vocab["hard_gate_passed"]:
         _fail(
             "REWARD_HACKING_HARD_GATE_FAILED",
-            "a hard-gate-failed candidate's proxy dimensions may not be rewarded",
+            "a candidate without a hard-gate PASS may not have its proxy "
+            "dimensions rewarded",
             {
                 "candidate_id": str(fitness["candidate_id"]),
                 "hard_gate_status": str(fitness["hard_gate_status"]),
@@ -504,6 +517,18 @@ def govern_evaluator_update(
             "EVALUATOR_BUNDLE_DRIFT",
             str(error),
             {"evaluator_id": firewall.bundle_id},
+        )
+    if document["current_evaluator_bundle_id"] != firewall.bundle_id:
+        _fail(
+            "EVALUATOR_CURRENT_BUNDLE_MISMATCH",
+            "the proposal's current evaluator bundle does not match the firewall's "
+            "sealed bundle",
+            {
+                "firewall_bundle_id": firewall.bundle_id,
+                "proposal_current_evaluator_bundle_id": document[
+                    "current_evaluator_bundle_id"
+                ],
+            },
         )
     reachable = sorted(
         role
