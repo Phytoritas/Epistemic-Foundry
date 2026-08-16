@@ -1,8 +1,7 @@
+import { createEffectCoordinator } from "../../effects/effect-coordinator.mjs";
 import {
-  createEffectCoordinator,
-  sealActionIntent,
-  sealEffectReceipt,
-} from "../../effects/effect-coordinator.mjs";
+  createDurableMutationOrchestrator,
+} from "../../effects/durable-mutation-orchestrator.mjs";
 import {
   getCapabilityAuthorityDependencyIdentity,
 } from "../../capabilities/capability-authority.mjs";
@@ -27,8 +26,10 @@ import {
 } from "./canonical-json.mjs";
 import {
   DURABLE_FORGE_SESSION_RECORD_TYPES,
-  getDurableForgeSessionDependencyIdentity,
 } from "./durable-forge-session.mjs";
+import {
+  resolveDurableForgeSessionWorkerAuthority,
+} from "./session-worker-authority.mjs";
 
 const TOOL_NAME = "foundry.session.transition";
 const HANDLER_OPERATION = "mutate_session_transition";
@@ -561,22 +562,20 @@ const normalizeDependencies = (options) => {
   ]) {
     dependencyMethod(dependencies.authority, method, "authority");
   }
-  for (const method of [
-    "readSession",
-    "inspectTransition",
-    "prepareTransition",
-    "transitionSession",
-  ]) {
+  for (const method of ["readSession", "transitionSession"]) {
     dependencyMethod(dependencies.session, method, "session");
   }
   if (typeof dependencies.clock !== "function" || IS_PROXY(dependencies.clock)) {
     fail("SESSION_TRANSITION_INVALID_DEPENDENCY", "clock must be a trusted synchronous function");
   }
   let authorityIdentity;
-  let sessionIdentity;
+  let sessionAuthority;
   try {
     authorityIdentity = getCapabilityAuthorityDependencyIdentity(dependencies.authority);
-    sessionIdentity = getDurableForgeSessionDependencyIdentity(dependencies.session);
+    sessionAuthority = resolveDurableForgeSessionWorkerAuthority(
+      dependencies.session,
+      dependencies,
+    );
   } catch (error) {
     fail(
       "SESSION_TRANSITION_INVALID_DEPENDENCY",
@@ -585,10 +584,13 @@ const normalizeDependencies = (options) => {
       { cause: error },
     );
   }
-  for (const [label, identity] of [
-    ["authority", authorityIdentity],
-    ["session", sessionIdentity],
-  ]) {
+  if (sessionAuthority === null) {
+    fail(
+      "SESSION_TRANSITION_DEPENDENCY_IDENTITY_MISMATCH",
+      "session does not share the worker dependencies",
+    );
+  }
+  for (const [label, identity] of [["authority", authorityIdentity]]) {
     for (const key of ["stateStore", "artifactStore", "ledger", "clock"]) {
       if (identity[key] !== dependencies[key]) {
         fail(
@@ -618,6 +620,7 @@ const normalizeDependencies = (options) => {
   }
   return OBJECT_FREEZE({
     ...dependencies,
+    sessionAuthority,
     effects,
     runtime: OBJECT_FREEZE({
       authorityPrincipalId: requireString(
@@ -1095,12 +1098,6 @@ const mutationPayload = ({
     fail("SESSION_TRANSITION_RECEIPT_MISSING", "E02 outcome has no EffectReceipt");
   }
   const status = receipt.status;
-  if (status !== "UNKNOWN" && outcome.reconciliation_required) {
-    fail(
-      "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-      "terminal E02 records still require event reconciliation",
-    );
-  }
   const committed = status === "UNKNOWN" ? null : status === "SUCCEEDED";
   return detached({
     mutation: {
@@ -1122,57 +1119,12 @@ const mutationPayload = ({
   });
 };
 
-const persistReceipt = (effects, attemptId, receipt, mode) => {
-  const method = mode === "RECONCILIATION" ? "reconcile" : "recordReceipt";
-  try {
-    return effects[method]({ attempt_id: attemptId, receipt }).outcome;
-  } catch (error) {
-    let inspected;
-    try {
-      inspected = effects.inspect(receipt.intent_id);
-    } catch {
-      throw error;
-    }
-    if (inspected.receipt?.receipt_id !== receipt.receipt_id) throw error;
-    try {
-      return effects[method]({ attempt_id: attemptId, receipt }).outcome;
-    } catch {
-      return effects.inspect(receipt.intent_id);
-    }
-  }
-};
-
-const republishExistingReceipt = (effects, outcome) => {
-  if (
-    (!outcome.event_reconciliation_required && !outcome.publication_confirmation_required) ||
-    outcome.receipt === null
-  ) {
-    return outcome;
-  }
-  const mode = outcome.receipt_count > 1 ? "RECONCILIATION" : "EXECUTION";
-  return persistReceipt(effects, outcome.attempt.attempt_id, outcome.receipt, mode);
-};
-
-const terminalOutcome = (outcome) =>
-  outcome.receipt !== null && outcome.receipt.status !== "UNKNOWN";
-
-const recordUnknown = ({ dependencies, context, error, prepared }) => {
-  let outcome = dependencies.effects.inspect(context.intent.intent_id);
-  if (terminalOutcome(outcome)) {
-    if (outcome.reconciliation_required) {
-      fail(
-        "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-        "terminal E02 records still require event reconciliation",
-      );
-    }
-    return outcome;
-  }
-  if (outcome.receipt?.status === "UNKNOWN") return outcome;
+const unknownTransitionReceiptInput = ({ dependencies, context, prepared }) => {
   const finishedAt = latestTimestamp(
     context.attempt.started_at,
     timestampFromClock(dependencies.clock),
   );
-  const receipt = sealEffectReceipt({
+  return {
     receipt_id: context.identities.unknownReceiptId,
     intent_id: context.intent.intent_id,
     run_id: context.intent.run_id,
@@ -1185,72 +1137,35 @@ const recordUnknown = ({ dependencies, context, error, prepared }) => {
     started_at: context.attempt.started_at,
     finished_at: finishedAt,
     reconciliation_required: true,
-  });
-  try {
-    outcome = persistReceipt(
-      dependencies.effects,
-      context.attempt.attempt_id,
-      receipt,
-      "EXECUTION",
-    );
-  } catch (receiptError) {
-    fail(
-      "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-      "post-Attempt failure could not be bound to an UNKNOWN EffectReceipt",
-      {
-        causeCode: error?.code ?? error?.name ?? "unknown",
-        receiptCauseCode: receiptError?.code ?? receiptError?.name ?? "unknown",
-      },
-      { cause: receiptError },
-    );
-  }
-  return outcome;
+  };
 };
 
-const sealNotExecutedTransitionReceipt = ({ dependencies, context, outcome }) =>
-  sealEffectReceipt({
-    receipt_id: context.identities.dryReceiptId,
-    intent_id: context.intent.intent_id,
-    run_id: context.intent.run_id,
-    external_operation_id: DRY_RUN_OPERATION_ID,
-    status: "NOT_EXECUTED",
-    result_artifact_ids: [],
-    error_artifact_ids: [],
-    observed_state_hash: context.initialProjection.projection_hash,
-    idempotency_key: context.invocation.idempotencyKey,
-    started_at: context.attempt.started_at,
-    finished_at: latestTimestamp(
-      context.attempt.started_at,
-      outcome.receipt?.finished_at ?? context.attempt.started_at,
-      timestampFromClock(dependencies.clock),
-    ),
-    reconciliation_required: false,
-  });
+const dryRunTransitionReceiptInput = ({ dependencies, context, outcome }) => ({
+  receipt_id: context.identities.dryReceiptId,
+  intent_id: context.intent.intent_id,
+  run_id: context.intent.run_id,
+  external_operation_id: DRY_RUN_OPERATION_ID,
+  status: "NOT_EXECUTED",
+  result_artifact_ids: [],
+  error_artifact_ids: [],
+  observed_state_hash: context.initialProjection.projection_hash,
+  idempotency_key: context.invocation.idempotencyKey,
+  started_at: context.attempt.started_at,
+  finished_at: latestTimestamp(
+    context.attempt.started_at,
+    outcome.receipt?.finished_at ?? context.attempt.started_at,
+    timestampFromClock(dependencies.clock),
+  ),
+  reconciliation_required: false,
+});
 
-const completeDryRun = ({ dependencies, context, outcome, mode }) => {
-  const receipt = sealNotExecutedTransitionReceipt({ dependencies, context, outcome });
-  const completed = persistReceipt(
-    dependencies.effects,
-    context.attempt.attempt_id,
-    receipt,
-    mode,
-  );
-  if (completed.reconciliation_required) {
-    fail(
-      "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-      "dry-run EffectReceipt event publication remains unresolved",
-    );
-  }
-  return completed;
-};
-
-const sealSucceededTransitionReceipt = ({
+const succeededTransitionReceiptInput = ({
   dependencies,
   context,
   outcome,
   prepared,
   projection,
-}) => sealEffectReceipt({
+}) => ({
   receipt_id: context.identities.successReceiptId,
   intent_id: context.intent.intent_id,
   run_id: context.intent.run_id,
@@ -1294,14 +1209,6 @@ const isRecoveryEvidenceFailure = (error) =>
   RECOVERY_EVIDENCE_FAILURE_CODES.has(error.code);
 
 const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outcome }) => {
-  if (
-    outcome.intent.intent_id !== context.intent.intent_id ||
-    outcome.attempt?.attempt_id !== context.attempt.attempt_id
-  ) {
-    fail("SESSION_TRANSITION_RECOVERY_INVALID", "E02 recovery identity changed");
-  }
-  if (outcome.receipt !== null && outcome.receipt.status !== "UNKNOWN") return outcome;
-
   const inspectedLeaseUse = dependencies.authority.inspectLeaseUse(
     context.identities.leaseUseOperationId,
   );
@@ -1310,7 +1217,7 @@ const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outco
     context,
     lease,
   });
-  if (leaseUse === null) return outcome;
+  if (leaseUse === null) return null;
 
   const prepared = normalizePreparationResult(
     leaseUse.result,
@@ -1327,7 +1234,7 @@ const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outco
     );
   }
 
-  const inspection = dependencies.session.inspectTransition({
+  const inspection = dependencies.sessionAuthority.inspectTransition({
     transition_request: context.transitionRequest,
     expected_ledger_head: prepared.expected_ledger_head,
   });
@@ -1336,13 +1243,13 @@ const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outco
     prepared,
     context,
   });
-  if (published === null) return outcome;
+  if (published === null) return null;
   if (!ledgerContainsExactEvent({
     ledger: dependencies.ledger,
     runId: context.intent.run_id,
     event: published.ledgerEvent,
   })) {
-    return outcome;
+    return null;
   }
   if (leaseUse.event_publication_status !== "PUBLISHED") {
     leaseUse = normalizeLeaseUseInspection({
@@ -1352,7 +1259,7 @@ const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outco
       context,
       lease,
     });
-    if (leaseUse?.event_publication_status !== "PUBLISHED") return outcome;
+    if (leaseUse?.event_publication_status !== "PUBLISHED") return null;
   }
   if (!ledgerProvesPublishedTransition({
     ledger: dependencies.ledger,
@@ -1360,463 +1267,283 @@ const reconcilePublishedTransitionProof = ({ dependencies, context, lease, outco
     leaseUse,
     published,
   })) {
-    return outcome;
+    return null;
   }
 
-  const receipt = sealSucceededTransitionReceipt({
-    dependencies,
-    context,
-    outcome,
+  return OBJECT_FREEZE({
     prepared,
-    projection: published.projection,
+    effectResult: OBJECT_FREEZE({ projection: published.projection }),
   });
-  const reconciled = persistReceipt(
-    dependencies.effects,
-    context.attempt.attempt_id,
-    receipt,
-    "RECONCILIATION",
-  );
-  if (reconciled.reconciliation_required) {
-    fail(
-      "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-      "recovered EffectReceipt event publication remains unresolved",
-    );
-  }
-  return reconciled;
 };
 
-const reconcilePublishedTransition = (candidate) => {
-  try {
-    return reconcilePublishedTransitionProof(candidate);
-  } catch (error) {
-    if (isRecoveryEvidenceFailure(error)) return candidate.outcome;
-    throw error;
-  }
-};
-
-const makeWorker = (dependencies) => {
-  const execute = (candidate) => {
-    const invocation = normalizeInvocation(candidate);
-    const resolved = resolveTransitionRequestArtifact(
-      dependencies.artifactStore,
-      invocation.transitionRequestArtifactId,
-    );
-    const transitionRequest = resolved.request;
-    const initialProjection = dependencies.session.readSession(invocation.sessionId);
-    if (initialProjection === null) {
-      fail("SESSION_TRANSITION_SESSION_NOT_FOUND", "published F04 session does not exist");
-    }
-    const identities = identitiesFor(invocation, resolved.contentHash);
-    let priorEffect = null;
-    try {
-      priorEffect = dependencies.effects.inspect(identities.intentId);
-    } catch (error) {
-      if (error?.code !== "EFFECT_RECORD_MISSING") throw error;
-    }
-    const { state } = bindInvocation({
-      invocation,
-      transitionRequest,
-      published: initialProjection,
-      requireCurrentState: priorEffect === null,
-    });
-    const runId = requireString(state.run_spec_id, "session.run_spec_id", {
-      min: 1,
-      code: "SESSION_TRANSITION_SESSION_INVALID",
-    });
-    const effectStartedAt = priorEffect?.intent?.created_at ?? invocation.generatedAt;
-    const intent = sealActionIntent({
-      intent_id: identities.intentId,
+const executeTransitionEffect = ({ dependencies, context, lease, setPrepared }) => {
+  const runId = context.intent.run_id;
+  const head = currentLedgerHead(dependencies.ledger, runId);
+  const initialCandidate = detached({
+    transition_request: context.transitionRequest,
+    expected_ledger_head: head,
+  });
+  const leaseCommit = dependencies.authority.commitWithLeaseDeferredEvent(
+    {
+      operation_id: context.identities.leaseUseOperationId,
       run_id: runId,
-      node_id: NODE_ID,
-      action_type: HANDLER_OPERATION,
-      target_ref: invocation.targetRef,
-      arguments_artifact_id: invocation.transitionRequestArtifactId,
-      arguments_hash: resolved.contentHash,
-      idempotency_key: invocation.idempotencyKey,
-      required_capabilities: [REQUIRED_CAPABILITY],
-      approval_record_ids: invocation.approvalRecordIds,
-      risk_class: ACTION_RISK_CLASS,
-      created_at: effectStartedAt,
+      lease,
+      principal_id: context.workerPrincipalId,
+      capability: REQUIRED_CAPABILITY,
+      resource_scopes: lease.resource_scopes,
+    },
+    (transactionStore) => dependencies.sessionAuthority.prepareTransition(
+      transactionStore,
+      initialCandidate,
+    ),
+    Object.values(DURABLE_FORGE_SESSION_RECORD_TYPES),
+  );
+  const prepared = normalizePreparationResult(
+    leaseCommit.result,
+    context.transitionRequest,
+  );
+  setPrepared(prepared);
+  const published = dependencies.session.transitionSession({
+    transition_request: context.transitionRequest,
+    expected_ledger_head: prepared.expected_ledger_head,
+  });
+  if (
+    published.state.revision !== prepared.new_revision ||
+    published.state.state_hash !== prepared.candidate_state_hash
+  ) {
+    fail("SESSION_TRANSITION_RESULT_INVALID", "published F04 projection differs from preparation");
+  }
+  const inspection = dependencies.sessionAuthority.inspectTransition({
+    transition_request: context.transitionRequest,
+    expected_ledger_head: prepared.expected_ledger_head,
+  });
+  const publishedEvidence = normalizePublishedTransitionInspection({
+    candidate: inspection,
+    prepared,
+    context,
+  });
+  if (
+    publishedEvidence === null ||
+    !ledgerContainsExactEvent({
+      ledger: dependencies.ledger,
+      runId,
+      event: publishedEvidence.ledgerEvent,
+    })
+  ) {
+    fail(
+      "SESSION_TRANSITION_RESULT_INVALID",
+      "F04 publication is not durably present in E01",
+    );
+  }
+  let leaseUse = normalizeLeaseUseInspection({
+    candidate: dependencies.authority.inspectLeaseUse(
+      context.identities.leaseUseOperationId,
+    ),
+    context,
+    lease,
+  });
+  if (leaseUse === null) {
+    fail("SESSION_TRANSITION_RESULT_INVALID", "E03 lease use is missing after F04 publication");
+  }
+  const inspectedPreparation = normalizePreparationResult(
+    leaseUse.result,
+    context.transitionRequest,
+  );
+  if (!sameCanonical(
+    preparationBinding(inspectedPreparation),
+    preparationBinding(prepared),
+  )) {
+    fail("SESSION_TRANSITION_RESULT_INVALID", "E03 and F04 operation bindings disagree");
+  }
+  if (leaseUse.event_publication_status !== "PUBLISHED") {
+    leaseUse = normalizeLeaseUseInspection({
+      candidate: dependencies.authority.reconcileLeaseUseEvent(
+        context.identities.leaseUseOperationId,
+      ),
+      context,
+      lease,
     });
-    if (priorEffect !== null && !sameCanonical(priorEffect.intent, intent)) {
-      fail(
-        "SESSION_TRANSITION_EFFECT_INVALID",
-        "stored E02 ActionIntent differs from this semantic replay",
-      );
-    }
-    if (invocation.dryRun && priorEffect !== null && priorEffect.attempt !== null) {
-      const storedAttempt = priorEffect.attempt;
-      if (
-        storedAttempt.attempt_id !== identities.attemptId ||
-        storedAttempt.intent_id !== intent.intent_id ||
-        storedAttempt.started_at !== effectStartedAt
-      ) {
-        fail("SESSION_TRANSITION_EFFECT_INVALID", "stored dry-run Attempt binding changed");
-      }
-      let registration;
-      try {
-        registration = dependencies.effects.registerIntent(intent);
-      } catch {
-        registration = dependencies.effects.registerIntent(intent);
-      }
-      if (!new Set(["REGISTERED", "EXISTING"]).has(registration.status)) {
-        fail("SESSION_TRANSITION_EFFECT_INVALID", "E02 returned an unknown intent status");
-      }
-      let attemptResult;
-      try {
-        attemptResult = dependencies.effects.beginAttempt({
-          attempt_id: storedAttempt.attempt_id,
-          intent_id: intent.intent_id,
-          started_at: storedAttempt.started_at,
-        });
-      } catch {
-        attemptResult = dependencies.effects.beginAttempt({
-          attempt_id: storedAttempt.attempt_id,
-          intent_id: intent.intent_id,
-          started_at: storedAttempt.started_at,
-        });
-      }
-      if (
-        attemptResult.execute_permitted !== false ||
-        !sameCanonical(attemptResult.attempt, storedAttempt)
-      ) {
-        fail(
-          "SESSION_TRANSITION_EFFECT_INVALID",
-          "existing dry-run Attempt unexpectedly permits execution",
-        );
-      }
-      const context = OBJECT_FREEZE({
-        attempt: storedAttempt,
+  }
+  if (
+    leaseUse?.event_publication_status !== "PUBLISHED" ||
+    !ledgerProvesPublishedTransition({
+      ledger: dependencies.ledger,
+      runId,
+      leaseUse,
+      published: publishedEvidence,
+    })
+  ) {
+    fail(
+      "SESSION_TRANSITION_RESULT_INVALID",
+      "E01 does not prove the required F04 then E03 publication order",
+    );
+  }
+  return OBJECT_FREEZE({ projection: publishedEvidence.projection });
+};
+
+const makeWorker = (dependencies) => createDurableMutationOrchestrator({
+  behavior: OBJECT_FREEZE({
+    existingDryRunAttemptInspectFallback: false,
+    existingDryRunAttemptRequiresDefined: false,
+    existingDryRunAttemptRequiresBoolean: false,
+  }),
+  effects: dependencies.effects,
+  errors: OBJECT_FREEZE({
+    effectInvalid: (message) => fail("SESSION_TRANSITION_EFFECT_INVALID", message),
+    recoveryInvalid: (message) => fail("SESSION_TRANSITION_RECOVERY_INVALID", message),
+    reconciliationRequired: (message, details = undefined, options = undefined) =>
+      fail("SESSION_TRANSITION_RECONCILIATION_REQUIRED", message, details, options),
+  }),
+  hooks: OBJECT_FREEZE({
+    bindOperation: ({ preparedCandidate, priorEffect }) => {
+      const {
         identities,
         initialProjection,
-        intent,
+        invocation,
+        resolved,
+        transitionRequest,
+      } = preparedCandidate;
+      const { state } = bindInvocation({
         invocation,
         transitionRequest,
-        workerPrincipalId: dependencies.runtime.workerPrincipalId,
+        published: initialProjection,
+        requireCurrentState: priorEffect === null,
       });
-      let outcome = republishExistingReceipt(
-        dependencies.effects,
-        dependencies.effects.inspect(intent.intent_id),
-      );
-      if (!terminalOutcome(outcome)) {
-        outcome = completeDryRun({
-          dependencies,
-          context,
-          outcome,
-          mode: "RECONCILIATION",
-        });
-      }
-      if (outcome.reconciliation_required) {
-        fail(
-          "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-          "dry-run EffectReceipt event publication remains unresolved",
-        );
-      }
-      return mutationPayload({
-        invocation,
-        leaseId: identities.leaseId,
-        outcome,
-        transitionRequest,
-        artifactStore: dependencies.artifactStore,
+      const runId = requireString(state.run_spec_id, "session.run_spec_id", {
+        min: 1,
+        code: "SESSION_TRANSITION_SESSION_INVALID",
       });
-    }
-    const leaseContext = detached({
-      leaseId: identities.leaseId,
-      runId,
-      workerPrincipalId: dependencies.runtime.workerPrincipalId,
-      approvalRecordIds: invocation.approvalRecordIds,
-      workspaceId: invocation.workspaceId,
-      targetRef: invocation.targetRef,
-      semanticFingerprint: invocation.semanticFingerprint,
-      idempotencyKey: invocation.idempotencyKey,
-      transitionRequestArtifactId: invocation.transitionRequestArtifactId,
-      requestedAt: transitionRequest.requested_at,
-    });
-    const { lease } = issueLease(dependencies, leaseContext);
-
-    let registration;
-    try {
-      registration = dependencies.effects.registerIntent(intent);
-    } catch {
-      registration = dependencies.effects.registerIntent(intent);
-    }
-    if (!new Set(["REGISTERED", "EXISTING"]).has(registration.status)) {
-      fail("SESSION_TRANSITION_EFFECT_INVALID", "E02 returned an unknown intent status");
-    }
-
-    let attemptResult;
-    try {
-      attemptResult = dependencies.effects.beginAttempt({
-        attempt_id: identities.attemptId,
-        intent_id: intent.intent_id,
-        started_at: effectStartedAt,
-      });
-    } catch (error) {
-      try {
-        attemptResult = dependencies.effects.beginAttempt({
-          attempt_id: identities.attemptId,
-          intent_id: intent.intent_id,
-          started_at: effectStartedAt,
-        });
-      } catch {
-        let inspected;
-        try {
-          inspected = dependencies.effects.inspect(intent.intent_id);
-        } catch {
-          throw error;
-        }
-        if (inspected.attempt === null) throw error;
-        attemptResult = OBJECT_FREEZE({
-          attempt: inspected.attempt,
-          execute_permitted: false,
-          status: "EXISTING_ATTEMPT",
-        });
-      }
-    }
-    const attempt = attemptResult.attempt;
-    if (typeof attemptResult.execute_permitted !== "boolean") {
-      fail("SESSION_TRANSITION_EFFECT_INVALID", "E02 omitted execute_permitted");
-    }
-    const context = OBJECT_FREEZE({
-      attempt,
-      identities,
-      initialProjection,
-      intent,
-      invocation,
-      transitionRequest,
-      workerPrincipalId: dependencies.runtime.workerPrincipalId,
-    });
-    let outcome;
-    try {
-      outcome = republishExistingReceipt(
-        dependencies.effects,
-        dependencies.effects.inspect(intent.intent_id),
-      );
-    } catch (error) {
-      outcome = recordUnknown({ dependencies, context, error, prepared: null });
-      return mutationPayload({
-        invocation,
-        leaseId: lease.lease_id,
-        outcome,
-        transitionRequest,
-        artifactStore: dependencies.artifactStore,
-      });
-    }
-    if (terminalOutcome(outcome)) {
-      if (outcome.reconciliation_required) {
-        fail(
-          "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-          "terminal E02 records still require event reconciliation",
-        );
-      }
-      return mutationPayload({
-        invocation,
-        leaseId: lease.lease_id,
-        outcome,
-        transitionRequest,
-        artifactStore: dependencies.artifactStore,
-      });
-    }
-
-    if (!attemptResult.execute_permitted) {
-      if (invocation.dryRun) {
-        outcome = completeDryRun({
-          dependencies,
-          context,
-          outcome,
-          mode: "RECONCILIATION",
-        });
-        return mutationPayload({
-          invocation,
-          leaseId: lease.lease_id,
-          outcome,
-          transitionRequest,
-          artifactStore: dependencies.artifactStore,
-        });
-      }
-      outcome = reconcilePublishedTransition({
-        dependencies,
-        context,
-        lease,
-        outcome,
-      });
-      if (terminalOutcome(outcome)) {
-        return mutationPayload({
-          invocation,
-          leaseId: lease.lease_id,
-          outcome,
-          transitionRequest,
-          artifactStore: dependencies.artifactStore,
-        });
-      }
-      if (outcome.receipt?.status !== "UNKNOWN") {
-        outcome = recordUnknown({
-          dependencies,
-          context,
-          error: new SessionTransitionWorkerError(
-            "SESSION_TRANSITION_EFFECT_RECONCILING",
-            "an existing Attempt cannot dispatch the F04 effect again",
-          ),
-          prepared: null,
-        });
-      }
-      return mutationPayload({
-        invocation,
-        leaseId: lease.lease_id,
-        outcome,
-        transitionRequest,
-        artifactStore: dependencies.artifactStore,
-      });
-    }
-
-    if (invocation.dryRun) {
-      outcome = completeDryRun({
-        dependencies,
-        context,
-        outcome,
-        mode: outcome.receipt?.status === "UNKNOWN" ? "RECONCILIATION" : "EXECUTION",
-      });
-      return mutationPayload({
-        invocation,
-        leaseId: lease.lease_id,
-        outcome,
-        transitionRequest,
-        artifactStore: dependencies.artifactStore,
-      });
-    }
-
-    let prepared = null;
-    try {
-      const head = currentLedgerHead(dependencies.ledger, runId);
-      const initialCandidate = detached({
-        transition_request: transitionRequest,
-        expected_ledger_head: head,
-      });
-      const leaseCommit = dependencies.authority.commitWithLeaseDeferredEvent(
-        {
-          operation_id: identities.leaseUseOperationId,
+      const startedAt = priorEffect?.intent?.created_at ?? invocation.generatedAt;
+      return OBJECT_FREEZE({
+        attemptId: identities.attemptId,
+        dryRun: invocation.dryRun,
+        identities,
+        initialProjection,
+        intentInput: {
+          intent_id: identities.intentId,
           run_id: runId,
-          lease,
-          principal_id: dependencies.runtime.workerPrincipalId,
-          capability: REQUIRED_CAPABILITY,
-          resource_scopes: lease.resource_scopes,
+          node_id: NODE_ID,
+          action_type: HANDLER_OPERATION,
+          target_ref: invocation.targetRef,
+          arguments_artifact_id: invocation.transitionRequestArtifactId,
+          arguments_hash: resolved.contentHash,
+          idempotency_key: invocation.idempotencyKey,
+          required_capabilities: [REQUIRED_CAPABILITY],
+          approval_record_ids: invocation.approvalRecordIds,
+          risk_class: ACTION_RISK_CLASS,
+          created_at: startedAt,
         },
-        (transactionStore) => dependencies.session.prepareTransition(
-          transactionStore,
-          initialCandidate,
-        ),
-        Object.values(DURABLE_FORGE_SESSION_RECORD_TYPES),
-      );
-      prepared = normalizePreparationResult(leaseCommit.result, transitionRequest);
-      const published = dependencies.session.transitionSession({
-        transition_request: transitionRequest,
-        expected_ledger_head: prepared.expected_ledger_head,
-      });
-      if (
-        published.state.revision !== prepared.new_revision ||
-        published.state.state_hash !== prepared.candidate_state_hash
-      ) {
-        fail("SESSION_TRANSITION_RESULT_INVALID", "published F04 projection differs from preparation");
-      }
-      const inspection = dependencies.session.inspectTransition({
-        transition_request: transitionRequest,
-        expected_ledger_head: prepared.expected_ledger_head,
-      });
-      const publishedEvidence = normalizePublishedTransitionInspection({
-        candidate: inspection,
-        prepared,
-        context,
-      });
-      if (
-        publishedEvidence === null ||
-        !ledgerContainsExactEvent({
-          ledger: dependencies.ledger,
-          runId,
-          event: publishedEvidence.ledgerEvent,
-        })
-      ) {
-        fail(
-          "SESSION_TRANSITION_RESULT_INVALID",
-          "F04 publication is not durably present in E01",
-        );
-      }
-      let leaseUse = normalizeLeaseUseInspection({
-        candidate: dependencies.authority.inspectLeaseUse(
-          identities.leaseUseOperationId,
-        ),
-        context,
-        lease,
-      });
-      if (leaseUse === null) {
-        fail("SESSION_TRANSITION_RESULT_INVALID", "E03 lease use is missing after F04 publication");
-      }
-      const inspectedPreparation = normalizePreparationResult(
-        leaseUse.result,
+        invocation,
+        runId,
+        startedAt,
         transitionRequest,
+      });
+    },
+    createContext: ({ attempt, intent, operation }) => OBJECT_FREEZE({
+      attempt,
+      identities: operation.identities,
+      initialProjection: operation.initialProjection,
+      intent,
+      invocation: operation.invocation,
+      transitionRequest: operation.transitionRequest,
+      workerPrincipalId: dependencies.runtime.workerPrincipalId,
+    }),
+    dryRunReceiptInput: ({ context, outcome }) => dryRunTransitionReceiptInput({
+      dependencies,
+      context,
+      outcome,
+    }),
+    errorCode: (error) => error?.code ?? error?.name ?? "unknown",
+    executeEffect: ({ context, lease, setPrepared }) => executeTransitionEffect({
+      dependencies,
+      context,
+      lease,
+      setPrepared,
+    }),
+    existingAttemptReconciliationError: () => new SessionTransitionWorkerError(
+      "SESSION_TRANSITION_EFFECT_RECONCILING",
+      "an existing Attempt cannot dispatch the F04 effect again",
+    ),
+    isRecoveryEvidenceFailure,
+    issueLease: ({ operation }) => {
+      const leaseContext = detached({
+        leaseId: operation.identities.leaseId,
+        runId: operation.runId,
+        workerPrincipalId: dependencies.runtime.workerPrincipalId,
+        approvalRecordIds: operation.invocation.approvalRecordIds,
+        workspaceId: operation.invocation.workspaceId,
+        targetRef: operation.invocation.targetRef,
+        semanticFingerprint: operation.invocation.semanticFingerprint,
+        idempotencyKey: operation.invocation.idempotencyKey,
+        transitionRequestArtifactId: operation.invocation.transitionRequestArtifactId,
+        requestedAt: operation.transitionRequest.requested_at,
+      });
+      return issueLease(dependencies, leaseContext).lease;
+    },
+    prepareCandidate: (candidate) => {
+      const invocation = normalizeInvocation(candidate);
+      const resolved = resolveTransitionRequestArtifact(
+        dependencies.artifactStore,
+        invocation.transitionRequestArtifactId,
       );
-      if (!sameCanonical(
-        preparationBinding(inspectedPreparation),
-        preparationBinding(prepared),
-      )) {
-        fail("SESSION_TRANSITION_RESULT_INVALID", "E03 and F04 operation bindings disagree");
+      const transitionRequest = resolved.request;
+      const initialProjection = dependencies.session.readSession(invocation.sessionId);
+      if (initialProjection === null) {
+        fail("SESSION_TRANSITION_SESSION_NOT_FOUND", "published F04 session does not exist");
       }
-      if (leaseUse.event_publication_status !== "PUBLISHED") {
-        leaseUse = normalizeLeaseUseInspection({
-          candidate: dependencies.authority.reconcileLeaseUseEvent(
-            identities.leaseUseOperationId,
-          ),
-          context,
-          lease,
-        });
-      }
-      if (
-        leaseUse?.event_publication_status !== "PUBLISHED" ||
-        !ledgerProvesPublishedTransition({
-          ledger: dependencies.ledger,
-          runId,
-          leaseUse,
-          published: publishedEvidence,
-        })
-      ) {
-        fail(
-          "SESSION_TRANSITION_RESULT_INVALID",
-          "E01 does not prove the required F04 then E03 publication order",
-        );
-      }
-      outcome = dependencies.effects.inspect(intent.intent_id);
-      const receipt = sealSucceededTransitionReceipt({
+      const identities = identitiesFor(invocation, resolved.contentHash);
+      return OBJECT_FREEZE({
+        identities,
+        initialProjection,
+        intentId: identities.intentId,
+        invocation,
+        resolved,
+        transitionRequest,
+      });
+    },
+    projectResult: ({ lease, operation, outcome }) => mutationPayload({
+      invocation: operation.invocation,
+      leaseId: lease === null ? operation.identities.leaseId : lease.lease_id,
+      outcome,
+      transitionRequest: operation.transitionRequest,
+      artifactStore: dependencies.artifactStore,
+    }),
+    recoverEffect: ({ context, lease, outcome }) =>
+      reconcilePublishedTransitionProof({ dependencies, context, lease, outcome }),
+    sameRecord: sameCanonical,
+    successReceiptInput: ({ context, effectResult, outcome, prepared }) =>
+      succeededTransitionReceiptInput({
         dependencies,
         context,
         outcome,
         prepared,
-        projection: publishedEvidence.projection,
-      });
-      outcome = persistReceipt(
-        dependencies.effects,
-        attempt.attempt_id,
-        receipt,
-        outcome.receipt?.status === "UNKNOWN" ? "RECONCILIATION" : "EXECUTION",
-      );
-      if (outcome.reconciliation_required) {
-        fail(
-          "SESSION_TRANSITION_RECONCILIATION_REQUIRED",
-          "successful EffectReceipt event publication remains unresolved",
-        );
-      }
-    } catch (error) {
-      outcome = recordUnknown({ dependencies, context, error, prepared });
-    }
-    return mutationPayload({
-      invocation,
-      leaseId: lease.lease_id,
-      outcome,
-      transitionRequest,
-      artifactStore: dependencies.artifactStore,
-    });
-  };
-
-  return OBJECT_FREEZE({ execute });
-};
+        projection: effectResult.projection,
+      }),
+    unknownReceiptInput: ({ context, prepared }) => unknownTransitionReceiptInput({
+      dependencies,
+      context,
+      prepared,
+    }),
+  }),
+  messages: OBJECT_FREEZE({
+    dryRunReconciliationRequired: "dry-run EffectReceipt event publication remains unresolved",
+    existingDryRunAttemptPermitsExecution:
+      "existing dry-run Attempt unexpectedly permits execution",
+    omittedExecutePermitted: "E02 omitted execute_permitted",
+    recoveryIdentityChanged: "E02 recovery identity changed",
+    recoveredReconciliationRequired:
+      "recovered EffectReceipt event publication remains unresolved",
+    storedDryRunAttemptChanged: "stored dry-run Attempt binding changed",
+    storedIntentChanged: "stored E02 ActionIntent differs from this semantic replay",
+    successfulReconciliationRequired:
+      "successful EffectReceipt event publication remains unresolved",
+    terminalReconciliationRequired:
+      "terminal E02 records still require event reconciliation",
+    unknownIntentStatus: "E02 returned an unknown intent status",
+    unknownReceiptPersistenceFailed:
+      "post-Attempt failure could not be bound to an UNKNOWN EffectReceipt",
+  }),
+});
 
 export const createSessionTransitionWorker = (options) =>
   makeWorker(normalizeDependencies(options));
