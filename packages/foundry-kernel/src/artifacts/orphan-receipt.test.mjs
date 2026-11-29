@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   cpSync,
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -24,6 +29,150 @@ import {
 } from "./content-addressed-artifact-store.mjs";
 
 const digestHex = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// Rewrite a file's bytes in place and put every timestamp back exactly as it
+// was, so the file keeps the identity the read cache keys on: same inode, same
+// length, same link count, same nanosecond mtime and ctime.
+//
+// This has to go through `SetFileInformationByHandle(FileBasicInfo)`. Node's
+// `futimesSync` truncates to milliseconds and cannot restore `ctime` at all,
+// so a test written with it corrupts the timestamps along with the bytes, the
+// cache misses for the wrong reason, and the test passes whether or not the
+// store actually rereads anything. Forging the identity is what makes the
+// assertion mean what it says. No elevation is required, which is also the
+// reason the store cannot treat a matching identity as proof of matching
+// bytes when the question being asked is whether the bytes are intact.
+const forgeContentInPlace = (target) => {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+[StructLayout(LayoutKind.Sequential)]
+public struct EfBasicInfo {
+  public long CreationTime;
+  public long LastAccessTime;
+  public long LastWriteTime;
+  public long ChangeTime;
+  public uint FileAttributes;
+}
+public static class EfForge {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetFileInformationByHandleEx(
+    SafeFileHandle h, int cls, out EfBasicInfo info, int size);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetFileInformationByHandle(
+    SafeFileHandle h, int cls, ref EfBasicInfo info, int size);
+}
+"@
+$path = ${JSON.stringify(target)}
+$fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+try {
+  $handle = $fs.SafeFileHandle
+  $info = New-Object EfBasicInfo
+  $size = [Runtime.InteropServices.Marshal]::SizeOf([type]'EfBasicInfo')
+  if (-not [EfForge]::GetFileInformationByHandleEx($handle, 0, [ref]$info, $size)) {
+    throw "GetFileInformationByHandleEx failed"
+  }
+  $length = $fs.Length
+  $payload = New-Object byte[] $length
+  for ($i = 0; $i -lt $length; $i++) { $payload[$i] = 0x5A }
+  $fs.Position = 0
+  $fs.Write($payload, 0, $payload.Length)
+  $fs.Flush($true)
+  if (-not [EfForge]::SetFileInformationByHandle($handle, 0, [ref]$info, $size)) {
+    throw "SetFileInformationByHandle failed"
+  }
+} finally {
+  $fs.Dispose()
+}
+`;
+  const before = statSync(target, { bigint: true });
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+  });
+  const after = statSync(target, { bigint: true });
+  // If the platform refused any part of the forgery the test below would be
+  // asserting against a cache that misses for an unrelated reason, so state
+  // the precondition here instead of silently weakening the assertion.
+  assert.equal(after.ino, before.ino, "forged inode");
+  assert.equal(after.size, before.size, "forged size");
+  assert.equal(after.nlink, before.nlink, "forged link count");
+  assert.equal(after.mtimeNs, before.mtimeNs, "forged mtime");
+  assert.equal(after.ctimeNs, before.ctimeNs, "forged ctime");
+  assert.notEqual(readFileSync(target).toString("hex"), "", "forged bytes are readable");
+};
+
+// The same in-place rewrite, but with chosen replacement bytes instead of a
+// fill. Used to install a well-formed forged document, which is the case a
+// zero-fill cannot reach: a fill is rejected by shape validation no matter
+// where the value came from, so it cannot tell a store that reread the file
+// apart from one that answered from a warm cache.
+const forgeFileInPlace = (target, replacement) => {
+  const before = statSync(target, { bigint: true });
+  assert.equal(
+    BigInt(replacement.length),
+    before.size,
+    "replacement must keep the file length",
+  );
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+[StructLayout(LayoutKind.Sequential)]
+public struct EfBasicInfo {
+  public long CreationTime;
+  public long LastAccessTime;
+  public long LastWriteTime;
+  public long ChangeTime;
+  public uint FileAttributes;
+}
+public static class EfForge {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetFileInformationByHandleEx(
+    SafeFileHandle h, int cls, out EfBasicInfo info, int size);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetFileInformationByHandle(
+    SafeFileHandle h, int cls, ref EfBasicInfo info, int size);
+}
+"@
+$path = ${JSON.stringify(target)}
+$payload = [Convert]::FromBase64String(${JSON.stringify(replacement.toString("base64"))})
+$fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+try {
+  $handle = $fs.SafeFileHandle
+  $info = New-Object EfBasicInfo
+  $size = [Runtime.InteropServices.Marshal]::SizeOf([type]'EfBasicInfo')
+  if (-not [EfForge]::GetFileInformationByHandleEx($handle, 0, [ref]$info, $size)) {
+    throw "GetFileInformationByHandleEx failed"
+  }
+  if ($payload.Length -ne $fs.Length) { throw "length mismatch" }
+  $fs.Position = 0
+  $fs.Write($payload, 0, $payload.Length)
+  $fs.Flush($true)
+  if (-not [EfForge]::SetFileInformationByHandle($handle, 0, [ref]$info, $size)) {
+    throw "SetFileInformationByHandle failed"
+  }
+} finally {
+  $fs.Dispose()
+}
+`;
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+  });
+  const after = statSync(target, { bigint: true });
+  assert.equal(after.ino, before.ino, "forged inode");
+  assert.equal(after.size, before.size, "forged size");
+  assert.equal(after.nlink, before.nlink, "forged link count");
+  assert.equal(after.mtimeNs, before.mtimeNs, "forged mtime");
+  assert.equal(after.ctimeNs, before.ctimeNs, "forged ctime");
+  assert.equal(readFileSync(target).equals(replacement), true, "forged bytes landed");
+};
 const indexKey = (kind, id) =>
   createHash("sha256").update(`${kind}-id\u0000${id}`, "utf8").digest("hex");
 
@@ -661,3 +810,546 @@ test("orphan_receipt_test: same artifact may retain multiple resolving receipts"
   assert.deepEqual(reopened.resolveReceipt("AR-multi-receipt-1").bytes, fixture.bytes);
   assert.deepEqual(reopened.resolveReceipt("AR-multi-receipt-2").bytes, fixture.bytes);
 });
+
+// The store reuses a decoded manifest or receipt when the file underneath still
+// has the same identity, which is what makes repeated validation affordable.
+// These tests pin the boundary of that reuse: a second read must never inherit
+// a document once the file it came from stopped being the same lone regular
+// file, no matter how many times the store already decoded it.
+test("orphan_receipt_test: a manifest tampered after a successful read is still rejected", (t) => {
+  const fixture = prepareArtifact(t, Buffer.from("cache manifest tamper", "utf8"));
+  // Read first, so the document is decoded and available for reuse.
+  assert.deepEqual(fixture.store.readArtifact(fixture.artifactId), fixture.bytes);
+  assert.equal(fixture.store.readManifest(fixture.artifactId).artifact_id, fixture.artifactId);
+
+  const manifest = manifestPath(fixture.root, fixture.bytes, fixture.artifactId);
+  const original = readFileSync(manifest);
+  writeFileSync(manifest, Buffer.concat([original, Buffer.from(" ", "utf8")]));
+  assert.throws(
+    () => fixture.store.readManifest(fixture.artifactId),
+    expectCode("ARTIFACT_MANIFEST_NON_CANONICAL"),
+  );
+  assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+});
+
+test("orphan_receipt_test: a receipt tampered after a successful read is still rejected", (t) => {
+  const fixture = prepareArtifact(t, Buffer.from("cache receipt tamper", "utf8"));
+  assert.equal(fixture.store.readReceipt(fixture.receiptId).receipt_id, fixture.receiptId);
+
+  const receipt = receiptPath(fixture.root, fixture.bytes, fixture.artifactId, fixture.receiptId);
+  const document = JSON.parse(readFileSync(receipt, "utf8"));
+  document.byte_size += 1;
+  writeFileSync(receipt, JSON.stringify(document));
+  assert.throws(
+    () => fixture.store.readReceipt(fixture.receiptId),
+    expectCode("ARTIFACT_RECEIPT_NON_CANONICAL"),
+  );
+  assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+});
+
+test("orphan_receipt_test: hard-linking a manifest after a successful read is still rejected", (t) => {
+  const fixture = prepareArtifact(t, Buffer.from("cache manifest hardlink", "utf8"));
+  assert.equal(fixture.store.readManifest(fixture.artifactId).artifact_id, fixture.artifactId);
+
+  // Renaming the file away and hard-linking it back preserves its device,
+  // inode, size, and modification time. Only the link count and change time
+  // move, so this is the exact case a coarser identity signal would miss.
+  const manifest = manifestPath(fixture.root, fixture.bytes, fixture.artifactId);
+  const external = `${fixture.root}-external-cached-manifest.json`;
+  t.after(() => rmSync(external, { force: true }));
+  renameSync(manifest, external);
+  linkSync(external, manifest);
+  assert.throws(
+    () => fixture.store.readManifest(fixture.artifactId),
+    expectCode("ARTIFACT_FILE_IDENTITY_INVALID"),
+  );
+});
+
+test("orphan_receipt_test: a replaced manifest is not served from an earlier read", (t) => {
+  const first = prepareArtifact(t, Buffer.from("cache manifest swap first", "utf8"), {
+    artifactId: "ART-cache-swap-first",
+    receiptId: "AR-cache-swap-first",
+  });
+  assert.equal(first.store.readManifest("ART-cache-swap-first").artifact_id, "ART-cache-swap-first");
+
+  // A different artifact's manifest, written over this one, keeps the path but
+  // is a new file describing bytes it does not address.
+  const second = prepareArtifact(t, Buffer.from("cache manifest swap second", "utf8"), {
+    artifactId: "ART-cache-swap-second",
+    receiptId: "AR-cache-swap-second",
+  });
+  const foreign = readFileSync(
+    manifestPath(second.root, second.bytes, "ART-cache-swap-second"),
+  );
+  writeFileSync(manifestPath(first.root, first.bytes, "ART-cache-swap-first"), foreign);
+  assert.throws(
+    () => first.store.readManifest("ART-cache-swap-first"),
+    expectCode("ARTIFACT_MANIFEST_KEY_MISMATCH"),
+  );
+  assert.equal(first.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+});
+
+// Windows reports a sharing violation as EPERM, EACCES or EBUSY depending on
+// which layer refuses, and the store does not choose which one arrives. The
+// staging scans once accepted only the first two, so an EBUSY handoff became a
+// hard structure error and pushed a healthy store into SAFE_MODE.
+test(
+  "orphan_receipt_test: a transient Windows EBUSY during a staging scan is a handoff, not corruption",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const root = temporaryRoot(t);
+    const store = openContentAddressedArtifactStore(root);
+    store.close();
+    mkdirSync(path.join(root, ".staging", ".mutation-lock"));
+    const moduleUrl = new URL("./content-addressed-artifact-store.mjs", import.meta.url).href;
+    const workerSource = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import path from "node:path";
+      import { parentPort, workerData } from "node:worker_threads";
+      const original = fs.readdirSync;
+      let injected = 0;
+      fs.readdirSync = (candidate, ...args) => {
+        if (path.basename(String(candidate)) === ".mutation-lock" && injected === 0) {
+          injected += 1;
+          fs.rmdirSync(candidate);
+          const error = new Error("injected Windows sharing violation");
+          error.code = "EBUSY";
+          throw error;
+        }
+        return original(candidate, ...args);
+      };
+      syncBuiltinESMExports();
+      const { openContentAddressedArtifactStore } = await import(workerData.moduleUrl);
+      const opened = openContentAddressedArtifactStore(workerData.root);
+      parentPort.postMessage({ injected, mode: opened.mode, reason: opened.safeModeReason });
+    `;
+    const result = await new Promise((resolve, reject) => {
+      const worker = new Worker(workerSource, {
+        eval: true,
+        type: "module",
+        workerData: { moduleUrl, root },
+      });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) => {
+        if (code !== 0) reject(new Error(`worker exited ${code}`));
+      });
+    });
+    assert.equal(result.injected, 1);
+    assert.equal(result.mode, ARTIFACT_STORE_MODE.ACTIVE);
+    assert.equal(result.reason, null);
+  },
+);
+
+// Releasing the mutation lock is a directory removal, and a removal is exactly
+// what an external handle opened without FILE_SHARE_DELETE refuses. A writer
+// waits seconds to acquire the lock, so giving up on releasing it after a few
+// transient refusals discarded a completed operation's result and dropped the
+// store into SAFE_MODE over contention that resolves on its own.
+test(
+  "orphan_receipt_test: releasing the mutation lock outlasts a transient Windows EBUSY",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const root = temporaryRoot(t);
+    const moduleUrl = new URL("./content-addressed-artifact-store.mjs", import.meta.url).href;
+    // Refuse the release the way a scanner does: several times in a row, then
+    // let it through. A store that only tolerates one refusal still fails here.
+    const workerSource = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import path from "node:path";
+      import { parentPort, workerData } from "node:worker_threads";
+      const original = fs.rmdirSync;
+      let refused = 0;
+      fs.rmdirSync = (candidate, ...args) => {
+        if (path.basename(String(candidate)) === ".mutation-lock" && refused < 12) {
+          refused += 1;
+          const error = new Error("injected Windows sharing violation");
+          error.code = "EBUSY";
+          throw error;
+        }
+        return original(candidate, ...args);
+      };
+      syncBuiltinESMExports();
+      const { openContentAddressedArtifactStore } = await import(workerData.moduleUrl);
+      const store = openContentAddressedArtifactStore(workerData.root);
+      try {
+        const written = store.putArtifact(
+          Buffer.from(workerData.bytes, "base64"),
+          workerData.metadataValue,
+        );
+        parentPort.postMessage({
+          ok: true,
+          artifactId: written.manifest.artifact_id,
+          mode: store.mode,
+          refused,
+        });
+      } catch (error) {
+        parentPort.postMessage({
+          ok: false,
+          code: error?.code,
+          mode: store.mode,
+          refused,
+        });
+      }
+    `;
+    const bytes = Buffer.from("mutation lock release under contention", "utf8");
+    const result = await new Promise((resolve, reject) => {
+      const worker = new Worker(workerSource, {
+        eval: true,
+        type: "module",
+        workerData: {
+          bytes: bytes.toString("base64"),
+          metadataValue: metadata({
+            artifactId: "ART-lock-release-ebusy",
+            receiptId: "AR-lock-release-ebusy",
+          }),
+          moduleUrl,
+          root,
+        },
+      });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) => {
+        if (code !== 0) reject(new Error(`worker exited ${code}`));
+      });
+    });
+    assert.deepEqual(result, {
+      artifactId: "ART-lock-release-ebusy",
+      mode: ARTIFACT_STORE_MODE.ACTIVE,
+      ok: true,
+      refused: 12,
+    });
+
+    // The publish really landed and the lock is gone, so the next writer is not
+    // left queueing behind a lock that was never released.
+    const reopened = openContentAddressedArtifactStore(root);
+    t.after(() => reopened.close());
+    assert.equal(reopened.mode, ARTIFACT_STORE_MODE.ACTIVE);
+    assert.deepEqual(reopened.readArtifact("ART-lock-release-ebusy"), bytes);
+    assert.equal(existsSync(path.join(root, ".staging", ".mutation-lock")), false);
+  },
+);
+
+// Whole-tree validation may reuse a digest it already derived from a file that
+// still has the same identity, which is what makes repeated reads affordable.
+// The three questions below are the ones that premise does not answer, because
+// each exists to catch the case where the identity is intact and only the
+// bytes are wrong: an in-place overwrite of the same length, storage-level bit
+// rot, a careless restore. Each therefore goes back to the bytes.
+//
+// The corruption is applied with a forged identity so a store that consults
+// the cache is guaranteed to hit it. Without the forgery the timestamps move,
+// the cache misses for an unrelated reason, and these tests would pass against
+// a store that never rereads anything.
+test(
+  "orphan_receipt_test: checkIntegrity rereads bytes behind an intact file identity",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("integrity rereads the bytes", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-integrity-reread",
+      receiptId: "AR-integrity-reread",
+    });
+
+    // Warm every cache the store keeps, including the derived content facts.
+    assert.equal(fixture.store.checkIntegrity().ok, true);
+    assert.equal(
+      fixture.store.readManifest("ART-integrity-reread").artifact_id,
+      "ART-integrity-reread",
+    );
+
+    forgeContentInPlace(path.join(fixture.record, "content.bin"));
+
+    const integrity = fixture.store.checkIntegrity();
+    assert.equal(integrity.ok, false);
+    assert.equal(integrity.details.expected, `sha256:${digestHex(bytes)}`);
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  },
+);
+
+test(
+  "orphan_receipt_test: opening a store rereads bytes behind an intact file identity",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("opening rereads the bytes", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-open-reread",
+      receiptId: "AR-open-reread",
+    });
+    // Warm the cache, then corrupt the bytes. The cache lives on the store
+    // object, but a store that seeded a fresh open from anything other than
+    // the bytes on disk would still be answering from an unverified premise.
+    assert.equal(fixture.store.checkIntegrity().ok, true);
+    fixture.store.close();
+
+    forgeContentInPlace(path.join(fixture.record, "content.bin"));
+
+    const reopened = openContentAddressedArtifactStore(fixture.root);
+    t.after(() => {
+      try {
+        reopened.close();
+      } catch {
+        // A safe-mode store is already closed.
+      }
+    });
+    assert.equal(reopened.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+    assert.equal(reopened.safeModeReason.code, "ARTIFACT_HASH_MISMATCH");
+  },
+);
+
+// Admitting a mutation decides whether an ID is already bound to different
+// bytes, so it is a statement about what is really committed. Laying a new
+// record on top of a tree whose integrity was assumed rather than checked
+// would let a corrupt store keep accepting writes and reporting success.
+test(
+  "orphan_receipt_test: publishing refuses a tree whose committed bytes no longer hash",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("admission rereads the bytes", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-admission-reread",
+      receiptId: "AR-admission-reread",
+    });
+    // Warm the derived content facts through an ordinary read. `checkIntegrity`
+    // cannot do it: it validates from bytes and so populates nothing, which
+    // would leave this test unable to tell a publish that consults the cache
+    // apart from one that does not.
+    assert.equal(fixture.store.checkIntegrity().ok, true);
+    assert.equal(fixture.store.enumerateArtifacts().length, 1);
+    assert.equal(fixture.store.readManifest("ART-admission-reread").byte_size, bytes.length);
+
+    forgeContentInPlace(path.join(fixture.record, "content.bin"));
+
+    assert.throws(
+      () =>
+        fixture.store.putArtifact(
+          Buffer.from("a second artifact published onto a corrupt tree", "utf8"),
+          metadata({
+            artifactId: "ART-admission-second",
+            receiptId: "AR-admission-second",
+          }),
+        ),
+      expectCode("ARTIFACT_HASH_MISMATCH"),
+    );
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  },
+);
+
+// Returning the payload is the one read that cannot answer the digest question
+// from a cache, because the digest has to be derived from the very bytes about
+// to be handed back. The store keeps two branches for this — cached facts when
+// the payload is not wanted, a hash of the read buffer when it is — and the
+// ternary reads like redundancy that could be collapsed into one
+// `verifiedContentFacts` call. Collapsing it makes `readArtifact` hand back
+// bytes whose digest was never checked against them, and the three tests above
+// keep passing because none of them asks for the payload.
+test(
+  "orphan_receipt_test: reading bytes hashes the buffer it returns, not cached facts",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("the payload read must hash itself", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-payload-reread",
+      receiptId: "AR-payload-reread",
+    });
+
+    // Warm the content facts through a successful payload read, so a store
+    // that reuses them has something to reuse.
+    assert.deepEqual(fixture.store.readArtifact("ART-payload-reread"), bytes);
+
+    forgeContentInPlace(path.join(fixture.record, "content.bin"));
+
+    assert.throws(
+      () => fixture.store.readArtifact("ART-payload-reread"),
+      expectCode("ARTIFACT_HASH_MISMATCH"),
+    );
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+
+    // `resolveReceipt` returns the payload too, so it carries the same
+    // obligation and must not be reachable on a store that just failed it.
+    assert.throws(
+      () => fixture.store.resolveReceipt("AR-payload-reread"),
+      expectCode("STORE_SAFE_MODE"),
+    );
+  },
+);
+
+// A document forgery is the case an identity-keyed cache cannot survive on
+// seal checks alone. A receipt seals its manifest by hash and seals itself by
+// `receipt_hash`, but both sides of those comparisons are recomputed from the
+// decoded document. Rewrite a manifest and its receipt as a mutually
+// consistent pair and a store serving both from a warm cache compares a cached
+// decode against a cached decode, so the seals hold while the disk says
+// something else. `checkIntegrity` therefore withholds the document cache too,
+// not only the derived content facts.
+const forgeDocumentPair = (fixture) => {
+  const manifestFile = manifestPath(fixture.root, fixture.bytes, fixture.artifactId);
+  const receiptFile = receiptPath(
+    fixture.root,
+    fixture.bytes,
+    fixture.artifactId,
+    fixture.receiptId,
+  );
+  const manifestText = readFileSync(manifestFile, "utf8");
+  const receiptText = readFileSync(receiptFile, "utf8");
+
+  // `created_by` is a free string on the manifest, so an equal-length swap
+  // stays schema-valid. A value the shape validator would reject would be
+  // caught whether or not the file was reread, which would credit the cache
+  // boundary for a rejection it did not produce.
+  const forgedManifestText = manifestText.replace(
+    '"ACT-D03-artifact-author"',
+    '"ACT-D03-artifact-forged"',
+  );
+  assert.notEqual(forgedManifestText, manifestText, "manifest marker present");
+  assert.equal(
+    Buffer.byteLength(forgedManifestText),
+    Buffer.byteLength(manifestText),
+    "forged manifest keeps its length",
+  );
+
+  // Documents are rendered as `canonicalJson(document) + "\n"`, so the sealed
+  // manifest hash is the hash of the file without its trailing newline.
+  const sealOf = (text) =>
+    createHash("sha256")
+      .update(text.endsWith("\n") ? text.slice(0, -1) : text, "utf8")
+      .digest("hex");
+  const forgedReceiptText = receiptText.replace(sealOf(manifestText), sealOf(forgedManifestText));
+  assert.notEqual(forgedReceiptText, receiptText, "receipt carries the manifest seal");
+
+  forgeFileInPlace(manifestFile, Buffer.from(forgedManifestText, "utf8"));
+  forgeFileInPlace(receiptFile, Buffer.from(forgedReceiptText, "utf8"));
+};
+
+test(
+  "orphan_receipt_test: checkIntegrity rereads documents behind an intact file identity",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("integrity rereads the documents", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-document-reread",
+      receiptId: "AR-document-reread",
+    });
+
+    // Warm the document cache for both files.
+    assert.equal(
+      fixture.store.readManifest("ART-document-reread").created_by,
+      "ACT-D03-artifact-author",
+    );
+    assert.equal(fixture.store.readReceipt("AR-document-reread").receipt_id, "AR-document-reread");
+
+    forgeDocumentPair(fixture);
+
+    const integrity = fixture.store.checkIntegrity();
+    assert.equal(integrity.ok, false);
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+    // The forged pair is internally consistent, so what catches it is the
+    // receipt's own self-hash, recomputed from the bytes on disk.
+    assert.equal(fixture.store.safeModeReason.code, "ARTIFACT_RECEIPT_HASH_MISMATCH");
+  },
+);
+
+test(
+  "orphan_receipt_test: opening a store rereads documents behind an intact file identity",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("opening rereads the documents", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-document-open-reread",
+      receiptId: "AR-document-open-reread",
+    });
+    assert.equal(
+      fixture.store.readManifest("ART-document-open-reread").created_by,
+      "ACT-D03-artifact-author",
+    );
+    fixture.store.close();
+
+    forgeDocumentPair(fixture);
+
+    const reopened = openContentAddressedArtifactStore(fixture.root);
+    t.after(() => {
+      try {
+        reopened.close();
+      } catch {
+        // A safe-mode store is already closed.
+      }
+    });
+    assert.equal(reopened.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+    assert.equal(reopened.safeModeReason.code, "ARTIFACT_RECEIPT_HASH_MISMATCH");
+  },
+);
+
+// The exact reach of the content-facts cache, stated as an executable fact
+// rather than left to be rediscovered.
+//
+// A metadata-only read reuses a digest derived earlier under the premise that
+// the file still looks like the one it read. Windows lets that premise be
+// false, so after a warm read a same-length in-place overwrite of the payload
+// is invisible to `readManifest` and the store stays ACTIVE. What the cache
+// cannot hide is anything that touches the bytes: the same call on a cold
+// cache rejects, and every byte-returning read rejects warm or cold.
+//
+// This is the boundary the design accepts in exchange for the read cost, and
+// it is only defensible because the values a metadata read returns are
+// re-derived from the bytes by any caller that goes on to use them. Pinning it
+// here means a later change that widens the cache — or that starts letting a
+// consumer treat `content_hash` from a metadata read as an integrity verdict —
+// has to come past this test.
+test(
+  "orphan_receipt_test: a metadata-only read reuses content facts, a payload read never does",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("the reach of the content facts cache", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-facts-reach",
+      receiptId: "AR-facts-reach",
+    });
+    const contentFile = path.join(fixture.record, "content.bin");
+
+    // Warm the content facts through a metadata-only read.
+    assert.equal(fixture.store.readManifest("ART-facts-reach").byte_size, bytes.length);
+
+    forgeContentInPlace(contentFile);
+
+    // Warm and metadata-only: the forgery is not seen, and the store says so
+    // by staying ACTIVE rather than by claiming it checked.
+    assert.equal(fixture.store.readManifest("ART-facts-reach").byte_size, bytes.length);
+    assert.equal(fixture.store.enumerateArtifacts().length, 1);
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.ACTIVE);
+
+    // Warm and byte-returning: rejected, because the digest is derived from the
+    // buffer being returned.
+    assert.throws(
+      () => fixture.store.readArtifact("ART-facts-reach"),
+      expectCode("ARTIFACT_HASH_MISMATCH"),
+    );
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  },
+);
+
+test(
+  "orphan_receipt_test: a cold metadata read still rejects forged payload bytes",
+  { skip: process.platform !== "win32" },
+  (t) => {
+    const bytes = Buffer.from("cold facts go to the bytes", "utf8");
+    const fixture = prepareArtifact(t, bytes, {
+      artifactId: "ART-facts-cold",
+      receiptId: "AR-facts-cold",
+    });
+
+    // No ordinary read yet, so nothing populated the content facts: `open` and
+    // `putArtifact` both validate from bytes and store nothing. This is the
+    // negative control for the test above — same forgery, same call, opposite
+    // outcome — which is what shows the cache is the cause there rather than
+    // some unrelated weakness in the check.
+    forgeContentInPlace(path.join(fixture.record, "content.bin"));
+
+    assert.throws(
+      () => fixture.store.readManifest("ART-facts-cold"),
+      expectCode("ARTIFACT_HASH_MISMATCH"),
+    );
+    assert.equal(fixture.store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  },
+);

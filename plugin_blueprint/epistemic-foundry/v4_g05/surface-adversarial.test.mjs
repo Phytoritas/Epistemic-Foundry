@@ -75,7 +75,7 @@ test("g05_refuse: declaring an existing command as merely proposed is refused", 
 
 test("g05_refuse: two skills claiming one command is refused", (t) => {
   const root = stageSurface(t, (surface) => {
-    bySkill(surface, "foundry-evolve").proposed_commands = ["evolve run"];
+    bySkill(surface, "foundry-evolve").available_commands = ["evolve run"];
   });
 
   const error = refused(root);
@@ -85,12 +85,29 @@ test("g05_refuse: two skills claiming one command is refused", (t) => {
 
 test("g05_refuse: a proposed command nobody owns is refused", (t) => {
   const root = stageSurface(t, (surface) => {
-    bySkill(surface, "foundry-evolve-setup").proposed_commands = [];
+    bySkill(surface, "foundry-evolve-setup").available_commands = [];
   });
 
   const error = refused(root);
   assert.equal(error.code, "PROPOSED_COMMAND_UNROUTED");
   assert.deepEqual(error.context.unrouted, ["evolve setup"]);
+});
+
+test("g05_refuse: one command cannot exist on both MCP and local surfaces", (t) => {
+  const root = stageSurface(t, (surface) => {
+    surface.runtime_commands = [
+      ...surface.runtime_commands,
+      {
+        command: "parliament plan",
+        mutating: false,
+        title: "Duplicate runtime command",
+      },
+    ];
+  });
+
+  const error = refused(root);
+  assert.equal(error.code, "COMMAND_CLAIMED_TWICE");
+  assert.equal(error.context.command, "parliament plan");
 });
 
 test("g05_refuse: naming a command the tool surface does not project is refused", (t) => {

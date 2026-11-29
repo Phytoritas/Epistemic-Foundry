@@ -80,6 +80,51 @@ def _psql(
     return result.stdout.decode("utf-8").splitlines()
 
 
+def _wait_for_final_postgres(container: str) -> None:
+    """Wait past the entrypoint's temporary init server for real SQL service."""
+
+    init_complete_marker = b"PostgreSQL init process complete; ready for start up."
+    last_logs = b""
+    for _ in range(120):
+        logs = _run(["docker", "logs", container], check=False)
+        last_logs = logs.stdout + logs.stderr
+        if init_complete_marker in last_logs:
+            break
+        time.sleep(0.25)
+    else:
+        raise AssertionError(
+            "disposable D04 PostgreSQL did not complete initialization: "
+            + last_logs.decode("utf-8", errors="replace")[-2000:]
+        )
+
+    last_probe = b""
+    for _ in range(120):
+        probe = _docker_exec(
+            container,
+            [
+                "psql",
+                "-X",
+                "--no-psqlrc",
+                "-Atq",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-c",
+                "SELECT 1;",
+            ],
+            check=False,
+        )
+        last_probe = probe.stdout + probe.stderr
+        if probe.returncode == 0 and probe.stdout.splitlines() == [b"1"]:
+            return
+        time.sleep(0.25)
+    raise AssertionError(
+        "disposable D04 PostgreSQL did not reach final SQL readiness: "
+        + last_probe.decode("utf-8", errors="replace")[-2000:]
+    )
+
+
 def _stored_identifier(value: str) -> str:
     return "u16be:" + value.encode("utf-16-be", errors="surrogatepass").hex()
 
@@ -226,17 +271,7 @@ def test_backup_restore_test_postgres_staging_restore_preserves_corrupt_source(
             ]
         )
         started = True
-        for _ in range(60):
-            ready = _docker_exec(
-                container,
-                ["pg_isready", "-U", "postgres", "-d", "postgres"],
-                check=False,
-            )
-            if ready.returncode == 0:
-                break
-            time.sleep(0.25)
-        else:
-            raise AssertionError("disposable D04 PostgreSQL did not become ready")
+        _wait_for_final_postgres(container)
 
         _psql(
             container,

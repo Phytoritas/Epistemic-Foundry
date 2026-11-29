@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -149,16 +150,51 @@ def load_matrix() -> dict:
 def plugin_identity() -> dict[str, str]:
     """Plugin id and version taken from the payload manifest, cross-checked.
 
-    The version must agree between the payload manifest and the declaring
-    compatibility matrix; a disagreement means the payload and the release
-    contract describe different artifacts.
+    The name and version must agree between the payload manifest and the
+    plugin identity the compatibility matrix declares (``plugin.name`` and
+    ``plugin.version``); a disagreement means the payload and the release
+    contract describe different artifacts.  The matrix's own top-level
+    ``version`` versions the matrix document, not the plugin.
     """
 
     manifest = load_json(PLUGIN_MANIFEST_PATH)
     matrix = load_matrix()
     assert manifest["name"] == matrix["plugin"]["name"], "plugin name mismatch"
-    assert manifest["version"] == matrix["version"], "plugin version mismatch"
+    assert manifest["version"] == matrix["plugin"]["version"], "plugin version mismatch"
     return {"plugin_id": str(manifest["name"]), "version": str(manifest["version"])}
+
+
+def payload_files() -> list[Path]:
+    """Shipped payload files, sorted by POSIX path below the plugin root.
+
+    In a Git checkout the shipped payload is the tracked plugin tree, so
+    ignored or untracked local files under the plugin root never enter the
+    SBOM or the bundle.  Outside Git, as in an extracted source archive, every
+    file present under the plugin root is the payload.
+    """
+
+    if (REPO_ROOT / ".git").exists():
+        listing = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--",
+                PLUGIN_ROOT.relative_to(REPO_ROOT).as_posix(),
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8")
+        candidates = [REPO_ROOT / name for name in listing.split("\0") if name]
+    else:
+        candidates = list(PLUGIN_ROOT.rglob("*"))
+    return sorted(
+        (path for path in candidates if path.is_file()),
+        key=lambda path: path.relative_to(PLUGIN_ROOT).as_posix(),
+    )
 
 
 def payload_inventory() -> list[dict[str, Any]]:
@@ -169,10 +205,7 @@ def payload_inventory() -> list[dict[str, Any]]:
     """
 
     entries = []
-    for path in sorted(
-        (p for p in PLUGIN_ROOT.rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(PLUGIN_ROOT).as_posix(),
-    ):
+    for path in payload_files():
         data = path.read_bytes()
         entries.append(
             {
@@ -417,7 +450,7 @@ def reproducible_build_checks(sbom: Mapping[str, Any]) -> list[dict[str, Any]]:
 
     matrix = load_matrix()
     declared_top = sorted(matrix["payload"]["expected_top_level"])
-    actual_top = sorted(child.name for child in PLUGIN_ROOT.iterdir())
+    actual_top = sorted({entry["path"].split("/", 1)[0] for entry in payload_inventory()})
     completeness = sbom_completeness_report(sbom)
     with tempfile.TemporaryDirectory() as tmp:
         extraction = verify_clean_extraction(build_bundle_bytes(), Path(tmp))

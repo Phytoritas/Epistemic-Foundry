@@ -1454,9 +1454,82 @@ const publishAndConfirmRecord = (dependencies, kind, record) => {
   return OBJECT_FREEZE({ publication, confirmation });
 };
 
-const inspectPublications = (dependencies, snapshot) => {
-  dependencies.ledger.verifyRun(snapshot.intent.run_id);
-  const events = dependencies.ledger.readEvents(snapshot.intent.run_id);
+const batchFailureIndex = (error, length) => {
+  if (
+    error === null ||
+    (typeof error !== "object" && typeof error !== "function") ||
+    IS_PROXY(error)
+  ) {
+    return 0;
+  }
+  const detailsDescriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(error, "details");
+  if (detailsDescriptor === undefined || !OBJECT_HAS_OWN(detailsDescriptor, "value")) return 0;
+  const details = detailsDescriptor.value;
+  if (details === null || typeof details !== "object" || IS_PROXY(details)) return 0;
+  const indexDescriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(details, "requestIndex");
+  if (indexDescriptor === undefined || !OBJECT_HAS_OWN(indexDescriptor, "value")) return 0;
+  const index = indexDescriptor.value;
+  return NUMBER_IS_SAFE_INTEGER(index) && index >= 0 && index < length ? index : 0;
+};
+
+const readArtifactBatch = (
+  artifactStore,
+  artifactIds,
+  failureCode,
+  failureMessage,
+  detailsAt,
+) => {
+  if (artifactIds.length === 0) return OBJECT_FREEZE([]);
+  let values;
+  try {
+    values = artifactStore.readArtifacts(OBJECT_FREEZE([...artifactIds]));
+  } catch (error) {
+    if (error instanceof EffectCoordinatorError) throw error;
+    const index = batchFailureIndex(error, artifactIds.length);
+    fail(
+      failureCode,
+      failureMessage,
+      {
+        ...detailsAt(index),
+        causeCode: dependencyCauseCode(error),
+        requestIndex: index,
+      },
+      { cause: error },
+    );
+  }
+  if (
+    IS_PROXY(values) ||
+    !ARRAY_IS_ARRAY(values) ||
+    values.length !== artifactIds.length ||
+    REFLECT_OWN_KEYS(values).length !== artifactIds.length + 1
+  ) {
+    fail(failureCode, failureMessage, {
+      ...detailsAt(0),
+      causeCode: "INVALID_BATCH_RESULT",
+      requestIndex: 0,
+    });
+  }
+  const bytes = new Array(artifactIds.length);
+  for (let index = 0; index < artifactIds.length; index += 1) {
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(values, String(index));
+    if (
+      descriptor === undefined ||
+      !OBJECT_HAS_OWN(descriptor, "value") ||
+      IS_PROXY(descriptor.value) ||
+      !(BUFFER_IS_BUFFER(descriptor.value) || descriptor.value instanceof Uint8Array)
+    ) {
+      fail(failureCode, failureMessage, {
+        ...detailsAt(index),
+        causeCode: "INVALID_BATCH_RESULT",
+        requestIndex: index,
+      });
+    }
+    bytes[index] = Buffer.from(descriptor.value);
+  }
+  return OBJECT_FREEZE(bytes);
+};
+
+const inspectPublications = (dependencies, snapshot, events) => {
   const knownTypes = new Set(Object.values(EFFECT_EVENT_TYPES));
   const relevant = events.filter(
     (event) =>
@@ -1486,6 +1559,7 @@ const inspectPublications = (dependencies, snapshot) => {
   }
   const relevantById = new Map(relevant.map((event) => [event.event_id, event]));
   const missing = [];
+  const payloadChecks = [];
   let previousSequence = 0;
   for (let index = 0; index < expected.length; index += 1) {
     const item = expected[index];
@@ -1509,24 +1583,26 @@ const inspectPublications = (dependencies, snapshot) => {
       });
     }
     previousSequence = event.sequence;
-    let payload;
-    try {
-      payload = dependencies.artifactStore.readArtifact(descriptor.artifactId);
-    } catch (error) {
-      fail(
-        "EFFECT_EVENT_RECONCILIATION_FAILED",
-        "effect event payload cannot be integrity-verified",
-        { causeCode: dependencyCauseCode(error), eventId: event.event_id },
-        { cause: error },
-      );
-    }
-    const expectedBytes = Buffer.from(canonicalEffectJson(item.record), "utf8");
-    if (!BUFFER_IS_BUFFER(payload) && !(payload instanceof Uint8Array)) {
-      fail("EFFECT_EVENT_RECONCILIATION_FAILED", "effect event payload is not bytes");
-    }
-    if (!Buffer.from(payload).equals(expectedBytes)) {
-      fail("EFFECT_EVENT_RECONCILIATION_FAILED", "effect event payload differs from durable record", {
+    payloadChecks.push(
+      OBJECT_FREEZE({
+        artifactId: descriptor.artifactId,
         eventId: event.event_id,
+        expectedBytes: Buffer.from(canonicalEffectJson(item.record), "utf8"),
+      }),
+    );
+  }
+  const payloads = readArtifactBatch(
+    dependencies.artifactStore,
+    payloadChecks.map((check) => check.artifactId),
+    "EFFECT_EVENT_RECONCILIATION_FAILED",
+    "effect event payload cannot be integrity-verified",
+    (index) => ({ eventId: payloadChecks[index].eventId }),
+  );
+  for (let index = 0; index < payloadChecks.length; index += 1) {
+    const check = payloadChecks[index];
+    if (!payloads[index].equals(check.expectedBytes)) {
+      fail("EFFECT_EVENT_RECONCILIATION_FAILED", "effect event payload differs from durable record", {
+        eventId: check.eventId,
       });
     }
   }
@@ -1585,25 +1661,65 @@ const verifyArguments = (artifactStore, intent) => {
   }
 };
 
-const verifyReceiptArtifacts = (artifactStore, receipt) => {
-  const ids = [...receipt.result_artifact_ids, ...receipt.error_artifact_ids];
-  for (let index = 0; index < ids.length; index += 1) {
-    try {
-      const bytes = artifactStore.readArtifact(ids[index]);
-      if (IS_PROXY(bytes) || !(BUFFER_IS_BUFFER(bytes) || bytes instanceof Uint8Array)) {
-        fail("EFFECT_ARTIFACT_RESOLUTION_FAILED", "receipt artifact did not resolve to bytes", {
-          artifactId: ids[index],
-        });
-      }
-    } catch (error) {
-      if (error instanceof EffectCoordinatorError) throw error;
+const verifyReceiptArtifactBatch = (artifactStore, receipts) => {
+  const descriptors = [];
+  for (let receiptIndex = 0; receiptIndex < receipts.length; receiptIndex += 1) {
+    const receipt = receipts[receiptIndex];
+    for (const artifactId of receipt.result_artifact_ids) {
+      descriptors.push({ artifactId, receiptId: receipt.receipt_id });
+    }
+    for (const artifactId of receipt.error_artifact_ids) {
+      descriptors.push({ artifactId, receiptId: receipt.receipt_id });
+    }
+  }
+  const ids = descriptors.map((descriptor) => descriptor.artifactId);
+  readArtifactBatch(
+    artifactStore,
+    ids,
+    "EFFECT_ARTIFACT_RESOLUTION_FAILED",
+    "EffectReceipt references an unavailable or corrupt artifact",
+    (index) => ({
+      artifactId: descriptors[index].artifactId,
+      receiptId: descriptors[index].receiptId,
+    }),
+  );
+};
+
+const verifyReceiptArtifacts = (artifactStore, receipt) =>
+  verifyReceiptArtifactBatch(artifactStore, [receipt]);
+
+// One inspection is one logical read of one durable effect record. It resolves
+// the ActionIntent arguments, every receipt artifact, every ledger event
+// payload and every publication payload, and D03 revalidates its whole tree
+// per read API. Running those reads inside one snapshot scope validates that
+// tree once instead of once per read API, without widening the read: the scope
+// opens and closes inside the single inspection, so a later inspection - for
+// example one taken while holding a generation lock - still observes a freshly
+// validated store. The section is pure reads, so the snapshot's mutation
+// denial cannot be reached from it. A store without the capability keeps the
+// previous per-read behaviour.
+//
+// A caller that already holds a read scope on the same store cannot be served:
+// the store refuses nested scopes, and silently reading through the caller's
+// older view would answer this inspection from a tree that was validated
+// before the inspection began. Report that as the caller's scope conflict
+// rather than letting an opaque store code surface as an inspection fault.
+const readInOneArtifactView = (artifactStore, read) => {
+  const snapshot = artifactStore.readSnapshot;
+  if (typeof snapshot !== "function" || IS_PROXY(snapshot)) return read();
+  try {
+    return snapshot.call(artifactStore, read);
+  } catch (error) {
+    if (error instanceof EffectCoordinatorError) throw error;
+    if (dependencyCauseCode(error) === "ARTIFACT_READ_SNAPSHOT_NESTED") {
       fail(
-        "EFFECT_ARTIFACT_RESOLUTION_FAILED",
-        "EffectReceipt references an unavailable or corrupt artifact",
-        { artifactId: ids[index], causeCode: dependencyCauseCode(error) },
+        "EFFECT_INSPECTION_READ_SCOPE_CONFLICT",
+        "an effect inspection cannot run inside a caller's artifact read scope",
+        { causeCode: "ARTIFACT_READ_SNAPSHOT_NESTED" },
         { cause: error },
       );
     }
+    throw error;
   }
 };
 
@@ -1618,28 +1734,33 @@ const validateDependencies = (options) => {
     artifactStore === null ||
     (typeof artifactStore !== "object" && typeof artifactStore !== "function") ||
     typeof artifactStore.putArtifact !== "function" ||
-    typeof artifactStore.readArtifact !== "function"
+    typeof artifactStore.readArtifact !== "function" ||
+    typeof artifactStore.readArtifacts !== "function"
   ) {
-    fail("INVALID_INPUT", "artifactStore must expose putArtifact() and readArtifact()");
+    fail(
+      "INVALID_INPUT",
+      "artifactStore must expose putArtifact(), readArtifact(), and readArtifacts()",
+    );
   }
   if (
     ledger === null ||
     (typeof ledger !== "object" && typeof ledger !== "function") ||
     typeof ledger.append !== "function" ||
-    typeof ledger.readEvents !== "function" ||
-    typeof ledger.verifyRun !== "function"
+    typeof ledger.readEventsFrom !== "function" ||
+    typeof ledger.verifyEventPayloads !== "function"
   ) {
-    fail("INVALID_INPUT", "ledger must expose the E01 append/read/verify API");
+    fail("INVALID_INPUT", "ledger must expose the E01 append/read/snapshot/verify API");
   }
   if (
     stateStore === null ||
     (typeof stateStore !== "object" && typeof stateStore !== "function") ||
     typeof stateStore.transaction !== "function" ||
+    typeof stateStore.readTransaction !== "function" ||
     typeof stateStore.readRevisionedRecord !== "function" ||
     typeof stateStore.createRevisionedRecord !== "function" ||
     typeof stateStore.compareAndSwapRevision !== "function"
   ) {
-    fail("INVALID_INPUT", "stateStore must expose the D01 transactional revision API");
+    fail("INVALID_INPUT", "stateStore must expose the D01 read/write transactional revision API");
   }
   return OBJECT_FREEZE({ artifactStore, ledger, stateStore });
 };
@@ -2051,15 +2172,25 @@ export class EffectCoordinator {
 
   inspect(intentId) {
     const id = requireNonEmptyString(intentId, "intentId");
-    const snapshot = this.#stateStore.transaction((store) => loadSnapshot(store, id));
-    verifyArguments(this.#artifactStore, snapshot.intent);
-    for (let index = 0; index < snapshot.receipts.length; index += 1) {
-      verifyReceiptArtifacts(this.#artifactStore, snapshot.receipts[index]);
-    }
-    const publication = inspectPublications(
-      { artifactStore: this.#artifactStore, ledger: this.#ledger },
-      snapshot,
-    );
+    const observed = this.#stateStore.readTransaction((view) => {
+      const snapshot = loadSnapshot(view, id);
+      const events = this.#ledger.readEventsFrom(view, snapshot.intent.run_id);
+      return OBJECT_FREEZE({ events, snapshot });
+    });
+    const { events, snapshot } = observed;
+    const publication = readInOneArtifactView(this.#artifactStore, () => {
+      verifyArguments(this.#artifactStore, snapshot.intent);
+      verifyReceiptArtifactBatch(this.#artifactStore, snapshot.receipts);
+      const verifiedEvents = this.#ledger.verifyEventPayloads(
+        snapshot.intent.run_id,
+        events,
+      );
+      return inspectPublications(
+        { artifactStore: this.#artifactStore },
+        snapshot,
+        verifiedEvents,
+      );
+    });
     const outcome = outcomeFromSnapshot(snapshot, publication);
     return OBJECT_FREEZE({
       ...outcome,
@@ -2102,17 +2233,17 @@ export class EffectCoordinator {
 
   readIntent(intentId) {
     const id = requireNonEmptyString(intentId, "intentId");
-    return this.#stateStore.transaction((store) => loadSnapshot(store, id).intent);
+    return this.#stateStore.readTransaction((view) => loadSnapshot(view, id).intent);
   }
 
   readAttempts(intentId) {
     const id = requireNonEmptyString(intentId, "intentId");
-    return this.#stateStore.transaction((store) => loadSnapshot(store, id).attempts);
+    return this.#stateStore.readTransaction((view) => loadSnapshot(view, id).attempts);
   }
 
   readReceipts(intentId) {
     const id = requireNonEmptyString(intentId, "intentId");
-    return this.#stateStore.transaction((store) => loadSnapshot(store, id).receipts);
+    return this.#stateStore.readTransaction((view) => loadSnapshot(view, id).receipts);
   }
 }
 

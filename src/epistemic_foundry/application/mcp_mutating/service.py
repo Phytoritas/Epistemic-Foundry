@@ -165,17 +165,23 @@ class MutatingToolCatalog:
             dict(envelope_error_schema)
         )
         self._tools = self._verify(document, input_schemas)
-        # T02 v1.1 freezes the appended order as F01 classify then F04 OPEN.
-        # Derive the tool names from the catalog so it remains their sole
-        # declaring source while the cross-field identities stay explicit.
-        appended_target_fields = ("request_id", "session_id")
-        self._target_ref_argument_fields = dict(
-            zip(
-                tuple(self._tools)[-len(appended_target_fields) :],
-                appended_target_fields,
-                strict=True,
+        # Every Forge route binds target_ref to one argument. Selecting the
+        # bindings by catalog position made the mapping depend on declaration
+        # order, so reordering the catalog would silently rebind a tool to the
+        # wrong field or drop it. The identities are named explicitly instead,
+        # and each one must exist in the verified catalog.
+        target_ref_argument_fields = {
+            "foundry.work.classify": "request_id",
+            "foundry.session.open": "session_id",
+            "foundry.session.transition": "session_id",
+        }
+        missing = sorted(set(target_ref_argument_fields) - set(self._tools))
+        if missing:
+            raise ValueError(
+                "the T02 catalog is missing target_ref-bound tools: "
+                + ", ".join(missing)
             )
-        )
+        self._target_ref_argument_fields = target_ref_argument_fields
         self._input_schemas = {
             name: dict(input_schemas[spec.input_schema_path])
             for name, spec in self._tools.items()

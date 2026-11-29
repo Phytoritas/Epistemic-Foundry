@@ -64,9 +64,13 @@ test("skill_metadata_lint: always-visible agent metadata has exact trigger and e
   const metadata = readCanonicalText(agentPath);
 
   assert.match(metadata, /^  allow_implicit_invocation: true$/mu);
-  assert.match(metadata, /^  sensitive: false$/mu);
-  assert.match(metadata, /^  side_effecting: false$/mu);
-  assert.match(metadata, /^  load_full_instructions: on_demand$/mu);
+  assert.match(metadata, /^# foundry-routing-v1$/mu);
+  assert.match(metadata, /^#  invocation_disposition: PARENT_ROUTER$/mu);
+  assert.match(metadata, /^#  sensitive: false$/mu);
+  assert.match(metadata, /^#  side_effecting: false$/mu);
+  assert.doesNotMatch(metadata, /^  invocation_disposition:/mu);
+  assert.doesNotMatch(metadata, /^  sensitive:/mu);
+  assert.doesNotMatch(metadata, /^  side_effecting:/mu);
   for (const phrase of [
     "claim validation",
     "literature synthesis",
@@ -75,10 +79,10 @@ test("skill_metadata_lint: always-visible agent metadata has exact trigger and e
     "contradiction analysis",
     "hypothesis passport",
   ]) {
-    assert.match(metadata, new RegExp(`^    - "${phrase}"$`, "mu"));
+    assert.match(metadata, new RegExp(`^#    - "${phrase}"$`, "mu"));
   }
   for (const phrase of ["ordinary editing", "proofread", "rewrite", "translate", "casual question"]) {
-    assert.match(metadata, new RegExp(`^    - "${phrase}"$`, "mu"));
+    assert.match(metadata, new RegExp(`^#    - "${phrase}"$`, "mu"));
   }
 });
 

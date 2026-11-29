@@ -12,21 +12,12 @@ Compile search lanes from the framed claim. Register source versions and exact s
 
 ## Executable slice
 
-Check readiness with MCP `foundry.status`. Proceed only when its `runtime` reports `READY`; otherwise report the bridge blocker.
+The installed MCP server reads the server-pinned Windows research workspace regardless of the launching project. Omit `workspace_id`.
 
-Run the lexical lane against an existing index:
+First call `foundry.search.plan` with a complete canonical `QueryPlan` as the `request`. Preserve its plan identity and receipt. Then call `foundry.search.execute` with that `query_plan_id`, the current public corpus snapshot hash, stable idempotency data, and matching `target_ref`.
 
-```
-efoundry --json retrieve query <db_path> --lane lexical --expression <fts5-expression> \
-  --run-id <id> --query-plan-id <id> --plan-hash <sha256:...> \
-  --policy-bundle-hash <sha256:...> --lane-decision-evidence-id <id> \
-  --started-at <rfc3339> --finished-at <rfc3339>
-```
+The server builds or refreshes only its plugin-local lexical index and never writes into `paper-curation`. The whole build-and-query operation is bounded by the preregistered query, document, and time budgets.
 
-Every binding is caller-supplied; the command reads no clock and invents no plan. Omitting one fails closed rather than guessing.
+The MCP executor currently performs the selected lexical lane. Required lanes that were not executed remain visible as `UNSEARCHED`/blocked in the `RetrievalRun` and `CoverageSnapshot`; never reinterpret them as searched-none.
 
-Served lanes are `lexical`, `citation`, and `entity_variable`. The other eight return their `UNSEARCHED` sentinel with a reason, which is the honest searched-scope record, not an empty result.
-
-Accept only what the command returns: `retrieval-candidate` objects, the sealed `search-lane-receipt` set, and the lane reconciliation. This slice does not emit an Evidence Pack or SearchCompletenessCertificate; do not claim either.
-
-Never run `retrieve build` implicitly. It mutates the index and is the caller's explicit decision.
+Accept only stored candidate, lane-receipt, run, and coverage artifacts. These outputs are retrieval evidence, not a completed EvidencePack or scientific proof.

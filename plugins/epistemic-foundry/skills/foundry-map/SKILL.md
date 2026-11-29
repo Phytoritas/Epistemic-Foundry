@@ -12,8 +12,12 @@ For an authorized mapping implementation, freeze the input snapshot, inventory t
 
 ## Current availability
 
-`foundry.map.query` is advertised but currently returns `UNAVAILABLE`. Local stdio principal, workspace, and capability binding is not ratified, and environment paths do not grant `mcp.read.map`.
+The installed `foundry.map.query` uses the server-pinned Windows research
+workspace regardless of the project from which Codex was launched. Omit
+`workspace_id`. The server supplies the workspace identity and rechecks the pinned root.
 
-Do not claim that a `WorkspaceMapSnapshot` was produced, and do not synthesize one by hand. Use `foundry.status` or `foundry.health` to report the unavailable state until an authorized binding is implemented and installed.
-
-When the binding contract is later authorized, require the produced snapshot to state its included and excluded scopes. Treat it as a read model, not a registered artifact or receipt.
+Use only the returned `WorkspaceMapSnapshot`, including its stated included,
+excluded, and truncated scopes. Do not synthesize a snapshot by hand. If the
+runtime returns `UNAVAILABLE`, report that observed result rather than treating
+it as an empty map. The snapshot is a read model, not a registered artifact or
+receipt.

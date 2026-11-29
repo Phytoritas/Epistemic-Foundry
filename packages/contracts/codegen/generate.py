@@ -29,6 +29,20 @@ GENERATED_ROOTS = (
     Path("python/epistemic_foundry/contracts"),
     Path("web/src/generated"),
 )
+# ``web/src/generated/ui-client`` is emitted by the UI route-client generator,
+# not this canonical-contract generator.  The parent directory is shared, so
+# inventory checks must not claim or delete that disjoint generated subtree.
+FOREIGN_GENERATED_ROOTS = (
+    Path("web/src/generated/ui-client"),
+)
+# Output paths previously owned by this generator.  A retired output must be
+# named here before ``--write`` may remove it; sharing a generated root with a
+# different generator never grants directory-wide deletion authority.
+RETIRED_GENERATED_OUTPUTS = frozenset(
+    {
+        Path("python/epistemic_foundry/contracts/__init__.py"),
+    }
+)
 EXAMPLE_ALIASES = {
     "claim-card": "sample_claim.json",
     "context-assembly-manifest": "sample_context_manifest.json",
@@ -675,7 +689,7 @@ def expected_files(root: Path) -> dict[Path, bytes]:
     contracts, schema_bundle, example_bundle = load_contracts(root)
     manifest = build_manifest(contracts, schema_bundle, example_bundle)
     manifest_bytes = json_text(manifest).encode("utf-8")
-    init_text = "\n".join(
+    projection_text = "\n".join(
         (
             '"""Generated Epistemic Foundry contract projection."""',
             "",
@@ -691,7 +705,7 @@ def expected_files(root: Path) -> dict[Path, bytes]:
             "utf-8"
         ),
         Path("packages/contracts/src/generated/contract-manifest.json"): manifest_bytes,
-        Path("python/epistemic_foundry/contracts/__init__.py"): init_text.encode("utf-8"),
+        Path("python/epistemic_foundry/contracts/projection.py"): projection_text.encode("utf-8"),
         Path("python/epistemic_foundry/contracts/models.py"): render_python(
             contracts, manifest
         ).encode("utf-8"),
@@ -709,15 +723,24 @@ def generated_inventory(root: Path) -> set[Path]:
         if not absolute_root.exists():
             continue
         for path in absolute_root.rglob("*"):
-            if path.is_file() and "__pycache__" not in path.parts:
-                inventory.add(path.relative_to(root))
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            relative = path.relative_to(root)
+            if any(
+                relative == foreign or foreign in relative.parents
+                for foreign in FOREIGN_GENERATED_ROOTS
+            ):
+                continue
+            inventory.add(relative)
     return inventory
 
 
 def write_files(root: Path, files: Mapping[Path, bytes]) -> None:
     expected = set(files)
-    for extra in sorted(generated_inventory(root) - expected):
-        (root / extra).unlink()
+    for retired in sorted(RETIRED_GENERATED_OUTPUTS - expected):
+        target = root / retired
+        if target.is_file():
+            target.unlink()
     for relative, content in sorted(files.items(), key=lambda item: item[0].as_posix()):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)

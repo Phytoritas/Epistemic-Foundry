@@ -3,8 +3,8 @@
 Both transports call the same :class:`ToolService`; the framing layer owns
 only protocol validation, request/response shaping, and authentication
 extraction.  No session state survives a request (frozen by
-HD-EF4-T01-SG001-20260730-001): ``initialize`` echoes constants, and every
-``tools/call`` carries its complete context.
+HD-EF4-T01-SG001-20260730-001): legacy ``initialize`` negotiates an explicit
+compatible version, and every ``tools/call`` carries its complete context.
 """
 
 from __future__ import annotations
@@ -14,9 +14,16 @@ import math
 from collections.abc import Callable, Mapping
 from typing import Any, TextIO
 
+from epistemic_foundry import __version__ as SERVER_VERSION
+
 from .contracts import PROTOCOL_VERSION, AuthContext, ToolCatalog, ToolService
 
 JSONRPC_VERSION = "2.0"
+# MCP 2026-07-28 removed the initialize handshake. Handshake-era STDIO
+# clients are accepted only where this tools/list + tools/call surface is
+# wire-compatible; result envelopes retain the canonical PROTOCOL_VERSION.
+INITIALIZE_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18")
+PREFERRED_INITIALIZE_PROTOCOL_VERSION = INITIALIZE_PROTOCOL_VERSIONS[0]
 HTTP_MCP_PATH = "/mcp"
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -211,7 +218,7 @@ def _validated_request_id(value: Any) -> tuple[bool, str | None]:
     if type(value) is str:
         if not _has_only_unicode_scalars(value):
             return False, None
-        return True, json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return True, value
     if isinstance(value, _JsonNumberLexeme):
         canonical = _canonical_integer_lexeme(value.text)
         return canonical is not None, canonical
@@ -246,11 +253,15 @@ def _jsonrpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return response
 
 
-def _initialize_result() -> dict[str, Any]:
+def _initialize_result(protocol_version: str) -> dict[str, Any]:
     return {
-        "protocolVersion": PROTOCOL_VERSION,
+        "protocolVersion": protocol_version,
         "capabilities": {"tools": {"listChanged": False}},
-        "serverInfo": {"name": "epistemic-foundry", "title": "Epistemic Foundry"},
+        "serverInfo": {
+            "name": "epistemic-foundry",
+            "title": "Epistemic Foundry",
+            "version": SERVER_VERSION,
+        },
         "instructions": (
             "Stateless T01 surface: nine PURE_READ tools and four "
             "DURABLE_PLAN_ARTIFACT tools; no execution-capable tool is exposed."
@@ -322,10 +333,25 @@ def handle_jsonrpc(
         return None
     method = str(request["method"])
     if method == "initialize":
+        params = request.get("params")
+        protocol_version = (
+            params.get("protocolVersion") if isinstance(params, Mapping) else None
+        )
+        if not isinstance(protocol_version, str):
+            return _jsonrpc_error(
+                request_id,
+                JSONRPC_INVALID_PARAMS,
+                "params.protocolVersion must be a string",
+            )
+        negotiated_protocol_version = (
+            protocol_version
+            if protocol_version in INITIALIZE_PROTOCOL_VERSIONS
+            else PREFERRED_INITIALIZE_PROTOCOL_VERSION
+        )
         return {
             "jsonrpc": JSONRPC_VERSION,
             "id": request_id,
-            "result": _initialize_result(),
+            "result": _initialize_result(negotiated_protocol_version),
         }
     if method == "tools/list":
         return {

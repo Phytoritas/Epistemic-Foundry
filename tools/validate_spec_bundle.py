@@ -4,6 +4,14 @@
 This validator proves structural consistency of the specification bundle. It
 must not be read as evidence that the reference blueprint is already an
 implemented or production-ready plugin.
+
+It validates what a clean copy holds.  Run against a Git working tree, it first
+copies the release-bundle files (tracked files only, chosen by
+`release_inventory`) into a temporary directory and validates that copy, so
+ignored or untracked local files never decide the result.  Run against an
+extracted release archive, it validates the archive in place, including its
+`PACKAGE_MANIFEST.json`.  The validator writes nothing into the tree it
+validates.
 """
 
 from __future__ import annotations
@@ -14,7 +22,7 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -25,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # One authority decides bundle membership for both the builder and this
 # read-only validator.
-from release_inventory import iter_bundle_files  # noqa: E402
+from release_inventory import copy_bundle, is_git_checkout, iter_bundle_files  # noqa: E402
 import yaml
 from referencing import Registry, Resource
 
@@ -91,25 +99,14 @@ def load_expected_counts(root: Path, errors: list[str]) -> dict[str, int]:
         expected[key] = value
     return expected
 REQUIRED_FILES = {
-    "VERSION", "README.md", "MASTER_SPEC.md", "MASTER_EXECUTION_PROMPT.md",
-    "AGENTS.md", "CLAUDE.md", "docs/product_constitution.md",
-    "docs/v4_evolution_architecture.md", "docs/verifier_firewall.md",
-    "docs/anti_goodhart_and_open_endedness.md",
-    "docs/quality_diversity_archive.md",
-    "docs/statistical_search_governance.md",
-    "docs/evolution_security_threat_model.md",
-    "docs/shinka_backend_adapter_contract.md",
-    "docs/evolution_plugin_skills_and_cli.md",
-    "docs/evolution_evaluation_benchmark.md",
-    "docs/evolution_state_machine.md", "docs/evolution_ui_ux_contract.md",
-    "docs/migration_v3_to_v4.md",
-    "research/shinkaevolve_gap_analysis.md",
-    "research/shinkaevolve_source_manifest.json",
+    "VERSION", "README.md", "MASTER_SPEC.md",
     "manifests/development_manifest.yaml", "manifests/acceptance_matrix.yaml",
     "manifests/product_invariants.yaml", "manifests/requirements_traceability.yaml",
     "manifests/288_lens_evolution_audit_matrix.yaml",
+    "manifests/216_lens_plugin_audit_matrix.yaml",
     "manifests/role_registry.yaml",
-    "tools/run_288_lens_evolution_audit.py", "tools/validate_spec_bundle.py",
+    "tools/run_288_lens_evolution_audit.py", "tools/run_216_lens_plugin_audit.py",
+    "tools/validate_spec_bundle.py", "tools/release_inventory.py",
     "plugin_blueprint/epistemic-foundry/.codex-plugin/plugin.json",
     "plugin_blueprint/epistemic-foundry/.mcp.json",
     "plugin_blueprint/epistemic-foundry/README_SPEC_ONLY.md",
@@ -419,10 +416,13 @@ def validate_development(root: Path, errors: list[str], report: dict[str, Any]) 
     req_ids = {x.get("requirement_id") for x in reqs if x.get("requirement_id")}
     if inv_ids != req_ids:
         errors.append(f"invariant trace ID mismatch: {sorted(inv_ids ^ req_ids)}")
+    # A traced artifact must be bundle content: a file kept only in a local
+    # working tree does not exist for anyone who receives the bundle.
+    bundle = {path.relative_to(root).as_posix() for path in iter_bundle_files(root)}
     for req in reqs:
         rid = req.get("requirement_id")
         for p in req.get("artifacts", []):
-            if not (root / p).exists():
+            if p not in bundle:
                 errors.append(f"requirement {rid}: missing artifact {p}")
         if set(req.get("work_packages", [])) - ids:
             errors.append(f"requirement {rid}: unknown work packages {sorted(set(req.get('work_packages', []))-ids)}")
@@ -451,10 +451,18 @@ def validate_audit(root: Path, errors: list[str], report: dict[str, Any], run: b
         errors.append("duplicate audit lens IDs")
     summary = None
     if run:
-        proc = subprocess.run([sys.executable, str(root / "tools/run_288_lens_evolution_audit.py"), "--root", str(root)], text=True, capture_output=True)
-        if proc.returncode != 0:
-            errors.append("288-lens evolution audit failed: " + (proc.stdout + "\n" + proc.stderr).strip())
-        result = load_json(root / "reports/288_lens_evolution_audit_results.json", errors)
+        # The audit result is written outside the validated tree; writing it
+        # inside would add an unlisted file to an extracted release archive.
+        with tempfile.TemporaryDirectory(prefix="efoundry-288-audit-") as temp:
+            output = Path(temp) / "288_lens_evolution_audit_results.json"
+            proc = subprocess.run(
+                [sys.executable, str(root / "tools/run_288_lens_evolution_audit.py"), "--root", str(root), "--output", str(output)],
+                text=True,
+                capture_output=True,
+            )
+            if proc.returncode != 0:
+                errors.append("288-lens evolution audit failed: " + (proc.stdout + "\n" + proc.stderr).strip())
+            result = load_json(output, errors) if output.exists() else None
         if isinstance(result, dict):
             summary = result.get("summary")
             if summary != {"PASS": 264, "CONDITIONAL": 24, "FAIL": 0}:
@@ -523,6 +531,60 @@ def validate_plugin(root: Path, errors: list[str], report: dict[str, Any]) -> No
     report["plugin_blueprint"] = {"skills": len(skills), "hook_bundles": len(hooks), "manifest_version": manifest.get("version") if isinstance(manifest, dict) else None, "status": "SPECIFICATION_ONLY"}
 
 
+def validate_distributable_plugin(root: Path, errors: list[str], report: dict[str, Any]) -> None:
+    """Check the shipped plugin the local marketplace installs and its public skills."""
+
+    marketplace = load_json(root / ".agents/plugins/marketplace.json", errors)
+    entries = marketplace.get("plugins", []) if isinstance(marketplace, dict) else []
+    if not entries:
+        errors.append("local marketplace declares no plugins")
+    plugin_roots: list[Path] = []
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        source = entry.get("source", {}) if isinstance(entry, dict) else {}
+        raw = source.get("path") if isinstance(source, dict) else None
+        plugin_root = (root / raw).resolve() if isinstance(raw, str) else None
+        if plugin_root is None or not plugin_root.is_relative_to(root.resolve()):
+            errors.append(f"marketplace plugin {name}: local source path must stay inside the bundle: {raw}")
+            continue
+        manifest = load_json(plugin_root / ".codex-plugin/plugin.json", errors)
+        if not isinstance(manifest, dict):
+            continue
+        if manifest.get("name") != name:
+            errors.append(f"marketplace plugin {name}: manifest name is {manifest.get('name')}")
+        for field in ("skills", "mcpServers"):
+            target = manifest.get(field)
+            if not isinstance(target, str) or not (plugin_root / target).exists():
+                errors.append(f"marketplace plugin {name}: manifest {field} missing: {target}")
+        plugin_roots.append(plugin_root)
+
+    skill_count = 0
+    for plugin_root in plugin_roots:
+        skill_files = {
+            path.relative_to(plugin_root).as_posix(): path
+            for path in sorted((plugin_root / "skills").glob("*/SKILL.md"))
+        }
+        skill_count += len(skill_files)
+        inventory = load_json(plugin_root / "skills/skill-inventory.json", errors)
+        listed = inventory.get("skills", []) if isinstance(inventory, dict) else []
+        listed_names = {str(item.get("path")): item.get("name") for item in listed if isinstance(item, dict)}
+        if set(listed_names) != set(skill_files):
+            errors.append(f"{plugin_root.name}: skill inventory and shipped SKILL.md files differ: {sorted(set(listed_names) ^ set(skill_files))}")
+        seen: set[str] = set()
+        for relative, path in skill_files.items():
+            fm = parse_frontmatter(path)
+            if not isinstance(fm, dict) or not fm.get("name") or not fm.get("description"):
+                errors.append(f"{path}: frontmatter must declare name and description")
+                continue
+            name = str(fm["name"])
+            if name in seen:
+                errors.append(f"duplicate shipped skill name {name}")
+            seen.add(name)
+            if relative in listed_names and listed_names[relative] != name:
+                errors.append(f"{path}: skill inventory names {listed_names[relative]}, frontmatter names {name}")
+    report["distributable_plugin"] = {"marketplace_plugins": len(entries), "skills": skill_count}
+
+
 def validate_roles_prompts_and_text(root: Path, errors: list[str], report: dict[str, Any]) -> None:
     prompts = sorted((root / "prompts").rglob("*.md"))
     if len(prompts) != EXPECTED["prompts"]:
@@ -550,19 +612,11 @@ def validate_roles_prompts_and_text(root: Path, errors: list[str], report: dict[
     if len(claude_profiles) != EXPECTED["roles"]:
         errors.append(f"Claude EF role profile count {len(claude_profiles)} != {EXPECTED['roles']}")
 
-    codex_agents = sorted((root / ".codex/agents").glob("*.toml"))
-    try:
-        tomllib.loads((root / ".codex/config.toml").read_text(encoding="utf-8"))
-        for path in codex_agents:
-            tomllib.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        errors.append(f"Codex TOML parse error: {exc}")
-
     forbidden_hits: list[str] = []
     placeholder_hits: list[str] = []
     secret_hits: list[str] = []
     fence_errors: list[str] = []
-    active_roots = [root / x for x in ["MASTER_SPEC.md", "MASTER_EXECUTION_PROMPT.md", "AGENTS.md", "CLAUDE.md", "README.md", "docs", "research", "manifests", "schemas", "workflows", "prompts", "plugin_blueprint"]]
+    active_roots = [root / x for x in ["MASTER_SPEC.md", "README.md", "manifests", "schemas", "workflows", "prompts", "plugin_blueprint"]]
     paths: list[Path] = []
     for item in active_roots:
         if item.is_file():
@@ -590,19 +644,7 @@ def validate_roles_prompts_and_text(root: Path, errors: list[str], report: dict[
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
     if version != VERSION:
         errors.append(f"VERSION {version!r} != {VERSION}")
-    report["text_and_adapters"] = {"prompts": len(prompts), "roles": len(role_items), "codex_agents": len(codex_agents), "claude_role_profiles": len(claude_profiles), "text_files_scanned": len(set(paths)), "forbidden_domain_hits": len(forbidden_hits), "placeholder_hits": len(placeholder_hits), "secret_hits": len(secret_hits), "markdown_fence_errors": len(fence_errors)}
-
-
-#: Reports this validator rewrites on every run. Their bytes change as a result
-#: of validating, so hashing them against a manifest recorded before the run
-#: makes a second consecutive run fail by construction. They stay in the
-#: manifest inventory (they are shipped) but are exempt from the hash check.
-SELF_WRITTEN_REPORTS = {
-    "reports/spec_validation_results.json",
-    "reports/288_lens_evolution_audit_results.json",
-    "reports/216_lens_plugin_audit_results.json",
-    "reports/144_lens_audit_results.json",
-}
+    report["text_and_adapters"] = {"prompts": len(prompts), "roles": len(role_items), "claude_role_profiles": len(claude_profiles), "text_files_scanned": len(set(paths)), "forbidden_domain_hits": len(forbidden_hits), "placeholder_hits": len(placeholder_hits), "secret_hits": len(secret_hits), "markdown_fence_errors": len(fence_errors)}
 
 
 def validate_package_manifest(root: Path, errors: list[str], report: dict[str, Any]) -> None:
@@ -630,9 +672,6 @@ def validate_package_manifest(root: Path, errors: list[str], report: dict[str, A
         path = root / rel
         if not path.exists():
             mismatches.append(f"missing {rel}")
-        elif rel in SELF_WRITTEN_REPORTS:
-            # Present and inventoried, but its bytes are produced by this run.
-            continue
         elif sha256_file(path) != entry.get("sha256") or path.stat().st_size != entry.get("bytes"):
             mismatches.append(f"hash/size mismatch {rel}")
     # Membership comes from the shared release-inventory authority, so the
@@ -654,9 +693,36 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--no-audit", action="store_true")
-    parser.add_argument("--json-report", type=Path, default=Path("reports/spec_validation_results.json"))
+    parser.add_argument("--json-report", type=Path, help="write the JSON report to this path (relative paths resolve from the current directory)")
     args = parser.parse_args()
     root = args.root.resolve()
+    projected = is_git_checkout(root)
+    with tempfile.TemporaryDirectory(prefix="efoundry-validate-") as temp:
+        view = Path(temp) / "bundle" if projected else root
+        if projected:
+            copy_bundle(root, view)
+        errors, report = validate(view, run_audit=not args.no_audit)
+    report["validated_source"] = "git_tracked_bundle_projection" if projected else "directory_as_bundle"
+    out = args.json_report.resolve() if args.json_report else None
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if errors:
+        print(f"SPECIFICATION VALIDATION: FAIL ({len(errors)} errors)")
+        for x in errors:
+            print(f"- {x}")
+    else:
+        print("SPECIFICATION VALIDATION: PASS")
+        print(f"{EXPECTED['schemas']} schemas / {EXPECTED['examples']} examples / {EXPECTED['workflows']} workflows / {EXPECTED['workflow_nodes']} nodes / {EXPECTED['work_packages']} work packages / {EXPECTED['invariants']} invariants")
+        a = report.get("audit_288", {})
+        print(f"288-LENS EVOLUTION AUDIT: {a.get('PASS', '?')} PASS / {a.get('CONDITIONAL', '?')} CONDITIONAL / {a.get('FAIL', '?')} FAIL")
+    if out is not None:
+        print(f"Report: {out}")
+    return 1 if errors else 0
+
+
+def validate(root: Path, *, run_audit: bool) -> tuple[list[str], dict[str, Any]]:
+    """Run every check against `root`, a directory holding exactly the bundle."""
     errors: list[str] = []
     # The acceptance matrix is the inventory authority; this validator only
     # compares its declarations against what the repository actually holds.
@@ -669,27 +735,14 @@ def main() -> int:
     schemas = validate_schemas(root, errors, report)
     validate_workflows(root, schemas, errors, report)
     validate_development(root, errors, report)
-    validate_audit(root, errors, report, run=not args.no_audit)
+    validate_audit(root, errors, report, run=run_audit)
     validate_plugin(root, errors, report)
+    validate_distributable_plugin(root, errors, report)
     validate_roles_prompts_and_text(root, errors, report)
     validate_package_manifest(root, errors, report)
     report["summary"] = {"status": "PASS" if not errors else "FAIL", "error_count": len(errors)}
     report["errors"] = errors
-    out = args.json_report if args.json_report.is_absolute() else root / args.json_report
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if errors:
-        print(f"SPECIFICATION VALIDATION: FAIL ({len(errors)} errors)")
-        for x in errors:
-            print(f"- {x}")
-        print(f"Report: {out}")
-        return 1
-    print("SPECIFICATION VALIDATION: PASS")
-    print(f"{EXPECTED['schemas']} schemas / {EXPECTED['examples']} examples / {EXPECTED['workflows']} workflows / {EXPECTED['workflow_nodes']} nodes / {EXPECTED['work_packages']} work packages / {EXPECTED['invariants']} invariants")
-    a = report.get("audit_288", {})
-    print(f"288-LENS EVOLUTION AUDIT: {a.get('PASS', '?')} PASS / {a.get('CONDITIONAL', '?')} CONDITIONAL / {a.get('FAIL', '?')} FAIL")
-    print(f"Report: {out}")
-    return 0
+    return errors, report
 
 
 if __name__ == "__main__":

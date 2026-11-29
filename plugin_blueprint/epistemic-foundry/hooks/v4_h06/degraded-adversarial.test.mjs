@@ -195,15 +195,15 @@ test("h06_refuse: a host with no observation of the hook capability is refused",
   assert.equal(error.context.capability, "plugin_hooks");
 });
 
-test("h06_refuse: a full operating mode over a non-enabled capability is refused", () => {
+test("h06_refuse: a full operating mode over a non-enabled capability is rejected by the sealed report validator", () => {
   const report = forgeReport(enabledCodexState().capability_report, (draft) => {
     draft.capabilities.local_state.state = "DISABLED";
   });
   const state = hostState({ report, toolPaths: ["local_shell", "repo_write"] });
 
   const error = refuse(() => openDegradedGate({ hostStates: [state, enabledClaudeState()] }));
-  assert.equal(error.code, "DEGRADATION_UNDECLARED");
-  assert.equal(error.context.capability, "local_state");
+  assert.equal(error.code, "REPORT_REJECTED");
+  assert.equal(error.context.probe_code, "HOST_CAPABILITY_REPORT_INVALID");
 });
 
 test("h06_refuse: a hosted tool declared bypassing yet reported observed is refused", () => {

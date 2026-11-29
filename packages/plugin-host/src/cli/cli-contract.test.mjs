@@ -1,15 +1,15 @@
 // cli_contract_test — commands round-trip contracts and error codes are stable.
 //
 // Exit criteria under test: "commands round-trip contracts" and "stable error
-// codes".  The command table is projected from the sealed T01 read/planning
-// catalog rather than declared, every envelope survives render → parse → render
+// codes".  The command table is projected from the merged T01/T02 catalog
+// rather than declared, every envelope survives render → parse → render
 // byte-identically, and the exit-code table must cover the sealed error
 // vocabulary exactly.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { toolDescriptors } from "../mcp/read/mcp-server.mjs";
+import { mergedToolDescriptors } from "../mcp/write/catalog-set.mjs";
 import {
   commandForTool,
   commandSurface,
@@ -22,6 +22,7 @@ import {
   EXIT_CODE_CEILING,
   EXIT_CODE_FLOOR,
   EXIT_SUCCESS,
+  EXIT_UNSUCCESSFUL_RESULT,
   RESERVED_EXIT_CODES,
   errorCodeForExit,
   exitCodeFor,
@@ -67,9 +68,9 @@ function port(envelope, isError = false) {
   };
 }
 
-test("cli_contract_test: every T01 read/planning tool projects exactly one command", () => {
+test("cli_contract_test: every merged T01/T02 tool projects exactly one command", () => {
   const surface = commandSurface();
-  const descriptors = toolDescriptors();
+  const descriptors = mergedToolDescriptors();
 
   assert.equal(surface.length, descriptors.length);
   assert.equal(new Set(surface.map((entry) => entry.command)).size, surface.length);
@@ -78,30 +79,33 @@ test("cli_contract_test: every T01 read/planning tool projects exactly one comma
   }
 });
 
-test("cli_contract_test: the command name is the tool name without its namespace", () => {
-  assert.equal(commandForTool("foundry.search.plan").command, "search plan");
-  assert.deepEqual(commandForTool("foundry.search.plan").segments, ["search", "plan"]);
-  assert.equal(resolveCommand(["search", "plan"]).tool, "foundry.search.plan");
+test("cli_contract_test: read and FORGE command mappings are reversible", () => {
+  const mappings = [
+    ["foundry.search.plan", ["search", "plan"]],
+    ["foundry.session.transition", ["session", "transition"]],
+    ["foundry.work.classify", ["work", "classify"]],
+    ["foundry.session.open", ["session", "open"]],
+  ];
+
+  for (const [toolName, segments] of mappings) {
+    const command = segments.join(" ");
+
+    assert.equal(commandForTool(toolName).command, command);
+    assert.deepEqual(commandForTool(toolName).segments, segments);
+    assert.equal(resolveCommand(segments).tool, toolName);
+  }
 });
 
-test("cli_contract_test: the T01 command surface contains no mutating commands", () => {
+test("cli_contract_test: the merged surface contains 24 commands and 11 mutations", () => {
   const surface = commandSurface();
   const mutating = surface.filter((entry) => entry.mutating).map((entry) => entry.tool);
 
-  assert.equal(surface.length, 13);
-  assert.equal(mutating.length, 0);
+  assert.equal(surface.length, 24);
+  assert.equal(mutating.length, 11);
   assert.equal(commandForTool("foundry.status").mutating, false);
-});
-
-test("cli_contract_test: T02 promotion remains unavailable", () => {
-  assert.throws(
-    () => commandForTool("foundry.claim.promote"),
-    (error) => error instanceof CliContractError && error.code === "UNKNOWN_TOOL_NAME",
-  );
-  assert.throws(
-    () => resolveCommand(["claim", "promote"]),
-    (error) => error instanceof CliContractError && error.code === "UNKNOWN_COMMAND",
-  );
+  assert.equal(commandForTool("foundry.session.transition").mutating, true);
+  assert.equal(commandForTool("foundry.work.classify").mutating, true);
+  assert.equal(commandForTool("foundry.session.open").mutating, true);
 });
 
 test("cli_contract_test: an unknown command is refused, not guessed", () => {
@@ -222,10 +226,26 @@ test("cli_contract_test: every exit code is distinct and outside the reserved ra
   }
 });
 
+test("cli_contract_test: unsuccessful results use a stable generic exit code", () => {
+  const protocolErrorCodes = Object.values(exitCodeTable());
+
+  assert.equal(EXIT_UNSUCCESSFUL_RESULT, 1);
+  assert.equal(Number.isInteger(EXIT_UNSUCCESSFUL_RESULT), true);
+  assert.equal(
+    EXIT_UNSUCCESSFUL_RESULT >= EXIT_CODE_FLOOR &&
+      EXIT_UNSUCCESSFUL_RESULT <= EXIT_CODE_CEILING,
+    true,
+  );
+  assert.equal(RESERVED_EXIT_CODES.includes(EXIT_UNSUCCESSFUL_RESULT), false);
+  assert.notEqual(EXIT_UNSUCCESSFUL_RESULT, EXIT_SUCCESS);
+  assert.equal(protocolErrorCodes.includes(EXIT_UNSUCCESSFUL_RESULT), false);
+});
+
 test("cli_contract_test: exit codes are reversible for diagnosis", () => {
   for (const [name, code] of Object.entries(exitCodeTable())) {
     assert.equal(errorCodeForExit(code), name);
   }
+  assert.equal(errorCodeForExit(EXIT_UNSUCCESSFUL_RESULT), null);
   assert.equal(errorCodeForExit(99), null);
 });
 
@@ -262,6 +282,25 @@ test("cli_contract_test: a refusal maps to its stable exit code", async () => {
     assert.equal(outcome.isError, true, name);
     assert.equal(parseJson(outcome.stdout).error_code, name, name);
   }
+});
+
+test("cli_contract_test: an unsuccessful result exits nonzero without translating its envelope", async () => {
+  const envelope = resultEnvelope({
+    data: null,
+    degradation_reason: "runtime unavailable",
+    read_model_state: "UNAVAILABLE",
+  });
+  const handler = port(envelope, true);
+
+  const outcome = await runCommand(["status", JSON_FLAG], handler, {
+    requestId: "req-1",
+  });
+
+  assert.equal(outcome.exitCode, EXIT_UNSUCCESSFUL_RESULT);
+  assert.equal(outcome.isError, true);
+  assert.equal(outcome.stdout, renderJson(envelope));
+  assert.deepEqual(parseJson(outcome.stdout), envelope);
+  assert.equal(Object.hasOwn(parseJson(outcome.stdout), "error_code"), false);
 });
 
 test("cli_contract_test: the CLI adds nothing to the envelope it was given", async () => {

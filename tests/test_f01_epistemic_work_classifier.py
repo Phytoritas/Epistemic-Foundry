@@ -78,8 +78,8 @@ def test_f01_node_classifier_contract_suites_pass(filename: str) -> None:
 def test_canonical_schema_and_example_validate_without_count_drift() -> None:
     schemas = sorted((ROOT / "schemas").glob("*.schema.json"))
     examples = sorted((ROOT / "examples").glob("*.json"))
-    assert len(schemas) == 127
-    assert len(examples) == 127
+    assert len(schemas) == 128
+    assert len(examples) == 128
 
     schema = load_json(SCHEMA_PATH)
     example = load_json(EXAMPLE_PATH)

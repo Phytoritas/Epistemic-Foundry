@@ -155,13 +155,50 @@ export const assembleWorkspaceMapSnapshot = ({
   // Only resolved edges become graph edges.  An unresolved reference is a
   // recorded gap in the extraction, not a relationship between two known
   // entities, so inventing a target here would fabricate structure.  The
-  // unresolved set stays visible through the extraction hash in tool_versions.
+  // unresolved set stays countable in tool_versions: a hash proves the gap was
+  // sealed but cannot tell a reader that a gap exists at all, and a graph
+  // missing seventeen of its edges must not look like a complete one.
   const edges = extraction.resolved_edges.map((edge) => ({
     source: edge.source_entity_id,
     target: edge.target_entity_id,
     kind: edge.kind,
     weight: 1,
   }));
+
+  // The personalization module returns an explicit null when it had no query
+  // to personalize against.  Publishing the algorithm name regardless would
+  // claim a ranking pass that never ran, so the produced value is projected
+  // and cross-checked against the query it was supposedly computed for.
+  //
+  // Matching only null-vs-non-null is not enough: any string would satisfy it,
+  // including one computed for a different query.  The published name must be
+  // the one the module actually produces, and the query it was computed for
+  // must be the query this snapshot reports.
+  const declaredPersonalization = personalization?.personalization ?? null;
+  if (declaredPersonalization !== null && typeof declaredPersonalization !== "string") {
+    fail("INVALID_RANKING_OUTPUT", "query personalization is neither a name nor null");
+  }
+  if ((queryText === null) !== (declaredPersonalization === null)) {
+    fail(
+      "RANKING_COVERAGE_INCOMPLETE",
+      "query personalization state does not match the snapshot query",
+    );
+  }
+  if (declaredPersonalization !== null) {
+    if (declaredPersonalization !== QUERY_PERSONALIZATION_ALGORITHM) {
+      fail(
+        "INVALID_RANKING_OUTPUT",
+        "query personalization names an algorithm the ranking module did not run",
+      );
+    }
+    const rankedQuery = personalization?.query ?? null;
+    if (rankedQuery !== queryText) {
+      fail(
+        "RANKING_COVERAGE_INCOMPLETE",
+        "query personalization was computed for a different query than the snapshot reports",
+      );
+    }
+  }
 
   const snapshot = {
     map_id: snapshotId,
@@ -171,7 +208,7 @@ export const assembleWorkspaceMapSnapshot = ({
     nodes,
     edges,
     ranking_algorithm: BASELINE_CENTRALITY_ALGORITHM,
-    personalization: QUERY_PERSONALIZATION_ALGORITHM,
+    personalization: declaredPersonalization,
     included_scopes: included,
     excluded_scopes: excluded,
     tool_versions: {
@@ -182,6 +219,12 @@ export const assembleWorkspaceMapSnapshot = ({
       inventory_hash: computeWorkspaceInventoryHash(inventory),
       extraction_hash: computeWorkspaceEdgeExtractionHash(extraction, inventory),
       ...(toolVersions ?? {}),
+      // Coverage gaps the node and edge lists cannot express on their own.
+      // These are measured here and sealed into map_hash, so they are written
+      // last: a caller-supplied `tool_versions` must not be able to overwrite a
+      // real count with a comfortable zero.
+      unresolved_edge_count: String(extraction.unresolved_edges.length),
+      unreadable_path_count: String(inventory.unreadable_paths.length),
     },
     generated_at: generated,
     map_hash: "",

@@ -1,23 +1,46 @@
 {
-  "backend_manifest_id": "SBM-1",
+  "backend_manifest_id": "SBM-SHINKA-EXAMPLE",
   "backend_name": "ShinkaEvolve",
-  "source_repository": "SakanaAI/ShinkaEvolve",
-  "source_revision": "PINNED_COMMIT_REQUIRED",
-  "package_version": "PINNED_AT_IMPLEMENTATION",
+  "source_repository": "https://github.com/SakanaAI/ShinkaEvolve",
+  "source_revision": "c4568adde253cacf185be3a8412c3c2142761ebe",
+  "package_version": "0.0.7",
   "license": "Apache-2.0",
   "supported_candidate_types": [
-    "executable_program"
+    "executable_analysis_pipeline",
+    "executable_benchmark",
+    "executable_simulation",
+    "executable_solver"
   ],
   "enabled_features": [
-    "async_evaluation",
-    "islands",
-    "model_bandit"
+    "foundry_admission_callback",
+    "foundry_model_provider_callback",
+    "foundry_s05_scheduler_bridge",
+    "generation_quiesce_state_export",
+    "shinka_evolve_block_editing",
+    "shinka_prompt_sampler",
+    "shinka_program_database",
+    "shinka_archive_island_maintenance",
+    "shinka_fixed_route_bandit",
+    "sqlite_checkpoint_snapshot"
   ],
   "disabled_features": [
-    "direct_evaluator_mutation",
-    "unsealed_prompt_coevolution"
+    "direct_evaluator_execution",
+    "hidden_holdout_access",
+    "prompt_coevolution",
+    "scientific_promotion_authority",
+    "unsealed_provider_fallback"
   ],
-  "sandbox_profile_id": "SP-1",
+  "sandbox_profile_id": "SP-SHINKA-S05-LOCAL",
   "adapter_version": "4.0.0",
-  "manifest_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "bridge_protocol": "foundry-shinka-bridge-v1",
+  "runtime_artifacts": {
+    "python_executable_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "compatibility_runner_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "wheel_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "wheel_inventory_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+    "dependency_lock_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    "source_inventory_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "compatibility_patch_inventory_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "manifest_hash": "sha256:fa19e9529cdc1883e080971ef563219956fcad5383c0dd0dec459d629f2151b9"
 }

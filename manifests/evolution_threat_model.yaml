@@ -1,0 +1,55 @@
+# Machine-readable evolution security and scientific-integrity threat model.
+# The S05 threat controls read the threat register from this file, and the
+# public S05 tests check the runtime sandbox classes, the execution-controlled
+# threat subset and the incident actions against it.
+schema_version: 1
+high_priority_threats:
+  - threat: candidate reads holdout
+    control: separate storage/identity/network, ACL logs, leakage audit
+  - threat: candidate mutates evaluator
+    control: immutable bundle, read-only mount, authority denial
+  - threat: shell/network abuse
+    control: sandbox profile, capability lease, egress deny, resource quotas
+  - threat: archive poisoning
+    control: schema/provenance validation, independent archive curator
+  - threat: false completion
+    control: expected-count reconciliation and effect receipts
+  - threat: prompt genome authority drift
+    control: quarantine and future-run qualification
+  - threat: third-party backend drift
+    control: exact revision/digest and adapter qualification
+  - threat: hidden test encoded in feedback
+    control: disclosure budget and differential feedback review
+  - threat: score spoofing
+    control: evaluator-owned result channel and artifact hash
+  - threat: cross-workspace exfiltration
+    control: workspace identity and deny-by-default paths
+  - threat: unsafe challenge
+    control: safety class and controlled execution
+  - threat: rollback erases evidence
+    control: append-only ledger and checkpoint lineage
+sandbox_classes:
+  - id: pure
+    description: no file/network, deterministic transform
+  - id: bounded_compute
+    description: temporary storage, no network
+  - id: controlled_data
+    description: approved read-only datasets
+  - id: external_service
+    description: allowlisted egress with receipts
+  - id: restricted
+    description: human approval and specialized isolation
+host_process_policy: Candidate-generated code never runs in the plugin host process.
+incident_triggers:
+  - leakage
+  - evaluator mutation
+  - unreconciled effects
+  - archive corruption
+  - sandbox escape
+incident_actions:
+  - immediate typed stop
+  - checkpoint quarantine
+  - credential rotation where applicable
+  - impact analysis
+  - explicit requalification
+prior_results_policy: Prior results are marked potentially invalid; they are not silently deleted.

@@ -6,6 +6,8 @@
  * shallow override object so a single adversarial field can be perturbed.
  */
 
+import { canonicalJsonSha256 } from "../../app/record-hash.mjs";
+
 export const GRAPH_HASH =
   "sha256:753e780e02eb9e32c3b3f0738daa4b998b4c1f62eeadd45bc9e903632d5f3b9f";
 export const RUN_ID = "RUN-0001";
@@ -62,56 +64,66 @@ export const edge = (overrides = {}) => ({
  *   - AN-0004 unresolved objection rebutting the conclusion (a contradiction),
  *   - one hidden assumption (AN-0002) and one unresolved objection (AN-0004).
  */
-export const argumentGraph = (overrides = {}) => ({
-  argument_graph_id: "AG-0001",
-  run_id: RUN_ID,
-  hypothesis_id: "HYP-0001",
-  nodes: [
-    node(),
-    node({
-      argument_node_id: "AN-0002",
-      node_type: "assumption",
-      statement: "Irrigation was held constant across the arms.",
-      status: "accepted",
-    }),
-    node({
-      argument_node_id: "AN-0003",
-      node_type: "conclusion",
-      statement: "Elevated CO2 raises tomato yield in this regime.",
-      status: "asserted",
-    }),
-    node({
-      argument_node_id: "AN-0004",
-      node_type: "objection",
-      statement: "The effect may be confounded with irrigation scheduling.",
-      status: "unresolved",
-    }),
-  ],
-  edges: [
-    edge(),
-    edge({
-      edge_id: "AE-0002",
-      from_id: "AN-0002",
-      to_id: "AN-0003",
-      edge_type: "depends_on_assumption",
-      rule_ref: null,
-    }),
-    edge({
-      edge_id: "AE-0003",
-      from_id: "AN-0004",
-      to_id: "AN-0003",
-      edge_type: "rebuts",
-      rule_ref: null,
-      confidence: 0.4,
-    }),
-  ],
-  hidden_assumption_ids: ["AN-0002"],
-  unresolved_objection_ids: ["AN-0004"],
-  proof_trace_artifact_id: "PT-0001",
-  graph_hash: GRAPH_HASH,
-  created_at: "2026-01-02T00:00:00Z",
-  ...overrides,
-});
+export const sealArgumentGraph = (graph) => {
+  const preimage = { ...graph };
+  delete preimage.graph_hash;
+  return { ...preimage, graph_hash: canonicalJsonSha256(preimage) };
+};
+
+export const argumentGraph = (overrides = {}) => {
+  const graph = {
+    argument_graph_id: "AG-0001",
+    run_id: RUN_ID,
+    hypothesis_id: "HYP-0001",
+    nodes: [
+      node(),
+      node({
+        argument_node_id: "AN-0002",
+        node_type: "assumption",
+        statement: "Irrigation was held constant across the arms.",
+        status: "accepted",
+      }),
+      node({
+        argument_node_id: "AN-0003",
+        node_type: "conclusion",
+        statement: "Elevated CO2 raises tomato yield in this regime.",
+        status: "asserted",
+      }),
+      node({
+        argument_node_id: "AN-0004",
+        node_type: "objection",
+        statement: "The effect may be confounded with irrigation scheduling.",
+        status: "unresolved",
+      }),
+    ],
+    edges: [
+      edge(),
+      edge({
+        edge_id: "AE-0002",
+        from_id: "AN-0002",
+        to_id: "AN-0003",
+        edge_type: "depends_on_assumption",
+        rule_ref: null,
+      }),
+      edge({
+        edge_id: "AE-0003",
+        from_id: "AN-0004",
+        to_id: "AN-0003",
+        edge_type: "rebuts",
+        rule_ref: null,
+        confidence: 0.4,
+      }),
+    ],
+    hidden_assumption_ids: ["AN-0002"],
+    unresolved_objection_ids: ["AN-0004"],
+    proof_trace_artifact_id: "PT-0001",
+    created_at: "2026-01-02T00:00:00Z",
+    ...overrides,
+  };
+  return Object.hasOwn(overrides, "graph_hash")
+    ? graph
+    : sealArgumentGraph(graph);
+};
 
 /** The rendering the caller proposes: open questions shown, classes declared. */
 export const presentation = (overrides = {}) => ({

@@ -400,9 +400,7 @@ def verify_promotion_workflow_binding(document: Mapping[str, Any]) -> dict[str, 
             raise EvolutionAuthorityError(
                 "GATE_NOT_DECLARED", f"{node_id} does not declare {gate_id}"
             )
-        if gate_id != CANONICAL_GATE_IDS[14] and node.get("output_schema_ref") != (
-            "schemas/gate-decision.schema.json"
-        ):
+        if node.get("output_schema_ref") != "schemas/gate-decision.schema.json":
             raise EvolutionAuthorityError(
                 "GATE_OUTPUT_INVALID", f"{node_id} must emit a GateDecision"
             )
@@ -458,7 +456,6 @@ def verify_promotion_workflow_binding(document: Mapping[str, Any]) -> dict[str, 
         "schemas/approval-record.schema.json",
         "schemas/capability-lease.schema.json",
         PROMOTION_DECISION_SCHEMA,
-        "schemas/effect-receipt.schema.json",
     }
     emitted = {str(node.get("output_schema_ref")) for node in nodes.values()}
     missing_outputs = sorted(required_outputs - emitted)

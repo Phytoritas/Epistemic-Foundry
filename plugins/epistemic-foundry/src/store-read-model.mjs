@@ -8,6 +8,7 @@
 const SCHEMA_REF = Object.freeze({
   claim: "https://epistemic-foundry.local/schemas/claim-card.schema.json",
   coverage: "https://epistemic-foundry.local/schemas/coverage-snapshot.schema.json",
+  event: "https://epistemic-foundry.local/schemas/event-record.schema.json",
   passport: "https://epistemic-foundry.local/schemas/hypothesis-passport.schema.json",
   replay: "https://epistemic-foundry.local/schemas/replay-report.schema.json",
 });
@@ -90,6 +91,17 @@ function unavailable(reason) {
   });
 }
 
+// A found-but-incomplete read. The T01 handler requires a non-empty reason for
+// DEGRADED, which is exactly the sentence a caller needs here.
+function degraded(reason) {
+  return Object.freeze({
+    found: false,
+    state: "DEGRADED",
+    data: null,
+    reason,
+  });
+}
+
 function readableConfidentiality(manifest) {
   return manifest?.confidentiality === "public" || manifest?.confidentiality === "internal";
 }
@@ -136,12 +148,21 @@ export function createStoreReadModel({
   validateDomainArtifact,
 }) {
   const configuredWorkspaceId = text(workspaceId, "workspaceId");
-  const artifacts = dependency(
-    artifactStore,
-    ["readManifest", "enumerateReceipts", "resolveReceipt"],
-    "artifactStore",
-  );
+  const artifacts = artifactStore === null
+    ? null
+    : dependency(
+        artifactStore,
+        ["readManifest", "enumerateReceipts", "resolveReceipt"],
+        "artifactStore",
+      );
   const sessions = dependency(sessionPort, ["readSession"], "sessionPort");
+
+  function requireArtifactStore() {
+    if (artifacts === null) {
+      fail("READ_MODEL_DEPENDENCY_INVALID", "artifactStore is unavailable");
+    }
+    return artifacts;
+  }
 
   function requireWorkspace(requestedWorkspaceId) {
     if (text(requestedWorkspaceId, "workspace_id") !== configuredWorkspaceId) {
@@ -149,7 +170,41 @@ export function createStoreReadModel({
     }
   }
 
-  function schemaArtifacts(schemaRef) {
+  /**
+   * Read the durable publication state of one session, or null when the port
+   * cannot answer.
+   *
+   * The capability is optional: a session port that predates it simply cannot
+   * make this distinction, and its silence must not be read as evidence about
+   * the session.
+   */
+  function sessionPublicationState(sessionId) {
+    if (typeof sessions.readSessionPublicationState !== "function") return null;
+    let state;
+    try {
+      state = sessions.readSessionPublicationState(sessionId);
+    } catch (error) {
+      if (error?.code === "FORGE_INPUT_INVALID") {
+        fail("READ_MODEL_INPUT_INVALID", "session_id is outside the runtime ID contract");
+      }
+      throw error;
+    }
+    if (state === null || state === undefined) return null;
+    return plainObject(state, "session publication state");
+  }
+
+  // A session is only cleanly readable when its last operation finished. Any
+  // other durable state is reported for what it is rather than being rounded to
+  // the nearest clean answer.
+  const SESSION_PUBLICATION_REASONS = Object.freeze({
+    PENDING_PUBLICATION:
+      "the session exists but its last operation did not complete; it requires reconciliation",
+    UNPUBLISHED_TERMINAL:
+      "the session exists but no operation on it was ever published; it requires reconciliation",
+  });
+
+  function schemaArtifactBindings(schemaRef) {
+    const store = requireArtifactStore();
     if (typeof validateDomainArtifact !== "function") {
       fail(
         "READ_MODEL_DOMAIN_VALIDATOR_UNAVAILABLE",
@@ -157,11 +212,11 @@ export function createStoreReadModel({
       );
     }
     const resolvedByArtifact = new Map();
-    for (const receipt of artifacts.enumerateReceipts()) {
+    for (const receipt of store.enumerateReceipts()) {
       if (receipt?.schema_ref !== schemaRef) continue;
       const artifactId = text(receipt.artifact_id, "artifact receipt artifact_id");
       if (resolvedByArtifact.has(artifactId)) continue;
-      const resolved = artifacts.resolveReceipt(receipt.receipt_id);
+      const resolved = store.resolveReceipt(receipt.receipt_id);
       if (
         resolved.artifactId !== artifactId ||
         resolved.receipt?.schema_ref !== schemaRef
@@ -171,14 +226,41 @@ export function createStoreReadModel({
       if (!readableConfidentiality(resolved.manifest)) continue;
       resolvedByArtifact.set(
         artifactId,
-        parseResolvedArtifact(resolved, schemaRef, validateDomainArtifact),
+        Object.freeze({
+          artifactId,
+          value: parseResolvedArtifact(
+            resolved,
+            schemaRef,
+            validateDomainArtifact,
+          ),
+        }),
       );
     }
     return [...resolvedByArtifact.values()];
   }
 
+  function schemaArtifacts(schemaRef) {
+    return schemaArtifactBindings(schemaRef).map((binding) => binding.value);
+  }
+
   function readSession(arguments_) {
     const sessionId = text(arguments_.session_id, "session_id");
+    // The durable state is read first: a published projection can coexist with
+    // an unfinished operation, and reporting the projection alone would present
+    // a stale revision as the current one.
+    const publication = sessionPublicationState(sessionId);
+    if (publication !== null && publication.status !== "PUBLISHED") {
+      const reason = SESSION_PUBLICATION_REASONS[publication.status];
+      if (reason !== undefined) return degraded(reason);
+      if (publication.status !== "ABSENT") {
+        // An unrecognised status is a contract change, not an absence.
+        fail(
+          "READ_MODEL_INTEGRITY_INVALID",
+          "session publication state is outside the runtime contract",
+        );
+      }
+      return empty();
+    }
     let published;
     try {
       published = sessions.readSession(sessionId);
@@ -197,9 +279,10 @@ export function createStoreReadModel({
 
   function readArtifact(arguments_) {
     const artifactId = text(arguments_.artifact_id, "artifact_id");
+    const store = requireArtifactStore();
     let manifest;
     try {
-      manifest = artifacts.readManifest(artifactId);
+      manifest = store.readManifest(artifactId);
     } catch (error) {
       if (error?.code === "ARTIFACT_NOT_FOUND") return empty();
       if (error?.code === "INVALID_INPUT") {
@@ -208,7 +291,7 @@ export function createStoreReadModel({
       throw error;
     }
     if (!readableConfidentiality(manifest)) return empty();
-    const receipts = artifacts
+    const receipts = store
       .enumerateReceipts()
       .filter((receipt) => receipt.artifact_id === artifactId)
       .sort((left, right) => compareText(left.receipt_id, right.receipt_id));
@@ -253,11 +336,24 @@ export function createStoreReadModel({
     ) {
       fail("READ_MODEL_INPUT_INVALID", "revision must be a positive integer or null");
     }
-    const matches = schemaArtifacts(SCHEMA_REF.passport).filter(
-      (passport) =>
-        passport.hypothesis_id === passportId &&
-        (revision === null || passport.revision === revision),
+    const publishedPassportIds = new Set(
+      schemaArtifacts(SCHEMA_REF.event)
+        .filter(
+          (event) =>
+            event.event_type === "passport.published" &&
+            event.aggregate_type === "hypothesis-passport" &&
+            event.payload_artifact_id === event.aggregate_id,
+        )
+        .map((event) => event.aggregate_id),
     );
+    const matches = schemaArtifactBindings(SCHEMA_REF.passport)
+      .filter(
+        (binding) =>
+          binding.artifactId === passportId &&
+          publishedPassportIds.has(binding.artifactId) &&
+          (revision === null || binding.value.revision === revision),
+      )
+      .map((binding) => binding.value);
     if (matches.length === 0) return empty();
     const selected = selectHighestRevision(matches, "revision");
     return selected.ambiguous

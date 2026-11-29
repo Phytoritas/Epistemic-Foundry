@@ -25,10 +25,11 @@ import {
   codexBindingReceipt,
   loadCodexBinding,
   PAYLOAD_ROOT,
+  PLUGIN_MANIFEST_PATH,
   REPOSITORY_ROOT,
   roleTableHash,
 } from "./index.mjs";
-import { stageDeclaration } from "./codex-fixtures.mjs";
+import { loadHookFixtureBinding, stageDeclaration } from "./codex-fixtures.mjs";
 
 /** Adapter product code; a clock or a random number in any of it is a failure. */
 const PRODUCT_MODULES = Object.freeze([
@@ -41,8 +42,8 @@ const PRODUCT_MODULES = Object.freeze([
 
 const binding = loadCodexBinding();
 const receipt = codexBindingReceipt(binding);
-const digestOf = (relative) =>
-  `sha256:${createHash("sha256").update(readFileSync(join(REPOSITORY_ROOT, relative))).digest("hex")}`;
+const digestOf = (relative, root = REPOSITORY_ROOT) =>
+  `sha256:${createHash("sha256").update(readFileSync(join(root, relative))).digest("hex")}`;
 
 test("x01_receipt: the receipt re-derives its own hash from the fields it publishes", () => {
   const preimage = { ...receipt };
@@ -66,13 +67,14 @@ test("x01_receipt: every declaring source is bound by its actual digest", () => 
     ...BINDING_SOURCE_PATHS,
     ...binding.declaration.hook_files.map((relative) => `${PAYLOAD_ROOT}/${relative}`),
     `${PAYLOAD_ROOT}/${binding.declaration.dispatcher}`,
+    `${PAYLOAD_ROOT}/${binding.dispatcherTarget}`,
   ].sort();
 
   assert.deepEqual(
     receipt.sources.map((row) => row.path),
     expected,
   );
-  assert.equal(receipt.sources.length, 9);
+  assert.equal(receipt.sources.length, expected.length);
   for (const row of receipt.sources) assert.equal(row.sha256, digestOf(row.path));
 });
 
@@ -96,51 +98,46 @@ test("x01_receipt: coverage is published for every canonical event type", () => 
   }
 });
 
-test("x01_receipt: the event types this payload observes for nothing are named", () => {
-  assert.deepEqual(receipt.unregistered_event_types, ["PreCompact", "SessionEnd", "Stop"]);
+test("x01_receipt: the shipped payload claims no hook coverage", () => {
+  assert.deepEqual(receipt.unregistered_event_types, [...binding.unregisteredEventTypes]);
+  assert.deepEqual(receipt.unregistered_event_types, [...HOOK_EVENT_TYPES].sort());
   for (const eventType of receipt.unregistered_event_types) {
     const row = receipt.coverage_by_event_type.find((entry) => entry.event_type === eventType);
     assert.equal(row.coverage, binding.declaration.coverage_unregistered);
   }
-  assert.deepEqual(receipt.registered_event_types, [
-    "PermissionRequest",
-    "PostCompact",
-    "PostToolUse",
-    "PreToolUse",
-    "SessionStart",
-    "SubagentStart",
-    "SubagentStop",
-    "UserPromptSubmit",
-  ]);
+  assert.deepEqual(receipt.registered_event_types, [...binding.registeredEventTypes]);
+  assert.deepEqual(receipt.registered_event_types, []);
 });
 
-test("x01_receipt: the runtime the payload has not built is recorded, not implied", () => {
-  assert.equal(receipt.binding_status, "DEGRADED");
-  assert.deepEqual(receipt.findings, [
-    { code: "DISPATCHER_PAYLOAD_MISSING", event_types: [], path: "dist/cli.mjs" },
-    {
-      code: "HOOK_COMMAND_TARGET_MISSING",
-      event_types: [...receipt.registered_event_types],
-      path: "dist/hook-runner.mjs",
-    },
-  ]);
+test("x01_receipt: the built runtime is recorded, not implied", () => {
+  assert.equal(receipt.binding_status, "BOUND");
+  assert.deepEqual(receipt.findings, []);
   assert.equal(receipt.dispatcher_target, "dist/cli.mjs");
 });
 
 test("x01_receipt: the receipt binds the payload identity and the role table", () => {
   assert.equal(receipt.plugin_name, binding.declaration.plugin_name);
-  assert.equal(receipt.plugin_version, "4.0.0");
+  const declared = JSON.parse(readFileSync(join(REPOSITORY_ROOT, PLUGIN_MANIFEST_PATH), "utf8"));
+  assert.equal(receipt.plugin_version, declared.version);
   assert.equal(receipt.adapter_host, binding.adapterHost);
   assert.equal(receipt.role_count, 28);
   assert.equal(receipt.role_table_hash, roleTableHash(binding.roleTable));
 });
 
-test("x01_receipt: every hook verb the receipt publishes maps to a registered type", () => {
-  assert.equal(receipt.hook_verbs.length, 8);
-  assert.equal(receipt.registration_count, 8);
+test("x01_receipt: an explicit hook verb binds its registered type and source bytes", (t) => {
+  const binding = loadHookFixtureBinding(t);
+  const receipt = codexBindingReceipt(binding);
+  assert.deepEqual(receipt.registered_event_types, ["SessionStart"]);
+  assert.equal(receipt.hook_verbs.length, binding.registrations.length);
+  assert.equal(receipt.registration_count, binding.registrations.length);
   for (const row of receipt.hook_verbs) {
     assert.ok(receipt.registered_event_types.includes(row.event_type), row.verb);
   }
+  const hookPath = `${PAYLOAD_ROOT}/hooks/session.json`;
+  assert.deepEqual(
+    receipt.sources.find((entry) => entry.path === hookPath),
+    { path: hookPath, sha256: digestOf(hookPath, binding.root) },
+  );
 });
 
 test("x01_receipt: the adapter holds no clock and no randomness", () => {

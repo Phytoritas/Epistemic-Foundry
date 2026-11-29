@@ -6,6 +6,7 @@ import {
   getCapabilityAuthorityDependencyIdentity,
 } from "../../capabilities/capability-authority.mjs";
 import {
+  ClassificationCommitterError,
   assertClassificationArtifactIntegrity,
 } from "../classifier/index.mjs";
 import {
@@ -320,7 +321,22 @@ const normalizeClassificationProjection = (candidate, classificationId) => {
   }
   requireString(classification.request_id, "classification.request_id", { min: 3, max: 128, code });
   requireHash(identityContext.policy_bundle_hash, "identity_context.policy_bundle_hash", code);
-  requireString(ledgerBinding.run_id, "ledger_binding.run_id", { min: 3, code });
+  // MASTER_SPEC.md requires the worker to derive run_spec_id from this ledger
+  // run_id without caller relabelling, and forge-session-state.schema.json binds
+  // run_spec_id to 3..128. A shorter run_id therefore describes a classification
+  // no session can ever open. That is neither a corrupt projection nor a mistake
+  // in the caller's OPEN arguments, so it carries its own code: the caller must
+  // reclassify under a canonical run identifier instead of retrying this one.
+  // schemas/event-record.schema.json admits run_id at minLength 1 for ledger
+  // events generally; the classifier now refuses to seal a shorter one, and this
+  // check reports records sealed before that bound existed.
+  requireString(ledgerBinding.run_id, "ledger_binding.run_id", { min: 1, code });
+  if (ledgerBinding.run_id.length < 3 || ledgerBinding.run_id.length > 128) {
+    fail(
+      "SESSION_OPEN_CLASSIFICATION_UNOPENABLE",
+      "the sealed classification carries a run identifier no Forge session can adopt",
+    );
+  }
   if (!NUMBER_IS_SAFE_INTEGER(ledgerBinding.sequence) || ledgerBinding.sequence < 1) {
     fail(code, "classification ledger sequence is invalid");
   }
@@ -342,10 +358,27 @@ const resolveClassificationProjection = (classificationPort, classificationId) =
   let projection;
   try {
     projection = classificationPort.readClassificationReplayProjection(classificationId);
-  } catch {
+  } catch (error) {
+    // A classification that was never sealed is a caller-correctable missing
+    // prerequisite. Storage, integrity and reconciliation failures are not:
+    // collapsing them into one code would report an infrastructure incident as
+    // a caller mistake and hide the retryable signal, so only the exact
+    // not-found condition is separated here.
+    if (
+      error instanceof ClassificationCommitterError &&
+      error.code === "CLASSIFICATION_NOT_FOUND"
+    ) {
+      fail(
+        "SESSION_OPEN_CLASSIFICATION_NOT_FOUND",
+        "the referenced sealed F01 classification does not exist",
+        { classificationId },
+      );
+    }
     fail(
       "SESSION_OPEN_CLASSIFICATION_UNAVAILABLE",
       "sealed F01 replay projection is unavailable",
+      undefined,
+      { cause: error },
     );
   }
   return normalizeClassificationProjection(projection, classificationId);
@@ -448,6 +481,10 @@ const normalizeInvocation = (candidate) => {
   const auth = requirePlainRecord(readDataProperty(request, "auth"), "auth", {
     code: "SESSION_OPEN_INPUT_INVALID",
   });
+  const authPrincipalType = readDataProperty(auth, "principal_type");
+  if (!ACTOR_TYPES.has(authPrincipalType)) {
+    fail("SESSION_OPEN_INPUT_INVALID", "auth.principal_type is not canonical");
+  }
   const semanticFingerprint = readDataProperty(request, "semantic_fingerprint");
   if (typeof semanticFingerprint !== "string" || !SHA256_PATTERN.test(semanticFingerprint)) {
     fail("SESSION_OPEN_INPUT_INVALID", "semantic_fingerprint is not canonical SHA-256");
@@ -461,6 +498,7 @@ const normalizeInvocation = (candidate) => {
       min: 3,
       code: "SESSION_OPEN_INPUT_INVALID",
     }),
+    authPrincipalType,
     authWorkspaceId: Object.hasOwn(auth, "workspace_id")
       ? requireString(readDataProperty(auth, "workspace_id"), "auth.workspace_id", {
           min: 3,
@@ -700,7 +738,10 @@ const bindCallerInvocation = (invocation) => {
   ) {
     fail("SESSION_OPEN_BINDING_MISMATCH", "authenticated workspace differs from workspace_id");
   }
-  if (invocation.authPrincipalId !== invocation.actor.actor_id) {
+  if (
+    invocation.authPrincipalId !== invocation.actor.actor_id ||
+    invocation.authPrincipalType !== invocation.actor.actor_type
+  ) {
     fail("SESSION_OPEN_BINDING_MISMATCH", "authenticated principal differs from request actor");
   }
 };
@@ -1518,7 +1559,7 @@ const makeWorker = (dependencies) => createDurableMutationOrchestrator({
         semanticFingerprint: operation.invocation.semanticFingerprint,
         idempotencyKey: operation.invocation.idempotencyKey,
         openRequestArtifactId: operation.publishedRequest.artifactId,
-        requestedAt: operation.openRequest.requested_at,
+        requestedAt: operation.startedAt,
       });
       return issueLease(dependencies, leaseContext).lease;
     },

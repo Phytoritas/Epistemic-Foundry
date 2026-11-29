@@ -2,7 +2,7 @@
 
 This package holds the rule the whole architecture exists to protect: no
 scalar score, vote, model confidence, novelty label, or backend `correct` flag
-can promote a candidate (MASTER_EXECUTION_PROMPT section 8, invariant EF4-I09).
+can promote a candidate (see invariant EF4-I09 in MASTER_SPEC.md).
 """
 
 from __future__ import annotations

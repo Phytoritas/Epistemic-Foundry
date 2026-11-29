@@ -1,4 +1,4 @@
-"""The A05 provider-neutral promotion-commit port.
+"""The A05 provider-neutral trusted runtime ports.
 
 A05 declares what a promotion commit *is*; it never decides that a lease is
 authoritative and never persists anything.  The concrete adapter that composes
@@ -6,14 +6,23 @@ E02 effects, E03 leases, and the Foundry Kernel lease-protected transaction is
 owned by E05 and injected here.  Without a trusted binding this module fails
 closed: there is no in-memory fallback committer, because a fabricated commit
 would be indistinguishable from a real one to every downstream receipt.
+
+Receipt resolution follows the same operator-bound pattern.  Promotion-pack
+receipt bodies come only from an explicitly registered D03 adapter, never from
+the node payload whose claims those receipts are meant to verify.
 """
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Final, Protocol, runtime_checkable
 
+from ...contracts import ContractViolation
+from ...contracts.validation import validate_artifact
+from ...domain.hashing import hash_excluding
 from .errors import EvolutionAuthorityError
 from .models import (
     COMMIT_CAPABILITY,
@@ -24,14 +33,10 @@ from .models import (
     PromotionCommitOutcome,
     PromotionCommitRequest,
 )
-from ...domain.hashing import hash_excluding
 
-#: Canonical contract kind for the operation binding.  The strict schema is
-#: proposed at ``docs/v4_a05/proposed_contracts/promotion-commit-operation.schema.json``
-#: and is not yet registered, because raising the canonical schema inventory
-#: requires an explicit product-owner decision (see R71/R99).  Until C01
-#: ratifies it, this module validates the binding structurally and refuses to
-#: pretend a canonical contract already governs it.
+#: Contract kind for the provider-neutral operation binding.  The runtime
+#: validates the narrow transport structurally here so every adapter, including
+#: a remote Kernel adapter, observes the same fail-closed rules.
 COMMIT_OPERATION_KIND = "promotion-commit-operation"
 
 #: Canonical content-hash shape used across the v4 contracts.
@@ -49,9 +54,17 @@ _RESOLVED_RESULT_FIELDS = (
     "passport_revision_hash",
     "event_record_id",
     "event_record_hash",
+    "effect_receipt_id",
+    "effect_receipt_hash",
+    "artifact_receipt_bindings",
     "committed_candidate_revision",
     "committed_passport_revision",
 )
+
+#: Every answer, including OUTCOME_UNKNOWN, must identify the exact authorized
+#: PromotionDecision bytes that were dispatched.  This is separate from
+#: request_hash because the request is sealed before the decision is derived.
+_AUTHORIZATION_RESULT_FIELD: Final = "authorization_dispatch_hash"
 
 #: Fields every invocation binding must carry before anything is dispatched.
 _REQUIRED_INVOCATION_FIELDS: Final = (
@@ -67,7 +80,7 @@ _REQUIRED_INVOCATION_FIELDS: Final = (
     "capability_lease_hash",
     "fencing_token",
     "principal_id",
-    "capability",
+    WireToken.LOWER_CAPABILITY.value,
     "resource_scopes",
     "promotion_pack_artifact_set_id",
     "promotion_pack_hash",
@@ -84,6 +97,9 @@ _REQUIRED_INVOCATION_FIELDS: Final = (
 #: Process-local registry of ports an operator explicitly trusted, keyed by
 #: binding ID and pinned to the exact binding hash that was registered.
 _TRUSTED_PORTS: dict[str, tuple[str, "PromotionCommitPort"]] = {}
+# Receipt resolution has a separate registry so a binding trusted only for
+# commit operations can never be resolved as a receipt reader (or vice versa).
+_TRUSTED_RECEIPT_RESOLUTION_PORTS: dict[str, tuple[str, "ReceiptResolutionPort"]] = {}
 
 
 @runtime_checkable
@@ -101,6 +117,15 @@ class PromotionCommitPort(Protocol):
     def reconcile_promotion(
         self, identity: Mapping[str, Any]
     ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class ReceiptResolutionPort(Protocol):
+    """The one closed D03 operation A05 may use to resolve sealed receipts."""
+
+    def resolve_receipts(
+        self, receipt_ids: Sequence[str]
+    ) -> Sequence[Mapping[str, Any]]: ...
 
 
 def register_commit_port(binding_id: str, binding_hash: str, port: object) -> None:
@@ -172,6 +197,64 @@ def require_commit_port(
     return registered[1]
 
 
+def register_receipt_resolution_port(
+    binding_id: str, binding_hash: str, port: object
+) -> None:
+    """Register one D03 receipt reader under an explicit, stable binding ID."""
+
+    if not isinstance(binding_id, str) or not binding_id.strip():
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_INVALID", "a port binding ID must be a non-empty string"
+        )
+    if not isinstance(binding_hash, str) or not _SHA256.fullmatch(binding_hash):
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_INVALID",
+            "a port binding hash must be a canonical sha256 digest",
+        )
+    if not callable(getattr(port, "resolve_receipts", None)):
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_INVALID",
+            "receipt-resolution port lacks required operation: resolve_receipts",
+        )
+    existing = _TRUSTED_RECEIPT_RESOLUTION_PORTS.get(binding_id)
+    if existing is not None and (
+        existing[0] != binding_hash or existing[1] is not port
+    ):
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_CONFLICT",
+            f"port binding {binding_id!r} is already bound to another adapter",
+        )
+    _TRUSTED_RECEIPT_RESOLUTION_PORTS[binding_id] = (  # type: ignore[assignment]
+        binding_hash,
+        port,
+    )
+
+
+def require_receipt_resolution_port(
+    binding_id: object, binding_hash: object
+) -> ReceiptResolutionPort:
+    """Resolve the registered D03 receipt reader for one pinned binding."""
+
+    if not isinstance(binding_id, str) or not binding_id.strip():
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_UNBOUND",
+            "the node payload does not name a receipt-resolution port binding",
+        )
+    registered = _TRUSTED_RECEIPT_RESOLUTION_PORTS.get(binding_id)
+    if registered is None:
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_UNBOUND",
+            f"no trusted receipt-resolution port is registered as {binding_id!r}; "
+            "A05 cannot verify the promotion-pack receipt closure without D03",
+        )
+    if registered[0] != binding_hash:
+        raise EvolutionAuthorityError(
+            "RECEIPT_PORT_UNBOUND",
+            f"port binding {binding_id!r} does not have the claimed identity",
+        )
+    return registered[1]
+
+
 def validate_commit_operation(
     invocation: Mapping[str, Any], result: Mapping[str, Any] | None
 ) -> dict[str, Any]:
@@ -186,6 +269,12 @@ def validate_commit_operation(
         "invocation": dict(invocation),
         "result": None if result is None else dict(result),
     }
+    try:
+        validate_artifact(COMMIT_OPERATION_KIND, record)
+    except ContractViolation as error:
+        raise EvolutionAuthorityError(
+            "COMMIT_OPERATION_INVALID", str(error)
+        ) from error
     binding = record["invocation"]
     absent = [field for field in _REQUIRED_INVOCATION_FIELDS if binding.get(field) is None]
     if absent:
@@ -198,7 +287,7 @@ def validate_commit_operation(
             "COMMIT_OPERATION_INVALID",
             f"only {COMMIT_OPERATION} may be requested",
         )
-    if binding["capability"] != COMMIT_CAPABILITY:
+    if binding[WireToken.LOWER_CAPABILITY.value] != COMMIT_CAPABILITY:
         raise EvolutionAuthorityError(
             "COMMIT_OPERATION_INVALID",
             f"the commit operation requires {COMMIT_CAPABILITY}",
@@ -211,6 +300,14 @@ def validate_commit_operation(
         raise EvolutionAuthorityError(
             "COMMIT_OPERATION_INVALID",
             f"unknown commit disposition {disposition!r}",
+        )
+    authorization_hash = reported.get(_AUTHORIZATION_RESULT_FIELD)
+    if not isinstance(authorization_hash, str) or not _SHA256.fullmatch(
+        authorization_hash
+    ):
+        raise EvolutionAuthorityError(
+            "COMMIT_OPERATION_INVALID",
+            "the commit result must bind a canonical authorization_dispatch_hash",
         )
     # Every answer carries its own digest, including an unresolved one, so a
     # result cannot be edited in transit without the change being visible.
@@ -238,11 +335,73 @@ def validate_commit_operation(
                 "COMMIT_OPERATION_INVALID",
                 f"a {disposition} transaction must resolve: {sorted(missing)}",
             )
+        for field in (
+            "lease_use_hash",
+            "promotion_decision_hash",
+            "passport_revision_hash",
+            "event_record_hash",
+            "effect_receipt_hash",
+        ):
+            if not isinstance(reported.get(field), str) or not _SHA256.fullmatch(
+                str(reported[field])
+            ):
+                raise EvolutionAuthorityError(
+                    "COMMIT_OPERATION_INVALID",
+                    f"resolved commit result {field} must be a canonical sha256 digest",
+                )
+        bindings = reported.get("artifact_receipt_bindings")
+        if not isinstance(bindings, list) or not bindings:
+            raise EvolutionAuthorityError(
+                "COMMIT_OPERATION_INVALID",
+                "resolved commit result must bind a non-empty ArtifactReceipt set",
+            )
+        receipt_ids: list[str] = []
+        artifact_ids: list[str] = []
+        for index, binding in enumerate(bindings):
+            if not isinstance(binding, Mapping) or set(binding) != {
+                "receipt_id",
+                "receipt_hash",
+                "artifact_id",
+                "content_hash",
+            }:
+                raise EvolutionAuthorityError(
+                    "COMMIT_OPERATION_INVALID",
+                    f"artifact_receipt_bindings[{index}] has an invalid shape",
+                )
+            for field in ("receipt_id", "artifact_id"):
+                if not isinstance(binding.get(field), str) or not str(
+                    binding[field]
+                ).strip():
+                    raise EvolutionAuthorityError(
+                        "COMMIT_OPERATION_INVALID",
+                        f"artifact_receipt_bindings[{index}].{field} must be non-empty",
+                    )
+            for field in ("receipt_hash", "content_hash"):
+                if not isinstance(binding.get(field), str) or not _SHA256.fullmatch(
+                    str(binding[field])
+                ):
+                    raise EvolutionAuthorityError(
+                        "COMMIT_OPERATION_INVALID",
+                        f"artifact_receipt_bindings[{index}].{field} must be a canonical digest",
+                    )
+            receipt_ids.append(str(binding["receipt_id"]))
+            artifact_ids.append(str(binding["artifact_id"]))
+        if len(receipt_ids) != len(set(receipt_ids)) or len(artifact_ids) != len(
+            set(artifact_ids)
+        ):
+            raise EvolutionAuthorityError(
+                "COMMIT_OPERATION_INVALID",
+                "artifact receipt result bindings must have unique receipt and artifact IDs",
+            )
     return record
 
 
 def require_commit_outcome(
-    request: PromotionCommitRequest, reported: Mapping[str, Any]
+    request: PromotionCommitRequest,
+    reported: Mapping[str, Any],
+    *,
+    authorization_dispatch_hash: str,
+    authorized_promotion_decision: Mapping[str, Any],
 ) -> PromotionCommitOutcome:
     """Bind a port result to the exact request that authorized it.
 
@@ -263,6 +422,7 @@ def require_commit_outcome(
         ("request_hash", request.request_hash),
         ("port_binding_id", request.port_binding_id),
         ("port_binding_hash", request.port_binding_hash),
+        (_AUTHORIZATION_RESULT_FIELD, authorization_dispatch_hash),
     ):
         if result.get(field) != expected:
             raise EvolutionAuthorityError(
@@ -291,10 +451,51 @@ def require_commit_outcome(
                 "COMMIT_REVISION_MISMATCH",
                 "committed transaction observed a different Passport revision",
             )
+        if result.get("promotion_decision_id") != authorized_promotion_decision.get(
+            "decision_id"
+        ) or result.get("promotion_decision_hash") != authorized_promotion_decision.get(
+            "decision_hash"
+        ):
+            raise EvolutionAuthorityError(
+                "COMMIT_RESULT_UNBOUND",
+                "commit result does not resolve the authorized PromotionDecision",
+            )
+        if result.get("effect_receipt_id") != authorized_promotion_decision.get(
+            "effect_receipt_id"
+        ):
+            raise EvolutionAuthorityError(
+                "COMMIT_RESULT_UNBOUND",
+                "commit result does not resolve the reserved EffectReceipt identity",
+            )
+        bindings = list(result["artifact_receipt_bindings"])
+        if [binding["receipt_id"] for binding in bindings] != list(
+            authorized_promotion_decision.get("artifact_receipt_ids", ())
+        ):
+            raise EvolutionAuthorityError(
+                "COMMIT_RESULT_UNBOUND",
+                "commit result does not resolve the reserved ArtifactReceipt identities",
+            )
+        artifacts = {
+            str(binding["artifact_id"]): str(binding["content_hash"])
+            for binding in bindings
+        }
+        expected_artifact_ids = {
+            str(authorized_promotion_decision["decision_id"]),
+            str(result["passport_revision_id"]),
+        }
+        if set(artifacts) != expected_artifact_ids or artifacts[
+            str(result["passport_revision_id"])
+        ] != str(result["passport_revision_hash"]):
+            raise EvolutionAuthorityError(
+                "COMMIT_RESULT_UNBOUND",
+                "commit result ArtifactReceipts do not bind the exact decision "
+                "and Passport artifacts",
+            )
     return PromotionCommitOutcome(
         disposition=disposition,
         operation_id=request.operation_id,
         request_hash=request.request_hash,
+        authorization_dispatch_hash=authorization_dispatch_hash,
         port_binding_id=request.port_binding_id,
         port_binding_hash=request.port_binding_hash,
         result=result,

@@ -7,6 +7,15 @@
  * restating the whole record.
  */
 
+import { canonicalJsonSha256 } from "../../app/record-hash.mjs";
+
+const sealFixtureRecord = (record, hashField, overrides) => {
+  if (Object.hasOwn(overrides, hashField)) return record;
+  const preimage = { ...record };
+  delete preimage[hashField];
+  return { ...preimage, [hashField]: canonicalJsonSha256(preimage) };
+};
+
 export const ADJUDICATION_HASH =
   "sha256:7096b1ae7f753ee108ebef9d9d7a12de307ddc42705aba14b48499d314c774be";
 export const BRIEF_ONE_HASH =
@@ -30,7 +39,7 @@ export const assertion = (overrides = {}) => ({
 });
 
 /** The defender brief the adjudication references. */
-export const defenderBrief = (overrides = {}) => ({
+export const defenderBrief = (overrides = {}) => sealFixtureRecord({
   brief_id: "CB-0001",
   run_id: RUN_ID,
   round: 1,
@@ -46,10 +55,10 @@ export const defenderBrief = (overrides = {}) => ({
   brief_hash: BRIEF_ONE_HASH,
   created_at: "2026-01-02T00:00:00Z",
   ...overrides,
-});
+}, "brief_hash", overrides);
 
 /** The prosecutor brief the adjudication references. */
-export const prosecutorBrief = (overrides = {}) => ({
+export const prosecutorBrief = (overrides = {}) => sealFixtureRecord({
   brief_id: "CB-0002",
   run_id: RUN_ID,
   round: 1,
@@ -71,10 +80,10 @@ export const prosecutorBrief = (overrides = {}) => ({
   brief_hash: BRIEF_TWO_HASH,
   created_at: "2026-01-02T00:05:00Z",
   ...overrides,
-});
+}, "brief_hash", overrides);
 
 /** The minority report the adjudication cites and the presentation must show. */
-export const minorityReport = (overrides = {}) => ({
+export const minorityReport = (overrides = {}) => sealFixtureRecord({
   minority_report_id: "MR-0001",
   run_id: RUN_ID,
   author_role: "method_auditor",
@@ -87,10 +96,10 @@ export const minorityReport = (overrides = {}) => ({
   created_at: "2026-01-02T00:10:00Z",
   report_hash: MINORITY_HASH,
   ...overrides,
-});
+}, "report_hash", overrides);
 
 /** The adjudication whose gate decisions carry the verdict. */
-export const adjudication = (overrides = {}) => ({
+export const adjudication = (overrides = {}) => sealFixtureRecord({
   adjudication_id: "ADJ-0001",
   run_id: RUN_ID,
   hypothesis_id: "HYP-0001",
@@ -109,7 +118,7 @@ export const adjudication = (overrides = {}) => ({
   created_at: "2026-01-02T00:15:00Z",
   adjudication_hash: ADJUDICATION_HASH,
   ...overrides,
-});
+}, "adjudication_hash", overrides);
 
 /** The rendering the caller proposes: gate basis, every brief, every citation. */
 export const presentation = (overrides = {}) => ({

@@ -33,7 +33,7 @@ RFC3339_PATTERN: Final = re.compile(
 #: The corpus file this validator governs.
 CORPUS_RELATIVE_PATH: Final = "evals/gold/insight_gold_cases.json"
 #: The protocol the corpus must cite.
-MANUAL_RELATIVE_PATH: Final = "docs/annotation_manual.md"
+MANUAL_RELATIVE_PATH: Final = "evals/gold/annotation_manual.md"
 
 
 class CaseClass(str, Enum):

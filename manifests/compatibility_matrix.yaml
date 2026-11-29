@@ -6,12 +6,12 @@ model_note: This is a fail-closed reference compatibility and lifecycle matrix. 
   cells, the sealed-package provenance that establishes each host, and the install/uninstall lifecycle policy that a fresh install and
   uninstall must satisfy. Candidate runtime_capabilities describe mechanisms already present in the payload; they do not establish a
   verified host cell, PLUGIN_ALPHA qualification, validation, or production readiness. Every host cell remains UNVERIFIED or
-  ADAPTER_REQUIRED and every install decision is REFUSED until the required evidence is recorded (see docs/216_lens_plugin_audit.md F05
-  and MASTER_SPEC fresh-install/uninstall acceptance). The Z01 install-matrix and uninstall-data harnesses read this file as the single
+  ADAPTER_REQUIRED and every install decision is REFUSED until the required evidence is recorded (see the fresh-install and uninstall
+  acceptance criteria in MASTER_SPEC.md). The Z01 install-matrix and uninstall-data harnesses read this file as the single
   declaring source of the host and platform lists and never restate them.
 plugin:
   name: epistemic-foundry
-  version: 4.0.0
+  version: 4.0.27
   runtime_capabilities:
   - installed_plugin_cli_execution
   - installed_plugin_mcp_execution
@@ -29,11 +29,11 @@ payload:
   - assets
   - bin
   - dist
-  - hooks
   - runtime
   - scripts
   - skills
   - src
+  - ui
 sealed_dependencies:
 - attempt_id: G04-0001
   package: G04

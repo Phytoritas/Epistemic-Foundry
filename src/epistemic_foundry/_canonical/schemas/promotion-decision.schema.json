@@ -79,8 +79,8 @@
     },
     "gate_decision_ids": {
       "type": "array",
-      "minItems": 15,
-      "maxItems": 15,
+      "minItems": 14,
+      "maxItems": 14,
       "uniqueItems": true,
       "prefixItems": [
         {"const": "G00_PIN_RESOLUTION"},
@@ -96,8 +96,7 @@
         {"const": "G10_REPLICATION_CEILING"},
         {"const": "G11_PARLIAMENT"},
         {"const": "G12_INDEPENDENT_ATTESTATION"},
-        {"const": "G13_HUMAN_POLICY_APPROVAL"},
-        {"const": "G14_ATOMIC_PROMOTION_COMMIT"}
+        {"const": "G13_HUMAN_POLICY_APPROVAL"}
       ]
     },
     "artifact_receipt_ids": {
@@ -117,9 +116,15 @@
       "type": "string",
       "minLength": 1
     },
+    "request_action_intent_hash": {
+      "$ref": "#/$defs/sha256"
+    },
     "commit_action_intent_id": {
       "type": "string",
       "minLength": 1
+    },
+    "commit_action_intent_hash": {
+      "$ref": "#/$defs/sha256"
     },
     "policy_bundle_hash": {
       "$ref": "#/$defs/sha256"
@@ -219,7 +224,9 @@
     "artifact_receipt_ids",
     "effect_receipt_id",
     "request_action_intent_id",
+    "request_action_intent_hash",
     "commit_action_intent_id",
+    "commit_action_intent_hash",
     "policy_bundle_hash",
     "idempotency_key",
     "parliament_adjudication_id",
@@ -666,5 +673,5 @@
       }
     }
   ],
-  "description": "Binds scientific promotion to the sealed phase-E pack, G00-G14 decisions, replication ceiling, Parliament, independent attestation, approval policy, immutable revision, and resolving receipts."
+  "description": "Binds scientific promotion to the sealed phase-E pack, ordered pre-commit G00-G13 eligibility decisions, replication ceiling, Parliament, independent attestation, approval policy, immutable revision, and transaction-reserved receipt identities. G14 is emitted only after the atomic transaction and receipt reconciliation, so it is never an input to the decision created by that transaction."
 }

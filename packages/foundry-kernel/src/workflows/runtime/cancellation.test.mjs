@@ -92,7 +92,7 @@ test("cancellation_test: terminal receipts reconcile the pending effects", () =>
   const result = cancelRun(
     cancelArgs(base, {
       effect_receipts: [
-        { effect_id: "ingest#1", receipt_id: "EF-W02-1", status: "ROLLED_BACK" },
+        { effect_id: "ingest#1", receipt_id: "EF-W02-1", reconciliation_required: false, status: "ROLLED_BACK" },
       ],
     }),
   );
@@ -111,7 +111,7 @@ test("cancellation_test: an UNKNOWN receipt stays unresolved", () => {
   const result = cancelRun(
     cancelArgs(base, {
       effect_receipts: [
-        { effect_id: "ingest#1", receipt_id: "EF-W02-UNKNOWN", status: "UNKNOWN" },
+        { effect_id: "ingest#1", receipt_id: "EF-W02-UNKNOWN", reconciliation_required: false, status: "UNKNOWN" },
       ],
     }),
   );
@@ -119,6 +119,30 @@ test("cancellation_test: an UNKNOWN receipt stays unresolved", () => {
   assert.equal(result.outcome, "CANCELLED_WITH_UNRESOLVED_EFFECTS");
   assert.deepEqual(result.unresolved_effects, [
     { effect_id: "ingest#1", reason: "RECEIPT_STATUS_UNKNOWN" },
+  ]);
+  assert.deepEqual(result.reconciled_effects, []);
+});
+
+test("cancellation_test: a terminal receipt that requires reconciliation stays unresolved", () => {
+  const base = fixture();
+  startInFlight(base.scheduler, "ingest");
+
+  const result = cancelRun(
+    cancelArgs(base, {
+      effect_receipts: [
+        {
+          effect_id: "ingest#1",
+          receipt_id: "EF-W02-RECONCILE",
+          reconciliation_required: true,
+          status: "SUCCEEDED",
+        },
+      ],
+    }),
+  );
+
+  assert.equal(result.outcome, "CANCELLED_WITH_UNRESOLVED_EFFECTS");
+  assert.deepEqual(result.unresolved_effects, [
+    { effect_id: "ingest#1", reason: "RECEIPT_RECONCILIATION_REQUIRED" },
   ]);
   assert.deepEqual(result.reconciled_effects, []);
 });
@@ -136,7 +160,7 @@ test("cancellation_test: partial reconciliation stays partial", () => {
   const result = cancelRun(
     cancelArgs(base, {
       effect_receipts: [
-        { effect_id: "ingest#1", receipt_id: "EF-W02-1", status: "FAILED" },
+        { effect_id: "ingest#1", receipt_id: "EF-W02-1", reconciliation_required: false, status: "FAILED" },
       ],
     }),
   );
@@ -166,8 +190,8 @@ test("cancellation_test: one receipt id cannot resolve two pending effects", () 
       cancelRun(
         cancelArgs(base, {
           effect_receipts: [
-            { effect_id: "ingest#1", receipt_id: "EF-W02-SHARED", status: "SUCCEEDED" },
-            { effect_id: "probe#1", receipt_id: "EF-W02-SHARED", status: "FAILED" },
+            { effect_id: "ingest#1", receipt_id: "EF-W02-SHARED", reconciliation_required: false, status: "SUCCEEDED" },
+            { effect_id: "probe#1", receipt_id: "EF-W02-SHARED", reconciliation_required: false, status: "FAILED" },
           ],
         }),
       ),
@@ -184,8 +208,8 @@ test("cancellation_test: an unknown effect takes precedence over a reused receip
       cancelRun(
         cancelArgs(base, {
           effect_receipts: [
-            { effect_id: "ingest#1", receipt_id: "EF-W02-SHARED", status: "SUCCEEDED" },
-            { effect_id: "ghost#9", receipt_id: "EF-W02-SHARED", status: "FAILED" },
+            { effect_id: "ingest#1", receipt_id: "EF-W02-SHARED", reconciliation_required: false, status: "SUCCEEDED" },
+            { effect_id: "ghost#9", receipt_id: "EF-W02-SHARED", reconciliation_required: false, status: "FAILED" },
           ],
         }),
       ),
@@ -202,7 +226,7 @@ test("cancellation_test: foreign, duplicate, and malformed receipts fail closed"
       cancelRun(
         cancelArgs(base, {
           effect_receipts: [
-            { effect_id: "ghost#9", receipt_id: "EF-W02-X", status: "SUCCEEDED" },
+            { effect_id: "ghost#9", receipt_id: "EF-W02-X", reconciliation_required: false, status: "SUCCEEDED" },
           ],
         }),
       ),
@@ -213,8 +237,8 @@ test("cancellation_test: foreign, duplicate, and malformed receipts fail closed"
       cancelRun(
         cancelArgs(base, {
           effect_receipts: [
-            { effect_id: "ingest#1", receipt_id: "EF-W02-A", status: "SUCCEEDED" },
-            { effect_id: "ingest#1", receipt_id: "EF-W02-B", status: "FAILED" },
+            { effect_id: "ingest#1", receipt_id: "EF-W02-A", reconciliation_required: false, status: "SUCCEEDED" },
+            { effect_id: "ingest#1", receipt_id: "EF-W02-B", reconciliation_required: false, status: "FAILED" },
           ],
         }),
       ),

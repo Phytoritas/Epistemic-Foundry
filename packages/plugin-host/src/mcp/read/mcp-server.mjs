@@ -13,6 +13,17 @@ const descriptorDocument = require("../generated/tool-descriptors.json");
 
 export const JSONRPC_VERSION = "2.0";
 export const PROTOCOL_VERSION = descriptorDocument.protocol_version;
+// MCP 2026-07-28 removed the initialize handshake. Codex's STDIO client still
+// uses the handshake-era protocol, so negotiate only versions for which this
+// tools/list + tools/call surface is wire-compatible. The canonical Foundry
+// envelope version above remains unchanged.
+export const INITIALIZE_PROTOCOL_VERSIONS = Object.freeze([
+  "2025-11-25",
+  "2025-06-18",
+]);
+export const PREFERRED_INITIALIZE_PROTOCOL_VERSION =
+  INITIALIZE_PROTOCOL_VERSIONS[0];
+export const SERVER_VERSION = "4.0.0";
 export const HTTP_MCP_PATH = "/mcp";
 export const JSONRPC_PARSE_ERROR = -32700;
 export const JSONRPC_INVALID_REQUEST = -32600;
@@ -95,11 +106,15 @@ function jsonrpcResult(requestId, result, source) {
     : attachNumericIdSource(response, source, requestId);
 }
 
-function initializeResult() {
+function initializeResult(protocolVersion) {
   return {
-    protocolVersion: PROTOCOL_VERSION,
+    protocolVersion,
     capabilities: { tools: { listChanged: false } },
-    serverInfo: { name: "epistemic-foundry", title: "Epistemic Foundry" },
+    serverInfo: {
+      name: "epistemic-foundry",
+      title: "Epistemic Foundry",
+      version: SERVER_VERSION,
+    },
     instructions:
       "Stateless T01 surface: nine PURE_READ tools and four " +
       "DURABLE_PLAN_ARTIFACT tools; no execution-capable tool is exposed.",
@@ -245,8 +260,16 @@ function classifyRequestId(request) {
   if (!Object.hasOwn(request, "id")) return { kind: "absent" };
   const value = request.id;
   if (typeof value === "string") {
-    return hasOnlyUnicodeScalars(value)
-      ? { kind: "valid", value, correlation: JSON.stringify(value) }
+    // Every sealed envelope binds request_id at minLength 1
+    // (contracts/mcp/t01/foundry-mcp-tool-result.schema.json), and the three
+    // handlers refuse an empty correlation with a terminal INTERNAL. An empty
+    // string used to classify as a valid correlation, so the transport either
+    // emitted a result envelope that violates its own schema or drove the
+    // handler into a retryable INTERNAL the caller could only fix by changing
+    // the id. Rejecting it here answers the protocol-level error the caller
+    // can act on, exactly as a malformed id already does.
+    return value.length > 0 && hasOnlyUnicodeScalars(value)
+      ? { kind: "valid", value, correlation: value }
       : { kind: "invalid" };
   }
   if (typeof value !== "number") return { kind: "invalid" };
@@ -306,7 +329,28 @@ export async function handleJsonrpc(request, handlerPort) {
     return null;
   }
   if (request.method === "initialize") {
-    return jsonrpcResult(requestId.value, initializeResult(), requestId.source);
+    const requestedProtocolVersion = request.params?.protocolVersion;
+    if (
+      !isPlainObject(request.params) ||
+      typeof requestedProtocolVersion !== "string"
+    ) {
+      return jsonrpcError(
+        requestId.value,
+        JSONRPC_INVALID_PARAMS,
+        "params.protocolVersion must be a string",
+        requestId.source,
+      );
+    }
+    const protocolVersion = INITIALIZE_PROTOCOL_VERSIONS.includes(
+      requestedProtocolVersion,
+    )
+      ? requestedProtocolVersion
+      : PREFERRED_INITIALIZE_PROTOCOL_VERSION;
+    return jsonrpcResult(
+      requestId.value,
+      initializeResult(protocolVersion),
+      requestId.source,
+    );
   }
   if (request.method === "tools/list") {
     return jsonrpcResult(

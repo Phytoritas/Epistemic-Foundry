@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
-EXPECTED_SCHEMA_COUNT = 127
+EXPECTED_SCHEMA_COUNT = 128
 OPENAPI_RELATIVE_PATH = PurePosixPath(
     "openapi/epistemic-foundry-v1.openapi.yaml"
 )

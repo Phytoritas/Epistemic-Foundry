@@ -60,7 +60,7 @@ def test_a05_pos_002_policy_backed_not_required_approval_is_explicit() -> None:
     assert any("NOT_REQUIRED" in reason for reason in g13["reasons"])
 
 
-def test_a05_pos_003_unreplicated_empirical_work_caps_at_empirically_tested() -> None:
+def test_a05_pos_003_unreplicated_work_stays_below_empirical_status() -> None:
     request = _promotion_request(
         current_level=PromotionLevel.CANDIDATE,
         requested_level=PromotionLevel.EMPIRICALLY_TESTED,
@@ -71,8 +71,27 @@ def test_a05_pos_003_unreplicated_empirical_work_caps_at_empirically_tested() ->
     decision = decide_promotion(request)
 
     assert decision["decision"] in {"CONDITIONAL", "UNDERDETERMINED"}
-    assert decision["promotion_ceiling"] == PromotionLevel.EMPIRICALLY_TESTED
+    assert decision["promotion_ceiling"] == PromotionLevel.VALIDATION_SCREENED
     assert decision["granted_level"] in (None, PromotionLevel.LITERATURE_GROUNDED)
+
+
+def test_a05_pos_not_run_can_only_grant_an_explicit_lower_conditional_level() -> None:
+    request = _promotion_request(
+        current_level=PromotionLevel.CANDIDATE,
+        requested_level=PromotionLevel.EMPIRICALLY_TESTED,
+        policy_promotion_ceiling=PromotionLevel.VALIDATION_SCREENED,
+        conditional_grant_level=PromotionLevel.LITERATURE_GROUNDED,
+        attestation_id="ATT-1",
+        replication_status="NOT_RUN",
+        replication_result_ids=(),
+    )
+
+    decision = decide_promotion(request)
+
+    assert decision["decision"] == "CONDITIONAL"
+    assert decision["granted_level"] == PromotionLevel.LITERATURE_GROUNDED
+    assert decision["promotion_ceiling"] == PromotionLevel.VALIDATION_SCREENED
+    assert decision["replication_result_ids"] == []
 
 
 def test_a05_pos_004_formal_equivalence_is_a_narrow_replication_exception() -> None:

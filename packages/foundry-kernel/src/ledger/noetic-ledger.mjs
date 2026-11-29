@@ -773,6 +773,148 @@ const resolvePayload = (artifactStore, artifactId) => {
   return OBJECT_FREEZE({ bytes, payloadHash: sha256Bytes(bytes) });
 };
 
+const batchFailureIndex = (error, length) => {
+  if (
+    error === null ||
+    (typeof error !== "object" && typeof error !== "function") ||
+    IS_PROXY(error)
+  ) {
+    return 0;
+  }
+  const detailsDescriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(error, "details");
+  if (detailsDescriptor === undefined || !OBJECT_HAS_OWN(detailsDescriptor, "value")) return 0;
+  const details = detailsDescriptor.value;
+  if (
+    details === null ||
+    typeof details !== "object" ||
+    IS_PROXY(details)
+  ) {
+    return 0;
+  }
+  const indexDescriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(details, "requestIndex");
+  if (indexDescriptor === undefined || !OBJECT_HAS_OWN(indexDescriptor, "value")) return 0;
+  const index = indexDescriptor.value;
+  return NUMBER_IS_SAFE_INTEGER(index) && index >= 0 && index < length ? index : 0;
+};
+
+const dependencyCauseCode = (error) => {
+  if (
+    error !== null &&
+    (typeof error === "object" || typeof error === "function") &&
+    !IS_PROXY(error)
+  ) {
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(error, "code");
+    if (
+      descriptor !== undefined &&
+      OBJECT_HAS_OWN(descriptor, "value") &&
+      typeof descriptor.value === "string"
+    ) {
+      return descriptor.value;
+    }
+  }
+  return error instanceof Error ? error.name : "unknown";
+};
+
+const resolvePayloadBatch = (artifactStore, events) => {
+  if (events.length === 0) return OBJECT_FREEZE([]);
+  const artifactIds = new Array(events.length);
+  for (let index = 0; index < events.length; index += 1) {
+    artifactIds[index] = events[index].payload_artifact_id;
+  }
+  OBJECT_FREEZE(artifactIds);
+
+  let values;
+  try {
+    values = artifactStore.readArtifacts(artifactIds);
+  } catch (error) {
+    const index = batchFailureIndex(error, events.length);
+    fail(
+      "PAYLOAD_RESOLUTION_FAILED",
+      "payload artifact batch could not be resolved and integrity-verified",
+      {
+        artifactId: artifactIds[index],
+        causeCode: dependencyCauseCode(error),
+        requestIndex: index,
+      },
+      { cause: error },
+    );
+  }
+  if (
+    IS_PROXY(values) ||
+    !ARRAY_IS_ARRAY(values) ||
+    values.length !== events.length ||
+    REFLECT_OWN_KEYS(values).length !== events.length + 1
+  ) {
+    fail("PAYLOAD_RESOLUTION_FAILED", "artifact store returned an invalid payload batch", {
+      artifactId: artifactIds[0],
+      requestIndex: 0,
+    });
+  }
+
+  const payloads = new Array(events.length);
+  for (let index = 0; index < events.length; index += 1) {
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(values, String(index));
+    if (descriptor === undefined || !OBJECT_HAS_OWN(descriptor, "value")) {
+      fail("PAYLOAD_RESOLUTION_FAILED", "artifact store returned a sparse payload batch", {
+        artifactId: artifactIds[index],
+        requestIndex: index,
+      });
+    }
+    const value = descriptor.value;
+    if (IS_PROXY(value) || !(BUFFER_IS_BUFFER(value) || value instanceof Uint8Array)) {
+      fail("PAYLOAD_RESOLUTION_FAILED", "artifact store returned non-byte payload content", {
+        artifactId: artifactIds[index],
+        requestIndex: index,
+      });
+    }
+    const bytes = Buffer.from(value);
+    payloads[index] = OBJECT_FREEZE({ bytes, payloadHash: sha256Bytes(bytes) });
+  }
+  return OBJECT_FREEZE(payloads);
+};
+
+const requireReadTransactionView = (value) => {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    IS_PROXY(value)
+  ) {
+    fail("INVALID_INPUT", "readView must be a scoped D01 read transaction view");
+  }
+  const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(value, "readRevisionedRecord");
+  if (
+    descriptor === undefined ||
+    !OBJECT_HAS_OWN(descriptor, "value") ||
+    typeof descriptor.value !== "function"
+  ) {
+    fail("INVALID_INPUT", "readView must expose readRevisionedRecord()");
+  }
+  return value;
+};
+
+const verifyPayloadsForRun = (artifactStore, runId, candidates) => {
+  const chain = verifyAndCloneEventChain(candidates);
+  if (chain.runId !== null && chain.runId !== runId) {
+    fail("EVENT_RUN_MISMATCH", "event chain belongs to a different run", {
+      expected: runId,
+      actual: chain.runId,
+    });
+  }
+  const payloads = resolvePayloadBatch(artifactStore, chain.events);
+  for (let index = 0; index < chain.events.length; index += 1) {
+    const event = chain.events[index];
+    const payload = payloads[index];
+    if (payload.payloadHash !== event.payload_hash) {
+      fail("PAYLOAD_HASH_MISMATCH", "payload artifact hash differs from the sealed event", {
+        eventId: event.event_id,
+        expected: event.payload_hash,
+        actual: payload.payloadHash,
+      });
+    }
+  }
+  return OBJECT_FREEZE({ events: chain.events, payloads });
+};
+
 const parsePayloadBytes = (value) => {
   const bytes = normalizePayloadBytes(value, "inline-payload");
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
@@ -817,19 +959,24 @@ const validateDependencies = (options) => {
   if (
     artifactStore === null ||
     (typeof artifactStore !== "object" && typeof artifactStore !== "function") ||
-    typeof artifactStore.readArtifact !== "function"
+    typeof artifactStore.readArtifact !== "function" ||
+    typeof artifactStore.readArtifacts !== "function"
   ) {
-    fail("INVALID_INPUT", "artifactStore must expose readArtifact(artifactId)");
+    fail(
+      "INVALID_INPUT",
+      "artifactStore must expose readArtifact(artifactId) and readArtifacts(artifactIds)",
+    );
   }
   if (
     stateStore === null ||
     (typeof stateStore !== "object" && typeof stateStore !== "function") ||
     typeof stateStore.transaction !== "function" ||
+    typeof stateStore.readTransaction !== "function" ||
     typeof stateStore.readRevisionedRecord !== "function" ||
     typeof stateStore.createRevisionedRecord !== "function" ||
     typeof stateStore.compareAndSwapRevision !== "function"
   ) {
-    fail("INVALID_INPUT", "stateStore must expose the D01 transactional revision API");
+    fail("INVALID_INPUT", "stateStore must expose the D01 read/write transactional revision API");
   }
   return OBJECT_FREEZE({ artifactStore, stateStore });
 };
@@ -938,6 +1085,18 @@ export class NoeticLedger {
     return this.#append(input, options);
   }
 
+  appendWithinTransaction(transactionStore, input) {
+    return this.#appendWithinTransaction(
+      transactionStore,
+      input,
+      UNCONDITIONAL_APPEND,
+    );
+  }
+
+  appendConditionalWithinTransaction(transactionStore, input, options) {
+    return this.#appendWithinTransaction(transactionStore, input, options);
+  }
+
   #append(input, conditionalOptions) {
     const normalized = normalizeEventInput(input);
     const payload = resolvePayload(this.#artifactStore, normalized.payload_artifact_id);
@@ -947,7 +1106,34 @@ export class NoeticLedger {
         ? UNCONDITIONAL_APPEND
         : normalizeAppendConditionalOptions(conditionalOptions);
 
-    return this.#stateStore.transaction((store) => {
+    return this.#stateStore.transaction((store) =>
+      this.#commitAppend(store, normalized, intent, expectedHead));
+  }
+
+  #appendWithinTransaction(transactionStore, input, conditionalOptions) {
+    if (
+      transactionStore === null ||
+      typeof transactionStore !== "object" ||
+      typeof transactionStore.readRevisionedRecord !== "function" ||
+      typeof transactionStore.createRevisionedRecord !== "function" ||
+      typeof transactionStore.compareAndSwapRevision !== "function"
+    ) {
+      fail(
+        "INVALID_INPUT",
+        "an open Kernel transaction store is required for an in-transaction ledger append",
+      );
+    }
+    const normalized = normalizeEventInput(input);
+    const payload = resolvePayload(this.#artifactStore, normalized.payload_artifact_id);
+    const intent = OBJECT_FREEZE({ ...normalized, payload_hash: payload.payloadHash });
+    const expectedHead =
+      conditionalOptions === UNCONDITIONAL_APPEND
+        ? UNCONDITIONAL_APPEND
+        : normalizeAppendConditionalOptions(conditionalOptions);
+    return this.#commitAppend(transactionStore, normalized, intent, expectedHead);
+  }
+
+  #commitAppend(store, normalized, intent, expectedHead) {
       const existingRecord = store.readRevisionedRecord(EVENT_RECORD_TYPE, normalized.event_id);
       if (existingRecord !== null) {
         if (existingRecord.revision !== 0) {
@@ -1012,7 +1198,7 @@ export class NoeticLedger {
         aggregate_id: normalized.aggregate_id,
         actor_id: normalized.actor_id,
         payload_artifact_id: normalized.payload_artifact_id,
-        payload_hash: payload.payloadHash,
+        payload_hash: intent.payload_hash,
         previous_event_hash: previousEventHash,
         occurred_at: normalized.occurred_at,
         schema_version: normalized.schema_version,
@@ -1056,13 +1242,18 @@ export class NoeticLedger {
           runId: event.run_id,
         });
       }
-      return OBJECT_FREEZE({ event, status: "APPENDED" });
-    });
+    return OBJECT_FREEZE({ event, status: "APPENDED" });
+  }
+
+  readEventsFrom(readView, runId) {
+    const view = requireReadTransactionView(readView);
+    const id = requireNonEmptyString(runId, "runId");
+    return loadRunSnapshot(view, id).events;
   }
 
   readEvents(runId) {
     const id = requireNonEmptyString(runId, "runId");
-    return this.#stateStore.transaction((store) => loadRunSnapshot(store, id).events);
+    return this.#stateStore.readTransaction((view) => this.readEventsFrom(view, id));
   }
 
   tail(runId) {
@@ -1070,20 +1261,20 @@ export class NoeticLedger {
     return events.length === 0 ? null : events[events.length - 1];
   }
 
+  verifyEventPayloads(runId, events) {
+    const id = requireNonEmptyString(runId, "runId");
+    return verifyPayloadsForRun(this.#artifactStore, id, events).events;
+  }
+
+  readVerifiedEvents(runId) {
+    const id = requireNonEmptyString(runId, "runId");
+    const events = this.#stateStore.readTransaction((view) => this.readEventsFrom(view, id));
+    return this.verifyEventPayloads(id, events);
+  }
+
   verifyRun(runId) {
     const id = requireNonEmptyString(runId, "runId");
-    const events = this.readEvents(id);
-    for (let index = 0; index < events.length; index += 1) {
-      const event = events[index];
-      const payload = resolvePayload(this.#artifactStore, event.payload_artifact_id);
-      if (payload.payloadHash !== event.payload_hash) {
-        fail("PAYLOAD_HASH_MISMATCH", "payload artifact hash differs from the sealed event", {
-          eventId: event.event_id,
-          expected: event.payload_hash,
-          actual: payload.payloadHash,
-        });
-      }
-    }
+    const events = this.readVerifiedEvents(id);
     return OBJECT_FREEZE({
       event_count: events.length,
       payload_hashes_verified: events.length,
@@ -1095,19 +1286,14 @@ export class NoeticLedger {
   rebuild(runId, options) {
     const id = requireNonEmptyString(runId, "runId");
     const normalized = normalizeRebuildOptions(options);
-    const events = this.readEvents(id);
+    const observedEvents = this.#stateStore.readTransaction((view) =>
+      this.readEventsFrom(view, id),
+    );
+    const verified = verifyPayloadsForRun(this.#artifactStore, id, observedEvents);
+    const events = verified.events;
     const payloads = new Array(events.length);
     for (let index = 0; index < events.length; index += 1) {
-      const event = events[index];
-      const payload = resolvePayload(this.#artifactStore, event.payload_artifact_id);
-      if (payload.payloadHash !== event.payload_hash) {
-        fail("PAYLOAD_HASH_MISMATCH", "payload artifact hash differs from the sealed event", {
-          eventId: event.event_id,
-          expected: event.payload_hash,
-          actual: payload.payloadHash,
-        });
-      }
-      payloads[index] = payload.bytes;
+      payloads[index] = verified.payloads[index].bytes;
     }
     const first = runReducerPass(
       events,

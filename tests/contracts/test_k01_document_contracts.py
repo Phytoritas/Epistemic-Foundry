@@ -32,15 +32,15 @@ def load(path: Path) -> dict[str, object]:
     return value
 
 
-def test_canonical_inventory_has_127_schemas_and_matching_examples() -> None:
+def test_canonical_inventory_has_128_schemas_and_matching_examples() -> None:
     schemas = sorted((ROOT / "schemas").glob("*.schema.json"))
     examples = sorted((ROOT / "examples").glob("sample_*.json"))
-    assert len(schemas) == 127
-    assert len(examples) == 127
+    assert len(schemas) == 128
+    assert len(examples) == 128
     contracts, schema_bundle_hash, example_bundle_hash = load_contracts(ROOT)
-    assert len(contracts) == 127
-    assert len({contract.schema_file for contract in contracts}) == 127
-    assert len({contract.example_file for contract in contracts}) == 127
+    assert len(contracts) == 128
+    assert len({contract.schema_file for contract in contracts}) == 128
+    assert len({contract.example_file for contract in contracts}) == 128
     assert schema_bundle_hash.startswith("sha256:")
     assert example_bundle_hash.startswith("sha256:")
 

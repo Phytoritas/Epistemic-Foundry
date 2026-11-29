@@ -29,6 +29,12 @@ from epistemic_foundry.application.mcp_common.contracts import (
 )
 from epistemic_foundry.application.mcp_planning import build_planning_registry
 from epistemic_foundry.application.mcp_read import build_read_registry
+from epistemic_foundry.application.mcp_common.transport import (
+    INITIALIZE_PROTOCOL_VERSIONS,
+    JSONRPC_INVALID_PARAMS,
+    PREFERRED_INITIALIZE_PROTOCOL_VERSION,
+    SERVER_VERSION,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = json.loads(
@@ -347,6 +353,7 @@ def test_t01_shared_handlers_stdio_and_http_share_exact_envelopes() -> None:
     assert status == 200
     assert headers["content-type"] == "application/json"
     assert stdio_response == http_response
+    assert stdio_response["result"]["structuredContent"]["request_id"] == "R-1"
     assert (
         stdio_response["result"]["structuredContent"]["protocol_version"]
         == PROTOCOL_VERSION
@@ -360,18 +367,59 @@ def test_t01_shared_handlers_initialize_and_tools_list_are_stateless_constants()
     service, _read_port, _compiler, _store = build_service()
     auth = fixture_auth()
 
-    first = handle_jsonrpc(
-        service, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, auth
-    )
+    initialize_request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": INITIALIZE_PROTOCOL_VERSIONS[0],
+            "capabilities": {},
+            "clientInfo": {"name": "t01-test", "version": "1"},
+        },
+    }
+    first = handle_jsonrpc(service, initialize_request, auth)
     listed = handle_jsonrpc(
         service, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, auth
     )
-    second = handle_jsonrpc(
-        service, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, auth
-    )
+    second = handle_jsonrpc(service, initialize_request, auth)
 
     assert first == second
-    assert first["result"]["protocolVersion"] == PROTOCOL_VERSION
+    assert INITIALIZE_PROTOCOL_VERSIONS == ("2025-11-25", "2025-06-18")
+    assert PREFERRED_INITIALIZE_PROTOCOL_VERSION == "2025-11-25"
+    assert SERVER_VERSION == "4.0.0"
+    assert first["result"]["protocolVersion"] == INITIALIZE_PROTOCOL_VERSIONS[0]
+    assert first["result"]["serverInfo"]["name"] == "epistemic-foundry"
+    assert first["result"]["serverInfo"]["title"] == "Epistemic Foundry"
+    assert first["result"]["serverInfo"]["version"] == SERVER_VERSION
+    for protocol_version in INITIALIZE_PROTOCOL_VERSIONS:
+        negotiated = handle_jsonrpc(
+            service,
+            {
+                **initialize_request,
+                "params": {
+                    **initialize_request["params"],
+                    "protocolVersion": protocol_version,
+                },
+            },
+            auth,
+        )
+        assert negotiated["result"]["protocolVersion"] == protocol_version
+    negotiated = handle_jsonrpc(
+        service,
+        {**initialize_request, "params": {"protocolVersion": PROTOCOL_VERSION}},
+        auth,
+    )
+    assert (
+        negotiated["result"]["protocolVersion"]
+        == PREFERRED_INITIALIZE_PROTOCOL_VERSION
+    )
+    for invalid_params in ({}, {"protocolVersion": 20251125}):
+        rejected = handle_jsonrpc(
+            service,
+            {**initialize_request, "params": invalid_params},
+            auth,
+        )
+        assert rejected["error"]["code"] == JSONRPC_INVALID_PARAMS
     tools = listed["result"]["tools"]
     assert [row["name"] for row in tools] == list(load_catalog(ROOT).tool_names)
     assert all(

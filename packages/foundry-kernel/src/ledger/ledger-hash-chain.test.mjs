@@ -79,6 +79,108 @@ test("ledger_hash_chain_test: append owns sequence, payload digest, and per-run 
   });
 });
 
+test("ledger_hash_chain_test: verified reads use one D01 snapshot and one ordered D03 batch", (t) => {
+  const { artifactStore, stateStore } = createLedgerFixture(t);
+  putJsonPayload(artifactStore, "ART-E01-shared-batch", { shared: true });
+  const counters = { batches: 0, readTransactions: 0, writeTransactions: 0 };
+  const requestedBatches = [];
+  const observedArtifactStore = {
+    readArtifact: artifactStore.readArtifact.bind(artifactStore),
+    readArtifacts(artifactIds) {
+      counters.batches += 1;
+      requestedBatches.push([...artifactIds]);
+      return artifactStore.readArtifacts(artifactIds);
+    },
+  };
+  const observedStateStore = {
+    compareAndSwapRevision: stateStore.compareAndSwapRevision.bind(stateStore),
+    createRevisionedRecord: stateStore.createRevisionedRecord.bind(stateStore),
+    readRevisionedRecord: stateStore.readRevisionedRecord.bind(stateStore),
+    readTransaction(callback) {
+      counters.readTransactions += 1;
+      return stateStore.readTransaction(callback);
+    },
+    transaction(callback) {
+      counters.writeTransactions += 1;
+      return stateStore.transaction(callback);
+    },
+  };
+  const ledger = createNoeticLedger({
+    artifactStore: observedArtifactStore,
+    stateStore: observedStateStore,
+  });
+  ledger.append(
+    eventInput({
+      eventId: "EVT-E01-shared-batch-1",
+      occurredAt: fixedTimestamp(1),
+      payloadArtifactId: "ART-E01-shared-batch",
+    }),
+  );
+  ledger.append(
+    eventInput({
+      eventId: "EVT-E01-shared-batch-2",
+      occurredAt: fixedTimestamp(2),
+      payloadArtifactId: "ART-E01-shared-batch",
+    }),
+  );
+  counters.batches = 0;
+  counters.readTransactions = 0;
+  counters.writeTransactions = 0;
+  requestedBatches.length = 0;
+
+  const events = ledger.readVerifiedEvents("RUN-E01-test");
+  assert.equal(events.length, 2);
+  assert.equal(counters.readTransactions, 1);
+  assert.equal(counters.writeTransactions, 0);
+  assert.equal(counters.batches, 1);
+  assert.deepEqual(requestedBatches, [
+    ["ART-E01-shared-batch", "ART-E01-shared-batch"],
+  ]);
+});
+
+test("ledger_hash_chain_test: batch failures retain the failing event index", (t) => {
+  const { artifactStore, ledger, stateStore } = createLedgerFixture(t);
+  putJsonPayload(artifactStore, "ART-E01-batch-error-1", { index: 1 });
+  putJsonPayload(artifactStore, "ART-E01-batch-error-2", { index: 2 });
+  ledger.append(
+    eventInput({
+      eventId: "EVT-E01-batch-error-1",
+      occurredAt: fixedTimestamp(1),
+      payloadArtifactId: "ART-E01-batch-error-1",
+    }),
+  );
+  ledger.append(
+    eventInput({
+      eventId: "EVT-E01-batch-error-2",
+      occurredAt: fixedTimestamp(2),
+      payloadArtifactId: "ART-E01-batch-error-2",
+    }),
+  );
+  const failingArtifactStore = {
+    readArtifact: artifactStore.readArtifact.bind(artifactStore),
+    readArtifacts() {
+      const error = new Error("synthetic second payload failure");
+      error.code = "SYNTHETIC_BATCH_FAILURE";
+      error.details = { requestIndex: 1 };
+      throw error;
+    },
+  };
+  const observer = createNoeticLedger({
+    artifactStore: failingArtifactStore,
+    stateStore,
+  });
+
+  assert.throws(
+    () => observer.readVerifiedEvents("RUN-E01-test"),
+    (error) =>
+      error instanceof NoeticLedgerError &&
+      error.code === "PAYLOAD_RESOLUTION_FAILED" &&
+      error.details?.artifactId === "ART-E01-batch-error-2" &&
+      error.details?.causeCode === "SYNTHETIC_BATCH_FAILURE" &&
+      error.details?.requestIndex === 1,
+  );
+});
+
 test("ledger_hash_chain_test: emitted records validate against canonical EventRecord schema", (t) => {
   const { artifactStore, ledger, root } = createLedgerFixture(t);
   putJsonPayload(artifactStore, "ART-E01-schema", { accepted: true });
@@ -278,6 +380,9 @@ test("ledger_hash_chain_test: sealed payload hash catches a provider-neutral ada
       reads += 1;
       return reads === 1 ? Buffer.from(first) : Buffer.from(changed);
     },
+    readArtifacts(artifactIds) {
+      return Object.freeze(artifactIds.map((artifactId) => this.readArtifact(artifactId)));
+    },
   };
   const ledger = createNoeticLedger({ artifactStore, stateStore });
   ledger.append(
@@ -312,6 +417,7 @@ test("ledger_hash_chain_test: stream commit failure rolls back the new immutable
         }),
       );
     },
+    readTransaction: stateStore.readTransaction.bind(stateStore),
     createRevisionedRecord: stateStore.createRevisionedRecord.bind(stateStore),
     readRevisionedRecord: stateStore.readRevisionedRecord.bind(stateStore),
     compareAndSwapRevision: stateStore.compareAndSwapRevision.bind(stateStore),

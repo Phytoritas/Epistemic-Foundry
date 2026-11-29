@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { closeSync, openSync, readSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { types as utilTypes } from "node:util";
 
@@ -567,6 +569,20 @@ const normalizeDatabasePath = (databasePath) => {
   return path.resolve(candidate);
 };
 
+const readDatabaseHeaderJournalMode = (databasePath) => {
+  const header = Buffer.alloc(20);
+  let descriptor;
+  try {
+    descriptor = openSync(databasePath, "r");
+    const bytesRead = readSync(descriptor, header, 0, header.length, 0);
+    return bytesRead === header.length && header[18] === 2 && header[19] === 2
+      ? "wal"
+      : "";
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+};
+
 export class SQLiteStateStore {
   #database;
   #databasePath;
@@ -574,7 +590,10 @@ export class SQLiteStateStore {
   #journalMode;
   #safeModeReason;
   #closed;
+  #readOnly;
   #transactionActive;
+  #readTransactionActive;
+  #verifiedDataVersion;
 
   constructor(token, fields) {
     if (token !== CONSTRUCTOR_TOKEN) {
@@ -586,33 +605,75 @@ export class SQLiteStateStore {
     this.#journalMode = fields.journalMode;
     this.#safeModeReason = fields.safeModeReason;
     this.#closed = fields.closed ?? false;
+    this.#readOnly = fields.readOnly ?? false;
     this.#transactionActive = false;
+    this.#readTransactionActive = false;
+    this.#verifiedDataVersion = fields.verifiedDataVersion ?? null;
   }
 
   static open(databasePath, options = undefined) {
+    return SQLiteStateStore.#open(databasePath, options, false);
+  }
+
+  static openReadOnly(databasePath, options = undefined) {
+    return SQLiteStateStore.#open(databasePath, options, true);
+  }
+
+  static openImmutableReadOnly(databasePath, options = undefined) {
+    return SQLiteStateStore.#open(databasePath, options, true, true);
+  }
+
+  static #open(databasePath, options, readOnly, immutable = false) {
     const resolvedPath = normalizeDatabasePath(databasePath);
     const normalizedOptions = normalizeOptions(options);
     let database;
 
     try {
-      database = new DatabaseSync(resolvedPath);
+      const databaseTarget = immutable
+        ? (() => {
+            const uri = pathToFileURL(resolvedPath);
+            uri.searchParams.set("immutable", "1");
+            return uri.href;
+          })()
+        : resolvedPath;
+      database = readOnly
+        ? new DatabaseSync(databaseTarget, { readOnly: true })
+        : new DatabaseSync(databaseTarget);
       database.exec(`PRAGMA busy_timeout = ${normalizedOptions.busyTimeoutMs}`);
       database.exec("PRAGMA foreign_keys = ON");
 
-      const journalRow = configureWalJournal(database, normalizedOptions.busyTimeoutMs);
-      const journalMode =
+      const headerJournalMode = immutable
+        ? readDatabaseHeaderJournalMode(resolvedPath)
+        : null;
+      const journalRow = readOnly
+        ? database.prepare("PRAGMA journal_mode").get()
+        : configureWalJournal(database, normalizedOptions.busyTimeoutMs);
+      const connectionJournalMode =
         typeof journalRow?.journal_mode === "string"
           ? STRING_TO_LOWER_CASE(journalRow.journal_mode)
           : "";
+      const journalMode = immutable ? headerJournalMode : connectionJournalMode;
       if (journalMode !== "wal") {
-        return SQLiteStateStore.#safe(database, resolvedPath, "SQLITE_WAL_REQUIRED", journalMode);
+        return SQLiteStateStore.#safe(
+          database,
+          resolvedPath,
+          "SQLITE_WAL_REQUIRED",
+          journalMode,
+          readOnly,
+        );
       }
 
-      SQLiteStateStore.#initializeEmptyDatabase(database);
+      if (!readOnly) SQLiteStateStore.#initializeEmptyDatabase(database);
 
       const schema = SQLiteStateStore.#validateSchema(database);
       if (!schema.ok) {
-        return SQLiteStateStore.#safe(database, resolvedPath, schema.code, schema.details);
+        return SQLiteStateStore.#safe(
+          database,
+          resolvedPath,
+          schema.code,
+          schema.details,
+          readOnly,
+        );
       }
 
       const schemaVersion = SQLiteStateStore.#validateSchemaVersion(database);
@@ -622,6 +683,7 @@ export class SQLiteStateStore {
           resolvedPath,
           schemaVersion.code,
           schemaVersion.details,
+          readOnly,
         );
       }
 
@@ -632,6 +694,7 @@ export class SQLiteStateStore {
           resolvedPath,
           persistedJson.code,
           persistedJson.details,
+          readOnly,
         );
       }
 
@@ -642,6 +705,7 @@ export class SQLiteStateStore {
           resolvedPath,
           "SQLITE_INTEGRITY_FAILED",
           integrity.details,
+          readOnly,
         );
       }
 
@@ -651,13 +715,21 @@ export class SQLiteStateStore {
         mode: SQLITE_STORE_MODE.ACTIVE,
         journalMode,
         safeModeReason: null,
+        readOnly,
+        verifiedDataVersion: SQLiteStateStore.#readDataVersion(database),
       });
     } catch (error) {
       if (
         error instanceof SQLiteStateStoreError &&
         error.code === "SQLITE_SCHEMA_INITIALIZATION_OUTCOME_UNCERTAIN"
       ) {
-        return SQLiteStateStore.#safe(database ?? null, resolvedPath, error.code, error.details);
+        return SQLiteStateStore.#safe(
+          database ?? null,
+          resolvedPath,
+          error.code,
+          error.details,
+          readOnly,
+        );
       }
       if (isIntegrityError(error)) {
         return SQLiteStateStore.#safe(
@@ -665,6 +737,7 @@ export class SQLiteStateStore {
           resolvedPath,
           "SQLITE_INTEGRITY_FAILED",
           OBJECT_FREEZE(["sqlite reported corrupt or non-database content"]),
+          readOnly,
         );
       }
       try {
@@ -674,13 +747,15 @@ export class SQLiteStateStore {
       }
       throw new SQLiteStateStoreError(
         "SQLITE_OPEN_FAILED",
-        "SQLite state store could not be opened or initialized",
+        readOnly
+          ? "SQLite state store could not be opened read-only"
+          : "SQLite state store could not be opened or initialized",
         { cause: error instanceof Error ? error.name : "unknown" },
       );
     }
   }
 
-  static #safe(database, databasePath, code, details) {
+  static #safe(database, databasePath, code, details, readOnly = false) {
     try {
       database?.close();
     } catch {
@@ -693,6 +768,7 @@ export class SQLiteStateStore {
       journalMode: null,
       safeModeReason: OBJECT_FREEZE({ code, details }),
       closed: true,
+      readOnly,
     });
   }
 
@@ -906,12 +982,10 @@ export class SQLiteStateStore {
     return OBJECT_FREEZE({ ok: true, details });
   }
 
-  static #validateTransactionState(database) {
+  static #validateReadTransactionState(database) {
     const schema = SQLiteStateStore.#validateSchema(database);
     if (!schema.ok) return schema;
-    const schemaVersion = SQLiteStateStore.#validateSchemaVersion(database);
-    if (!schemaVersion.ok) return schemaVersion;
-    return SQLiteStateStore.#validatePersistedJson(database);
+    return SQLiteStateStore.#validateSchemaVersion(database);
   }
 
   static #isPersistentStateValidationError(error) {
@@ -1021,6 +1095,12 @@ export class SQLiteStateStore {
     });
   }
 
+  static #readDataVersion(database) {
+    const row = database.prepare("PRAGMA data_version").get();
+    const version = row === undefined ? null : TO_NUMBER(row.data_version);
+    return NUMBER_IS_SAFE_INTEGER(version) ? version : null;
+  }
+
   get databasePath() {
     return this.#databasePath;
   }
@@ -1055,6 +1135,148 @@ export class SQLiteStateStore {
     });
   }
 
+  readTransaction(callback) {
+    this.#assertAvailable();
+    if (typeof callback !== "function") {
+      fail("INVALID_INPUT", "read transaction callback must be a function");
+    }
+    if (this.#transactionActive || this.#readTransactionActive) {
+      fail("NESTED_TRANSACTION_DENIED", "nested transactions are not supported");
+    }
+
+    let transactionStarted = false;
+    let viewActive = false;
+    let deferredFailure = null;
+    const latchReadFailure = (error) => {
+      if (deferredFailure !== null) return;
+      if (SQLiteStateStore.#isPersistentStateValidationError(error)) {
+        deferredFailure = new SQLiteStateStoreError(
+          error.code,
+          error.message,
+          error.details,
+        );
+        return;
+      }
+      if (
+        error instanceof SQLiteStateStoreError &&
+        error.code === "SQLITE_INTEGRITY_FAILED"
+      ) {
+        deferredFailure = new SQLiteStateStoreError(
+          error.code,
+          error.message,
+          error.details,
+        );
+        return;
+      }
+      if (isIntegrityError(error)) {
+        const details = this.#sqliteFailureDetails(error);
+        deferredFailure = new SQLiteStateStoreError(
+          "SQLITE_INTEGRITY_FAILED",
+          "SQLite integrity failure occurred during a read transaction",
+          details,
+        );
+      }
+    };
+    try {
+      this.#database.exec("BEGIN");
+      transactionStarted = true;
+      const transactionState = SQLiteStateStore.#validateReadTransactionState(this.#database);
+      if (!transactionState.ok) {
+        throw new SQLiteStateStoreError(
+          transactionState.code,
+          "SQLite state store changed before the read snapshot was established",
+          transactionState.details,
+        );
+      }
+      this.#readTransactionActive = true;
+      viewActive = true;
+      const readView = OBJECT_FREEZE({
+        readRevisionedRecord: (recordType, recordId) => {
+          if (!viewActive || !this.#readTransactionActive) {
+            fail(
+              "READ_TRANSACTION_VIEW_EXPIRED",
+              "read transaction view is no longer active",
+            );
+          }
+          const type = requireNonEmptyString(recordType, "recordType");
+          const id = requireNonEmptyString(recordId, "recordId");
+          try {
+            return this.#read(type, id, true);
+          } catch (error) {
+            // A callback may catch a selected-row corruption error. Latch it
+            // so that swallowing the error cannot turn a dirty snapshot into
+            // a successful COMMIT.
+            latchReadFailure(error);
+            throw error;
+          }
+        },
+      });
+      const result = callback(readView);
+      viewActive = false;
+      if (isThenable(result)) {
+        observeNativePromiseRejectionWithoutUserCode(result);
+        if (deferredFailure !== null) throw deferredFailure;
+        fail("ASYNC_TRANSACTION_DENIED", "read transaction callbacks must be synchronous");
+      }
+      if (deferredFailure !== null) throw deferredFailure;
+      this.#database.exec("COMMIT");
+      transactionStarted = false;
+      return result;
+    } catch (error) {
+      viewActive = false;
+      const failure = deferredFailure ?? error;
+      if (transactionStarted) {
+        try {
+          this.#database.exec("ROLLBACK");
+          transactionStarted = false;
+        } catch (rollbackError) {
+          const details = OBJECT_FREEZE({
+            cause: failure instanceof Error ? failure.name : "unknown",
+            rollbackCause: rollbackError instanceof Error ? rollbackError.name : "unknown",
+          });
+          this.#enterSafeMode("SQLITE_TRANSACTION_OUTCOME_UNCERTAIN", details);
+          throw new SQLiteStateStoreError(
+            "SQLITE_TRANSACTION_OUTCOME_UNCERTAIN",
+            "read transaction failed and rollback could not be confirmed",
+            details,
+          );
+        }
+      }
+      if (
+        failure instanceof SQLiteStateStoreError &&
+        failure.code === "ASYNC_TRANSACTION_DENIED"
+      ) {
+        this.#enterSafeMode(
+          "ASYNC_TRANSACTION_DENIED",
+          OBJECT_FREEZE({ rollback: "confirmed", escapedContinuationDenied: true }),
+        );
+      }
+      if (SQLiteStateStore.#isPersistentStateValidationError(failure)) {
+        this.#enterSafeMode(failure.code, failure.details);
+      }
+      if (
+        failure instanceof SQLiteStateStoreError &&
+        failure.code === "SQLITE_INTEGRITY_FAILED"
+      ) {
+        this.#enterSafeMode(failure.code, failure.details);
+        throw failure;
+      }
+      if (isIntegrityError(failure)) {
+        const details = this.#sqliteFailureDetails(failure);
+        this.#enterSafeMode("SQLITE_INTEGRITY_FAILED", details);
+        throw new SQLiteStateStoreError(
+          "SQLITE_INTEGRITY_FAILED",
+          "SQLite integrity failure occurred during a read transaction",
+          details,
+        );
+      }
+      throw failure;
+    } finally {
+      viewActive = false;
+      this.#readTransactionActive = false;
+    }
+  }
+
   transaction(callback) {
     this.#assertMutable();
     if (typeof callback !== "function") {
@@ -1068,8 +1290,9 @@ export class SQLiteStateStore {
     try {
       this.#database.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
-      const transactionState = SQLiteStateStore.#validateTransactionState(this.#database);
+      const transactionState = this.#validateTransactionStateUnderWriteLock();
       if (!transactionState.ok) {
+        this.#verifiedDataVersion = null;
         throw new SQLiteStateStoreError(
           transactionState.code,
           "SQLite state store changed before the transaction write lock was acquired",
@@ -1162,6 +1385,12 @@ export class SQLiteStateStore {
   }
 
   readRevisionedRecord(recordType, recordId) {
+    if (this.#readTransactionActive) {
+      fail(
+        "READ_TRANSACTION_VIEW_REQUIRED",
+        "records inside a read transaction must be read through its scoped view",
+      );
+    }
     this.#assertReadable();
     const type = requireNonEmptyString(recordType, "recordType");
     const id = requireNonEmptyString(recordId, "recordId");
@@ -1223,6 +1452,12 @@ export class SQLiteStateStore {
   }
 
   checkIntegrity() {
+    if (this.#readTransactionActive) {
+      fail(
+        "READ_TRANSACTION_MUTATION_DENIED",
+        "integrity checks cannot alter store lifecycle during a read transaction",
+      );
+    }
     this.#assertAvailable();
     let result;
     try {
@@ -1230,6 +1465,7 @@ export class SQLiteStateStore {
       if (result.ok) {
         result = SQLiteStateStore.#validateSchemaVersion(this.#database);
         if (result.ok) {
+          const observedDataVersion = SQLiteStateStore.#readDataVersion(this.#database);
           const persistedJson = SQLiteStateStore.#validatePersistedJson(this.#database);
           result = persistedJson.ok
             ? SQLiteStateStore.#runIntegrityCheck(this.#database)
@@ -1238,6 +1474,7 @@ export class SQLiteStateStore {
                 code: persistedJson.code,
                 details: persistedJson.details,
               });
+          if (result.ok) this.#verifiedDataVersion = observedDataVersion;
         }
       }
     } catch (error) {
@@ -1259,6 +1496,12 @@ export class SQLiteStateStore {
   }
 
   close() {
+    if (this.#readTransactionActive) {
+      fail(
+        "READ_TRANSACTION_MUTATION_DENIED",
+        "the store cannot be closed during a read transaction",
+      );
+    }
     if (this.#closed) return;
     try {
       this.#database?.close();
@@ -1266,10 +1509,11 @@ export class SQLiteStateStore {
       this.#database = null;
       this.#closed = true;
       this.#transactionActive = false;
+      this.#readTransactionActive = false;
     }
   }
 
-  #read(recordType, recordId) {
+  #read(recordType, recordId, deferSafeMode = false) {
     let row;
     try {
       row = this.#database
@@ -1286,7 +1530,7 @@ export class SQLiteStateStore {
     } catch (error) {
       if (!isIntegrityError(error)) throw error;
       const details = this.#sqliteFailureDetails(error);
-      this.#enterSafeMode("SQLITE_INTEGRITY_FAILED", details);
+      if (!deferSafeMode) this.#enterSafeMode("SQLITE_INTEGRITY_FAILED", details);
       throw new SQLiteStateStoreError(
         "SQLITE_INTEGRITY_FAILED",
         "SQLite integrity failure occurred while reading a record",
@@ -1307,7 +1551,9 @@ export class SQLiteStateStore {
         revision: row.revisionText,
         revisionType: row.revisionType,
       });
-      this.#enterSafeMode("SQLITE_PERSISTED_REVISION_INVALID", details);
+      if (!deferSafeMode) {
+        this.#enterSafeMode("SQLITE_PERSISTED_REVISION_INVALID", details);
+      }
       throw new SQLiteStateStoreError(
         "SQLITE_PERSISTED_REVISION_INVALID",
         "persisted record revision is outside the canonical safe integer range",
@@ -1323,7 +1569,7 @@ export class SQLiteStateStore {
         recordId: row.recordId,
         revision,
       });
-      this.#enterSafeMode("SQLITE_PERSISTED_JSON_INVALID", details);
+      if (!deferSafeMode) this.#enterSafeMode("SQLITE_PERSISTED_JSON_INVALID", details);
       throw new SQLiteStateStoreError(
         "SQLITE_PERSISTED_JSON_INVALID",
         "persisted record value is not valid JSON",
@@ -1360,6 +1606,7 @@ export class SQLiteStateStore {
     this.#mode = SQLITE_STORE_MODE.SAFE_MODE;
     this.#journalMode = null;
     this.#safeModeReason = OBJECT_FREEZE({ code, details });
+    this.#verifiedDataVersion = null;
     try {
       this.#database?.close();
     } catch {
@@ -1368,6 +1615,7 @@ export class SQLiteStateStore {
       this.#database = null;
       this.#closed = true;
       this.#transactionActive = false;
+      this.#readTransactionActive = false;
     }
   }
 
@@ -1420,21 +1668,51 @@ export class SQLiteStateStore {
   }
 
   #assertMutable() {
+    this.#assertAvailable();
+    if (this.#readTransactionActive) {
+      fail(
+        "READ_TRANSACTION_MUTATION_DENIED",
+        "mutation is not permitted during a read transaction",
+      );
+    }
+    if (this.#readOnly) {
+      fail("STORE_READ_ONLY", "SQLite state store was opened read-only");
+    }
     this.#assertReadable();
+    this.#revalidatePersistedJsonIfChanged(
+      "SQLite integrity failure was detected before mutation",
+    );
+  }
+
+  // Every row this store persisted was canonically encoded by `encodeJson()` and
+  // read back through `#read()`, so it cannot become non-canonical on its own.
+  // Only a write committed by another connection can invalidate rows behind our
+  // back, and SQLite advances `PRAGMA data_version` exactly when that happens.
+  // Re-decoding every row while the counter is unchanged repeats a scan whose
+  // answer cannot have changed, so this reruns the full scan only after the
+  // counter moves. The detection contract is unchanged: an external commit is
+  // still fully re-verified before the next mutation is admitted.
+  #revalidatePersistedJsonIfChanged(integrityMessage) {
+    let observedDataVersion;
     let persistedJson;
     try {
+      observedDataVersion = SQLiteStateStore.#readDataVersion(this.#database);
+      if (
+        observedDataVersion !== null &&
+        this.#verifiedDataVersion !== null &&
+        observedDataVersion === this.#verifiedDataVersion
+      ) {
+        return;
+      }
       persistedJson = SQLiteStateStore.#validatePersistedJson(this.#database);
     } catch (error) {
       if (!isIntegrityError(error)) throw error;
       const details = OBJECT_FREEZE(["sqlite reported corrupt or non-database content"]);
       this.#enterSafeMode("SQLITE_INTEGRITY_FAILED", details);
-      throw new SQLiteStateStoreError(
-        "SQLITE_INTEGRITY_FAILED",
-        "SQLite integrity failure was detected before mutation",
-        { details },
-      );
+      throw new SQLiteStateStoreError("SQLITE_INTEGRITY_FAILED", integrityMessage, { details });
     }
     if (!persistedJson.ok) {
+      this.#verifiedDataVersion = null;
       this.#enterSafeMode(persistedJson.code, persistedJson.details);
       throw new SQLiteStateStoreError(
         persistedJson.code,
@@ -1444,6 +1722,28 @@ export class SQLiteStateStore {
         persistedJson.details,
       );
     }
+    this.#verifiedDataVersion = observedDataVersion;
+  }
+
+  // The write lock is only taken after `#assertMutable()` has already reconciled
+  // this connection against `PRAGMA data_version`, so re-decoding every row here
+  // can only observe a change that arrived between those two points. That window
+  // is still checked, because acquiring the lock cannot hide another connection's
+  // commit from the counter.
+  #validateTransactionStateUnderWriteLock() {
+    const readableState = SQLiteStateStore.#validateReadTransactionState(this.#database);
+    if (!readableState.ok) return readableState;
+    const observedDataVersion = SQLiteStateStore.#readDataVersion(this.#database);
+    if (
+      observedDataVersion !== null &&
+      this.#verifiedDataVersion !== null &&
+      observedDataVersion === this.#verifiedDataVersion
+    ) {
+      return OBJECT_FREEZE({ ok: true, details: OBJECT_FREEZE([]) });
+    }
+    const persistedJson = SQLiteStateStore.#validatePersistedJson(this.#database);
+    if (persistedJson.ok) this.#verifiedDataVersion = observedDataVersion;
+    return persistedJson;
   }
 }
 
@@ -1451,3 +1751,11 @@ const CONSTRUCTOR_TOKEN = Symbol("SQLiteStateStore");
 
 export const openSQLiteStateStore = (databasePath, options = undefined) =>
   SQLiteStateStore.open(databasePath, options);
+
+export const openSQLiteStateStoreReadOnly = (databasePath, options = undefined) =>
+  SQLiteStateStore.openReadOnly(databasePath, options);
+
+export const openSQLiteStateStoreImmutableReadOnly = (
+  databasePath,
+  options = undefined,
+) => SQLiteStateStore.openImmutableReadOnly(databasePath, options);

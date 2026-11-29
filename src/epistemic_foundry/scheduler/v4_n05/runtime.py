@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -132,10 +134,10 @@ def derive_schedule_verdict(
     event_snapshot = _require_events(events)
     snapshot = _snapshot(
         {
-            "proposed": proposed,
+            WireToken.LOWER_PROPOSED.value: proposed,
             "lane_limits": lane_limits,
             "failure_ledger": failure_ledger,
-            "cancelled": cancelled,
+            WireToken.LOWER_CANCELLED.value: cancelled,
             "effect_receipts": effect_receipts,
             "mutation_receipts": mutation_receipts,
         },
@@ -145,11 +147,11 @@ def derive_schedule_verdict(
 
     report = verify_schedule(
         repository_root,
-        proposed=snapshot["proposed"],
+        proposed=snapshot[WireToken.LOWER_PROPOSED.value],
         events=event_snapshot,
         lane_limits=snapshot["lane_limits"],
         failure_ledger=snapshot["failure_ledger"],
-        cancelled=snapshot["cancelled"],
+        cancelled=snapshot[WireToken.LOWER_CANCELLED.value],
         effect_receipts=snapshot["effect_receipts"],
         mutation_receipts=snapshot["mutation_receipts"],
     )

@@ -1,6 +1,6 @@
 ---
 name: foundry
-description: "Route research and evidence-synthesis requests. Use for claim validation; do not use for ordinary editing or casual questions."
+description: "Route Foundry claim validation, literature-based hypothesis tests and evidence synthesis when the request calls for a Foundry workflow."
 metadata:
   architecture-version: "4.0.0"
   status: "ACTIVE"
@@ -10,6 +10,16 @@ metadata:
 ---
 
 # Epistemic Foundry parent router
+
+For plant-science research within this workflow, apply the governing project's research guidance when framing the question, choosing a new comparison and synthesizing the evidence.
+
+The core research use is literature-based hypothesis testing and insight
+discovery. Route paper-based virtual experiments and recursive hypothesis
+revision to `foundry-reason`; use its installed direct research command when a
+working research document is wanted. "Experiment" here normally means comparing
+competing predictions against published observations. Do not require a solver,
+simulation container, canonical promotion, or a new physical experiment for that
+work. Preserve negative evidence, unresolved causal links and uncertainty.
 
 This parent skill routes requests; it does not own state, approval, promotion, or execution authority. Its always-visible surface is limited to name, description, activation policy, bounded trigger phrases, exclusions, and a content hash.
 

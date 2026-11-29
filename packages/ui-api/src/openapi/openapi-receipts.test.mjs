@@ -29,7 +29,7 @@ import {
 } from "./index.mjs";
 
 const TABLE = loadRouteTable();
-const GENERATOR = "artifacts/work_packages/U01/attempts/0001/generate_client.py";
+const GENERATOR = "packages/ui-api/scripts/generate_client.py";
 const GENERATED_DIRECTORY = "web/src/generated/ui-client";
 const GENERATED_FILES = ["index.d.ts", "index.mjs", "route-manifest.json"];
 

@@ -11,6 +11,7 @@ import {
   createEffectCoordinator,
   sealEffectReceipt,
 } from "./effect-coordinator.mjs";
+import { createNoeticLedger } from "../ledger/noetic-ledger.mjs";
 import {
   createEffectFixture,
   createIntentFixture,
@@ -96,6 +97,160 @@ test("effect_reconciliation_test: UNKNOWN blocks retry until an observed reconci
     reconciliation_required: false,
     run_id: intent.run_id,
   });
+});
+
+test("effect_reconciliation_test: inspect shares one D01 snapshot and batches each D03 phase across receipts", (t) => {
+  const fixture = createEffectFixture(t);
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-BATCHED-INSPECT",
+    idempotencyKey: "RUN-E02-0001:batched-inspect:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+  const firstStarted = fixture.coordinator.beginAttempt({
+    attempt_id: "ATTEMPT-E02-BATCHED-INSPECT-1",
+    intent_id: intent.intent_id,
+    started_at: fixedEffectTimestamp(1),
+  });
+  const errorId = "ART-E02-BATCHED-ERROR";
+  putEffectArtifact(fixture.artifactStore, {
+    actionIntentId: intent.intent_id,
+    artifactId: errorId,
+    receiptId: "AR-E02-BATCHED-ERROR",
+    timestamp: fixedEffectTimestamp(2),
+  });
+  const failed = createReceiptFixture({
+    attempt: firstStarted.attempt,
+    externalOperationId: "external-operation-batched-inspect-1",
+    finishedAt: fixedEffectTimestamp(3),
+    intent,
+    receiptId: "EFF-E02-BATCHED-INSPECT-FAILED",
+    errorArtifactIds: [errorId],
+    status: "FAILED",
+  });
+  fixture.coordinator.recordReceipt({
+    attempt_id: firstStarted.attempt.attempt_id,
+    receipt: failed,
+  });
+  const secondStarted = fixture.coordinator.beginAttempt({
+    attempt_id: "ATTEMPT-E02-BATCHED-INSPECT-2",
+    intent_id: intent.intent_id,
+    started_at: fixedEffectTimestamp(4),
+  });
+  const resultId = "ART-E02-BATCHED-RESULT";
+  putEffectArtifact(fixture.artifactStore, {
+    actionIntentId: intent.intent_id,
+    artifactId: resultId,
+    receiptId: "AR-E02-BATCHED-RESULT",
+    timestamp: fixedEffectTimestamp(5),
+  });
+  const receipt = createReceiptFixture({
+    attempt: secondStarted.attempt,
+    externalOperationId: "external-operation-batched-inspect-2",
+    finishedAt: fixedEffectTimestamp(6),
+    intent,
+    receiptId: "EFF-E02-BATCHED-INSPECT-SUCCEEDED",
+    resultArtifactIds: [resultId],
+    status: "SUCCEEDED",
+  });
+  fixture.coordinator.recordReceipt({
+    attempt_id: secondStarted.attempt.attempt_id,
+    receipt,
+  });
+
+  const counters = { artifactBatches: 0, artifactReads: 0, readTransactions: 0 };
+  const artifactStore = {
+    putArtifact: fixture.artifactStore.putArtifact.bind(fixture.artifactStore),
+    readArtifact(artifactId) {
+      counters.artifactReads += 1;
+      return fixture.artifactStore.readArtifact(artifactId);
+    },
+    readArtifacts(artifactIds) {
+      counters.artifactBatches += 1;
+      return fixture.artifactStore.readArtifacts(artifactIds);
+    },
+  };
+  const stateStore = {
+    compareAndSwapRevision: fixture.stateStore.compareAndSwapRevision.bind(fixture.stateStore),
+    createRevisionedRecord: fixture.stateStore.createRevisionedRecord.bind(fixture.stateStore),
+    readRevisionedRecord: fixture.stateStore.readRevisionedRecord.bind(fixture.stateStore),
+    readTransaction(callback) {
+      counters.readTransactions += 1;
+      return fixture.stateStore.readTransaction(callback);
+    },
+    transaction: fixture.stateStore.transaction.bind(fixture.stateStore),
+  };
+  const ledger = createNoeticLedger({ artifactStore, stateStore });
+  const observer = createEffectCoordinator({ artifactStore, ledger, stateStore });
+
+  const outcome = observer.inspect(intent.intent_id);
+  assert.equal(outcome.status, "SUCCEEDED");
+  assert.equal(counters.readTransactions, 1);
+  assert.equal(counters.artifactReads, 1);
+  assert.equal(counters.artifactBatches, 3);
+});
+
+test("effect_reconciliation_test: receipt batch errors map to the failing artifact", (t) => {
+  const fixture = createEffectFixture(t);
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-BATCH-ERROR",
+    idempotencyKey: "RUN-E02-0001:batch-error:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+  const started = fixture.coordinator.beginAttempt({
+    attempt_id: "ATTEMPT-E02-BATCH-ERROR",
+    intent_id: intent.intent_id,
+    started_at: fixedEffectTimestamp(4),
+  });
+  const resultIds = ["ART-E02-BATCH-ERROR-1", "ART-E02-BATCH-ERROR-2"];
+  for (let index = 0; index < resultIds.length; index += 1) {
+    putEffectArtifact(fixture.artifactStore, {
+      actionIntentId: intent.intent_id,
+      artifactId: resultIds[index],
+      receiptId: `AR-E02-BATCH-ERROR-${index + 1}`,
+      timestamp: fixedEffectTimestamp(5 + index),
+    });
+  }
+  const receipt = createReceiptFixture({
+    attempt: started.attempt,
+    externalOperationId: "external-operation-batch-error",
+    finishedAt: fixedEffectTimestamp(7),
+    intent,
+    receiptId: "EFF-E02-BATCH-ERROR",
+    resultArtifactIds: resultIds,
+    status: "SUCCEEDED",
+  });
+  fixture.coordinator.recordReceipt({
+    attempt_id: started.attempt.attempt_id,
+    receipt,
+  });
+
+  const artifactStore = {
+    putArtifact: fixture.artifactStore.putArtifact.bind(fixture.artifactStore),
+    readArtifact: fixture.artifactStore.readArtifact.bind(fixture.artifactStore),
+    readArtifacts() {
+      const error = new Error("synthetic receipt artifact failure");
+      error.code = "SYNTHETIC_RECEIPT_BATCH_FAILURE";
+      error.details = { requestIndex: 1 };
+      throw error;
+    },
+  };
+  const ledger = createNoeticLedger({ artifactStore, stateStore: fixture.stateStore });
+  const observer = createEffectCoordinator({
+    artifactStore,
+    ledger,
+    stateStore: fixture.stateStore,
+  });
+
+  assert.throws(
+    () => observer.inspect(intent.intent_id),
+    (error) =>
+      error instanceof EffectCoordinatorError &&
+      error.code === "EFFECT_ARTIFACT_RESOLUTION_FAILED" &&
+      error.details?.artifactId === resultIds[1] &&
+      error.details?.receiptId === receipt.receipt_id &&
+      error.details?.causeCode === "SYNTHETIC_RECEIPT_BATCH_FAILURE" &&
+      error.details?.requestIndex === 1,
+  );
 });
 
 test("effect_reconciliation_test: crash before receipt is unresolved, not narrated failure or success", (t) => {
@@ -233,6 +388,8 @@ test("effect_reconciliation_test: a durable receipt missing its ledger event is 
       return fixture.ledger.append(input);
     },
     readEvents: fixture.ledger.readEvents.bind(fixture.ledger),
+    readEventsFrom: fixture.ledger.readEventsFrom.bind(fixture.ledger),
+    verifyEventPayloads: fixture.ledger.verifyEventPayloads.bind(fixture.ledger),
     verifyRun: fixture.ledger.verifyRun.bind(fixture.ledger),
   };
   const interruptedCoordinator = createEffectCoordinator({
@@ -370,6 +527,8 @@ test("effect_reconciliation_test: an attempt event crash blocks receipt creation
       return fixture.ledger.append(input);
     },
     readEvents: fixture.ledger.readEvents.bind(fixture.ledger),
+    readEventsFrom: fixture.ledger.readEventsFrom.bind(fixture.ledger),
+    verifyEventPayloads: fixture.ledger.verifyEventPayloads.bind(fixture.ledger),
     verifyRun: fixture.ledger.verifyRun.bind(fixture.ledger),
   };
   const interrupted = createEffectCoordinator({
@@ -468,12 +627,15 @@ test("effect_reconciliation_test: crash after ledger append requires durable con
       return result;
     },
     readEvents: fixture.ledger.readEvents.bind(fixture.ledger),
+    readEventsFrom: fixture.ledger.readEventsFrom.bind(fixture.ledger),
+    verifyEventPayloads: fixture.ledger.verifyEventPayloads.bind(fixture.ledger),
     verifyRun: fixture.ledger.verifyRun.bind(fixture.ledger),
   };
   const stateStore = {
     compareAndSwapRevision: fixture.stateStore.compareAndSwapRevision.bind(fixture.stateStore),
     createRevisionedRecord: fixture.stateStore.createRevisionedRecord.bind(fixture.stateStore),
     readRevisionedRecord: fixture.stateStore.readRevisionedRecord.bind(fixture.stateStore),
+    readTransaction: fixture.stateStore.readTransaction.bind(fixture.stateStore),
     transaction(callback) {
       if (failConfirmation) {
         failConfirmation = false;
@@ -558,4 +720,187 @@ print("2 canonical E02 documents validated")
     `schema validation failed\nstdout: ${actual.stdout}\nstderr: ${actual.stderr}`,
   );
   assert.equal(actual.stdout.trim(), "2 canonical E02 documents validated");
+});
+
+test("effect_reconciliation_test: one inspection validates the artifact tree once", (t) => {
+  const fixture = createEffectFixture(t, "ef-e02-one-view-");
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-ONE-VIEW",
+    idempotencyKey: "RUN-E02-0001:one-view:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+  const started = fixture.coordinator.beginAttempt({
+    attempt_id: "ATTEMPT-E02-ONE-VIEW",
+    intent_id: intent.intent_id,
+    started_at: fixedEffectTimestamp(1),
+  });
+  const resultId = "ART-E02-ONE-VIEW-RESULT";
+  putEffectArtifact(fixture.artifactStore, {
+    actionIntentId: intent.intent_id,
+    artifactId: resultId,
+    receiptId: "AR-E02-ONE-VIEW-RESULT",
+    timestamp: fixedEffectTimestamp(2),
+  });
+  fixture.coordinator.recordReceipt({
+    attempt_id: started.attempt.attempt_id,
+    receipt: createReceiptFixture({
+      attempt: started.attempt,
+      externalOperationId: "external-operation-one-view",
+      finishedAt: fixedEffectTimestamp(3),
+      intent,
+      receiptId: "EFF-E02-ONE-VIEW",
+      resultArtifactIds: [resultId],
+      status: "SUCCEEDED",
+    }),
+  });
+
+  // D03 revalidates its whole tree once per read API used outside a snapshot.
+  // One inspection reads arguments, receipt artifacts, ledger payloads and
+  // publication payloads, so without a shared view it pays that cost four
+  // times over. Count the scopes the coordinator opens rather than guessing.
+  let scopes = 0;
+  let treeReadsInsideScope = 0;
+  let treeReadsOutsideScope = 0;
+  let open = false;
+  const countTreeRead = () => {
+    if (open) treeReadsInsideScope += 1;
+    else treeReadsOutsideScope += 1;
+  };
+  const artifactStore = {
+    putArtifact: fixture.artifactStore.putArtifact.bind(fixture.artifactStore),
+    readArtifact(artifactId) {
+      countTreeRead();
+      return fixture.artifactStore.readArtifact(artifactId);
+    },
+    readArtifacts(artifactIds) {
+      countTreeRead();
+      return fixture.artifactStore.readArtifacts(artifactIds);
+    },
+    readSnapshot(callback) {
+      scopes += 1;
+      assert.equal(open, false, "the coordinator must not nest read snapshots");
+      open = true;
+      try {
+        return fixture.artifactStore.readSnapshot(callback);
+      } finally {
+        open = false;
+      }
+    },
+  };
+  const ledger = createNoeticLedger({ artifactStore, stateStore: fixture.stateStore });
+  const observer = createEffectCoordinator({
+    artifactStore,
+    ledger,
+    stateStore: fixture.stateStore,
+  });
+
+  const outcome = observer.inspect(intent.intent_id);
+  assert.equal(outcome.status, "SUCCEEDED");
+  assert.equal(scopes, 1);
+  assert.equal(treeReadsOutsideScope, 0);
+  assert.equal(treeReadsInsideScope, 4);
+
+  // The scope must close before the inspection returns, so a caller may
+  // inspect again and observe a freshly validated store instead of a reused
+  // verdict. A leaked scope would make the second call fail closed.
+  assert.equal(observer.inspect(intent.intent_id).status, "SUCCEEDED");
+  assert.equal(scopes, 2);
+});
+
+test("effect_reconciliation_test: inspection still works without the snapshot capability", (t) => {
+  const fixture = createEffectFixture(t, "ef-e02-no-view-");
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-NO-VIEW",
+    idempotencyKey: "RUN-E02-0001:no-view:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+  const started = fixture.coordinator.beginAttempt({
+    attempt_id: "ATTEMPT-E02-NO-VIEW",
+    intent_id: intent.intent_id,
+    started_at: fixedEffectTimestamp(4),
+  });
+  fixture.coordinator.recordReceipt({
+    attempt_id: started.attempt.attempt_id,
+    receipt: createReceiptFixture({
+      attempt: started.attempt,
+      externalOperationId: "external-operation-no-view",
+      finishedAt: fixedEffectTimestamp(5),
+      intent,
+      receiptId: "EFF-E02-NO-VIEW",
+      observedStateHash: digestBytes(Buffer.from("no-view-observed-state", "utf8")),
+      status: "SUCCEEDED",
+    }),
+  });
+
+  // A store port without readSnapshot keeps the previous per-read behaviour
+  // instead of failing: the grouping is an optimisation, not a new contract.
+  const artifactStore = {
+    putArtifact: fixture.artifactStore.putArtifact.bind(fixture.artifactStore),
+    readArtifact: fixture.artifactStore.readArtifact.bind(fixture.artifactStore),
+    readArtifacts: fixture.artifactStore.readArtifacts.bind(fixture.artifactStore),
+  };
+  const ledger = createNoeticLedger({ artifactStore, stateStore: fixture.stateStore });
+  const observer = createEffectCoordinator({
+    artifactStore,
+    ledger,
+    stateStore: fixture.stateStore,
+  });
+  assert.equal(observer.inspect(intent.intent_id).status, "SUCCEEDED");
+});
+
+test("effect_reconciliation_test: a corrupt artifact still fails closed inside the shared view", (t) => {
+  const fixture = createEffectFixture(t, "ef-e02-view-fault-");
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-VIEW-FAULT",
+    idempotencyKey: "RUN-E02-0001:view-fault:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+
+  // Grouping the reads must not convert a resolution fault into a snapshot
+  // fault: the coordinator's typed cause stays authoritative.
+  const artifactStore = {
+    putArtifact: fixture.artifactStore.putArtifact.bind(fixture.artifactStore),
+    readArtifact() {
+      throw new Error("artifact bytes are unavailable");
+    },
+    readArtifacts: fixture.artifactStore.readArtifacts.bind(fixture.artifactStore),
+    readSnapshot: fixture.artifactStore.readSnapshot.bind(fixture.artifactStore),
+  };
+  const ledger = createNoeticLedger({ artifactStore, stateStore: fixture.stateStore });
+  const observer = createEffectCoordinator({
+    artifactStore,
+    ledger,
+    stateStore: fixture.stateStore,
+  });
+  assert.throws(
+    () => observer.inspect(intent.intent_id),
+    expectCode("ACTION_ARGUMENTS_RESOLUTION_FAILED"),
+  );
+});
+
+test("effect_reconciliation_test: inspecting inside a caller's read scope is refused, not silently stale", (t) => {
+  const fixture = createEffectFixture(t, "ef-e02-nested-view-");
+  const intent = createIntentFixture(fixture.artifactStore, {
+    intentId: "INTENT-E02-NESTED-VIEW",
+    idempotencyKey: "RUN-E02-0001:nested-view:1",
+  });
+  fixture.coordinator.registerIntent(intent);
+
+  // The coordinator, the checkpoint port and the runtime's read scope all
+  // share one underlying store, so a caller that already opened a scope would
+  // otherwise make this inspection answer from a tree validated before the
+  // inspection began. Refuse it as the caller's scope conflict instead.
+  assert.throws(
+    () =>
+      fixture.artifactStore.readSnapshot(() =>
+        fixture.coordinator.inspect(intent.intent_id),
+      ),
+    expectCode("EFFECT_INSPECTION_READ_SCOPE_CONFLICT"),
+  );
+
+  // The refusal must not leave the store scoped: the next inspection works.
+  assert.equal(
+    fixture.coordinator.inspect(intent.intent_id).status,
+    "NOT_STARTED",
+  );
 });

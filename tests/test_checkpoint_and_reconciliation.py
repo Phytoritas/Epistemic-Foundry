@@ -6,6 +6,9 @@ import inspect
 
 import pytest
 
+from epistemic_foundry.domain.evolution_hashing import (
+    EvolutionCanonicalizationError,
+)
 from epistemic_foundry.evolution_chamber.checkpoint import (
     CHECKPOINT_COMPONENTS,
     CheckpointIncomplete,
@@ -74,6 +77,22 @@ def test_i61_missing_components_are_reportable() -> None:
 def test_i61_evaluator_hash_is_bound_into_the_resume_point() -> None:
     """Resuming under a different evaluator would silently change the judge."""
     assert _checkpoint()["evaluator_bundle_hash"] == HASH
+
+
+def test_i61_checkpoint_refuses_a_node_unsafe_generation_number() -> None:
+    with pytest.raises(EvolutionCanonicalizationError):
+        _checkpoint(generation=2**53)
+
+
+def test_i61_external_backend_state_id_and_hash_are_atomic() -> None:
+    checkpoint = _checkpoint(
+        external_backend_state_artifact_id="IRR-1",
+        external_backend_state_hash=HASH,
+    )
+    assert checkpoint["external_backend_state_artifact_id"] == "IRR-1"
+    assert checkpoint["external_backend_state_hash"] == HASH
+    with pytest.raises(CheckpointIncomplete):
+        _checkpoint(external_backend_state_artifact_id="IRR-1")
 
 
 # -- EF4-I62 stop certificate preserves partial work ---------------------

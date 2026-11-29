@@ -1,50 +1,24 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
+from tests.component_retrieval_loader import load_retrieval_contracts
 
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "retrieval" / "o02" / "backend-responses.json"
-CONTRACTS_PATH = ROOT / "python" / "epistemic_foundry" / "retrieval" / "lanes" / "contracts.py"
 
 
-def load_contracts():
-    name = "ef_o02_guard_contracts"
-    spec = importlib.util.spec_from_file_location(name, CONTRACTS_PATH)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-CONTRACTS = load_contracts()
+CONTRACTS, PLANNING = load_retrieval_contracts()
 DATA = json.loads(FIXTURE.read_text(encoding="utf-8"))
-
-
-def load_planning():
-    """The O01 planning contracts the backend request is now bound to."""
-    name = "ef_o02_guard_planning"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = ROOT / "python" / "epistemic_foundry" / "retrieval" / "planning" / "contracts.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def fixture_query_plan():
     """Compile the QueryPlan the fixture request is a lane projection of."""
-    planning = load_planning()
+    planning = PLANNING
     request = DATA["request"]
     forward = [
         query

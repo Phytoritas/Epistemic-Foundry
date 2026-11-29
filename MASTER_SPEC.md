@@ -294,6 +294,11 @@ Claim, mechanism, prediction, falsifier, scope, experiment, evidence and externa
 
 Absent, empty, failed or incomplete novelty assessment yields UNASSESSED, PARTIAL or FAILED and never NOVEL by default.
 
+`NoveltyAssessment.novelty_status` retains `NOT_ASSESSED` for absence or an
+incomplete search. Installed evolution observations and `NoveltyVector` may
+use their own `UNASSESSED` token. Consumers preserve the token owned by each
+schema; neither token may be translated into a novelty success.
+
 ### EF4-I48 — Quality-diversity archive
 
 The archive preserves epistemic niches and trade-offs rather than only a global top score.
@@ -620,6 +625,117 @@ A(c)=g(\mathrm{EIG}, U, C_{debt}, R_{debt}, H_{survival},
 
 where no fixed global weighted sum is mandated. The `ParentSelectionReceipt` records the eligible set, components, random seed and selected parents.
 
+### 18.1 Native recursive research improvement
+
+The native search loop must return the selected candidate's **public evaluation
+and attributed criticism** to the next mutation, not merely repeat generation
+with its prose. The executable path is:
+
+```text
+parent + public evidence + prior public outcomes / conceptual challenges
+→ targeted mutation of mechanism, scope, prediction, falsifier or experiment
+→ candidate evaluation and cross-examination
+→ population / public fitness / negative experience
+→ next parent and candidate-bound feedback
+```
+
+The T05 coordinator derives this bounded prompt context from its existing
+population, evaluations, public fitness vectors and challenge history. It names
+the selected parent and distinguishes its own results from ancestor and
+descendant experience. Criticism of an earlier candidate is not automatically a
+refutation of a descendant. Context truncation reports omitted attempts and
+challenges; it does not delete the underlying history. Additional feedback
+targets 16 KiB by dropping lower-priority optional items. Required parent
+identity and evaluation state remain intact, with an explicit over-budget flag
+if that core alone exceeds the target. A missing evaluation record remains
+distinct from a recorded `UNASSESSED` result.
+
+Within one Pareto rank, native parent selection prefers fewer recorded prior
+selections, then the conservative information-gain bound and uncertainty. Each
+distinct parent-selection receipt counts once, including attempts that produced
+no children. The existing `lineage_saturation` component reports
+`selection_count / (1 + selection_count)` as a bounded reuse diagnostic,
+not scientific novelty. The selection receipt names this ordering explicitly.
+
+Only public search diagnostics enter mutation. Missing fitness remains unknown,
+and an unexecuted conceptual objection remains a critique. Draft exploration can
+improve testability while scientific components are unresolved; it cannot claim
+empirical confirmation. Hidden/OOD and independent replication remain outside
+mutation feedback. Partial-council resume reuses its frozen proposal prompts.
+
+### 18.2 Literature-based virtual experiments
+
+For paper-based research, an experiment means a retrospective comparison of
+frozen focal and competing predictions with observations reported in papers.
+It does not require generating executable simulation code or collecting new
+data. The research loop is: propose → compare against paper observations →
+preserve contradictions and untested links → revise → re-examine the revision.
+
+The native council records up to four private `literature_tests` and two
+evidence-linked insights per examination. The driver binds each test to the
+opposite lane's frozen prediction and candidate, resolves cited observations
+from the supplied evidence, and records whether the rival was frozen or newly
+proposed. Both expectations receive a result on the same reported contrast.
+Shared outcomes do not distinguish mechanisms. Incomparable or unknown contexts
+remain `NOT_TESTED`; partial correspondence cannot validate the whole claim.
+Species, compartment, intervention, measurement and time scale remain explicit.
+
+These model-assessed diagnostics are projected into existing evaluations and
+bounded feedback for both the next proposal and its examination. They never
+become raw fitness, empirical replication, canonical admission or novelty.
+Hypotheses may remain canonical `DRAFT / UNASSESSED` while useful literature
+comparisons are completed. Reusing evidence does not increase its independence;
+unknown study dependencies remain unknown. Scope narrowing is an identified
+revision, not evidence gained for the original question.
+
+The installed `scripts/literature-research.py` offers direct source-excerpt
+research using the same native council and feedback. Its resumable JSON and
+Markdown are research working documents, separate from canonical promotion.
+The caller supplies the question, exact source excerpts and model routes;
+current source spans are checked before model calls. No dummy evaluator,
+holdout, execution qualification or missing canonical component is fabricated.
+
+Changing evidence starts a new research branch rather than mutating a partial
+council's frozen inputs. The caller explicitly selects one candidate from a
+completed source round. The new working document retains that parent and its
+attributed historical feedback in `configuration.continuation`, records added,
+changed and removed evidence IDs, and starts after the parent's generation.
+Only the new rounds and their evaluations belong to the new evidence snapshot.
+Prior feedback remains an interpretation of the prior snapshot; only current
+source cards are citable. Source runs and unselected lineages remain preserved.
+Same-input `--resume` retains its original configuration and saved prompts.
+Source-grounded corrections of prior model interpretations may be supplied as
+the existing continuation reason, including through a UTF-8 reason file. Such
+commentary is distinct from current source cards and does not adjudicate itself.
+It is visible to the researcher and reaches both proposal and cross-examination.
+A caller can revisit the local paper behind a current claim with
+`scripts/literature-source-context.py`. It searches complete paragraphs and
+returns exact source spans in the existing input locator format. These are
+reading material, not automatically accepted claims. The researcher interprets
+the passage and adds justified observations to a new input before branching;
+the saved run and original papers remain unchanged. Missing excerpt coverage
+must not be reported as absence from the original paper without rereading it.
+Literature examinations may emit up to three `source_context_requests`, each
+with a current claim ID, literal query and purpose. Old examinations without
+these requests remain readable. Requests are proposed reading actions, not
+observations, comparison outcomes or scientific assessments.
+`scripts/literature-reread.py` connects the peer requests for an explicitly
+selected parent to local paragraph retrieval, bounded model interpretation and
+the existing new-branch council. Preparation is stored in the working document's
+`source_context`; the original parent and sources remain unchanged. Code copies
+the selected exact passages into the existing source-card format and checks all
+branch source spans. The interpreted additions, continuation change list and
+READY phase become durable together before the new council starts. Saved
+successful reader responses are reused on resume without rereading the parent
+run. No added information, literal no-match and capacity limits stop before
+council execution as `NO_NEW_EVIDENCE`, with a distinct reason; source or model
+failures remain partial work. A local excerpt search cannot establish absence
+from the whole paper. Parent selection, full-paper acquisition and an overall
+adaptive stopping policy are not supplied by this one-batch rereading path.
+An OS lock prevents concurrent CLI writers to the same result; closing the
+process releases the lock. JSON is authoritative and Markdown is a derived
+report, each written by atomic replacement.
+
 ## 19. Model and operator routing
 
 Immediate proxy reward may improve throughput. Scientific routing reward is delayed until hidden/OOD or replication results. Safety violations, leakage, unreconciled workers and invalid candidates are explicit negative outcomes. Different providers are not assumed statistically independent.
@@ -650,6 +766,50 @@ A sealed bundle includes evaluator code, metrics, environment, policy, public fi
 mutable_during_run = false
 candidate_access_to_hidden = none
 ```
+
+### 21.1 Installed materialization, hash domains and holdout access
+
+- A D03 `content_hash` is always `sha256` over the exact stored bytes. An
+  evaluator bundle's `bundle_hash` and a holdout manifest's `manifest_hash`
+  are separate canonical-JSON self-hashes calculated without their respective
+  hash fields. An installed run verifies the outer D03 byte hash, parses and
+  validates the artifact, recomputes the inner self-hash, and verifies the
+  logical identifier. It must not require or assume that an outer byte hash is
+  equal to an inner semantic self-hash.
+- D03 may store the evaluator bundle and the holdout manifest. Hidden, OOD and
+  adversarial partition bytes are not ordinary D03 artifacts; the manifest
+  contains only opaque handles and their declared content hashes. Q05 resolves
+  those handles only inside the verifier boundary.
+- `HoldoutManifest.content_hashes` is the unordered exact set of concealed
+  blob hashes resolved by the union of the hidden, OOD and adversarial handle
+  arrays. Each handle resolves exactly one distinct blob, so the set
+  cardinality equals the number of unique handles; public partition references
+  are excluded. No array position binds a handle to a hash. Q05 requires an
+  exact handle echo, verifies each resolved byte hash, and requires the union
+  of observed hashes to equal the declared set with no duplicate, missing or
+  extra blob.
+- `HoldoutManifest.acl_policy_hash` is the canonical-JSON hash of exactly
+  `policy_type = epistemic-foundry.holdout-read-policy/v1`, the sorted unique
+  `holdout_read_principal_ids`, and the sorted exact denied roles
+  `candidate_generator`, `challenge_evolver`, `evolution_proposer`,
+  `experiment_evolver`, `hypothesis_mutator`, `prompt_genome_auditor`, and
+  `search_backend`. The firewall recomputes this preimage from its effective
+  access list and denies construction on mismatch; a caller-provided list can
+  never override the sealed policy. `build_holdout_manifest` derives this hash
+  from the effective principal list and does not accept an opaque precomputed
+  ACL digest.
+- The installed local verifier principal is
+  `AG-PLUGIN-ALPHA-LOCAL-VERIFIER`, with principal type and identity class
+  `agent`. Only that principal receives `holdout:read`. The installed service,
+  candidate worker, model, prompt, hook, provider adapter and search backend
+  never receive hidden-partition bytes or `holdout:read`.
+- Q05's `evaluation/v4_q05/holdout_resolver.py` owns the provider-neutral
+  opaque-handle resolver as a private dependency of one atomic verifier
+  operation. That operation checks the authenticated verifier principal,
+  sealed ACL hash, logical identity, handle binding and declared content hash,
+  resolves bytes, and consumes them in the verifier without returning either
+  bytes or reusable admission authority. Resolver authority is never passed to
+  candidate, model, prompt, hook, provider-adapter or search-backend code.
 
 ## 22. Qualification
 
@@ -1155,8 +1315,8 @@ Every fan-in validates expected count and identity. Every cycle has a LoopContra
   Dependencies: `T01, T02, J02` · Risk: `high` · Review: `required`
 - **T04 — T-phase sandbox and external tool adapter gate**  
   Dependencies: `T02, T03` · Risk: `high` · Review: `required`
-- **T05 — Evolution CLI/MCP tools, sandbox executors and Shinka backend adapter**  
-  Dependencies: `T04, S05, G05` · Risk: `high` · Review: `required`
+- **T05 — Evolution CLI/MCP tools, provider-neutral run coordinator and Shinka backend adapter**
+  Dependencies: `T04, S05, G05, E05, Q05` · Risk: `high` · Review: `required`
 - **T06 — External-backend qualification and fallback integration gate**  
   Dependencies: `T05` · Risk: `critical` · Review: `required`
 
@@ -1188,6 +1348,117 @@ Every fan-in validates expected count and identity. Every cycle has a LoopContra
   profile to the composed twenty-four-tool profile only after X01 binds both
   new mutation runtimes; until then, unbound tools remain explicit
   `UNAVAILABLE` results.
+
+### Local installed service authority
+
+- `LOCAL_INSTALLED_SERVICE_PROFILE_V1` is the only built-in caller authority
+  for installed PLUGIN_ALPHA CLI and MCP writes. PLUGIN_ALPHA is a single-user
+  local profile: processes under the launching OS account are inside this
+  profile's trust boundary, and multi-user attribution or isolation is not
+  claimed.
+- Its byte-stable caller principal is
+  `SVC-PLUGIN-ALPHA-LOCAL-STDIO` with principal type `service`. The normalized
+  T02 caller authentication carries both fields, and caller-owned actor ID and
+  type must match them. E03, worker, classifier, and human-authority identities
+  remain separate. The service principal never satisfies a human or consent
+  requirement.
+- The exact installed Windows CLI and MCP entrypoints bind each process to the
+  internal workspace identity `paper-curation` and the G03-resolved root
+  `C:\dev\insight\paper-curation`, independent of the launching current
+  directory. `workspace_id` is not part of the installed public tool input;
+  the server injects it and re-resolves the pinned root before every read or
+  effect. The internal label is not a credential or grant, request fields
+  cannot rebind it, and source/library embeddings must inject their own
+  explicit workspace dependency and caller authority.
+- The profile grants the two evolution capabilities, all four `mcp.plan.*`
+  capabilities, and the capability named by every canonical T02 descriptor:
+  `mcp.write.corpus`, `mcp.write.classification`, `mcp.write.memory`,
+  `mcp.write.parliament`, `mcp.write.passport`, `mcp.write.promotion`,
+  `mcp.write.search`, `mcp.write.session`, `mcp.write.skill`, and
+  `mcp.write.validation`. These are Kernel-owned grants and are never derived
+  from requested arguments. Human- and consent-required routes still require
+  separately stored resolving approval artifacts; the service principal
+  never satisfies those roles. `evolution.run.qualify` remains bound solely to
+  installed `evolve setup`, `evolution.run.execute` remains bound solely to
+  installed `evolve run`, and the outer service principal never receives
+  `holdout:read`; Kernel composes the separate verifier principal only inside
+  an admitted run.
+- The E03 profile export, the installed CLI and MCP authentication consumers,
+  and the T02 authentication normalizer change atomically. Consumers select
+  capabilities by exact name rather than array position, and the normalizer
+  admits both evolution capabilities without treating either as an MCP route
+  grant. Any partial update leaves installed authority absent.
+- X01 may construct this profile only for a realpath-exact installed
+  `<PLUGIN_ROOT>/dist/cli.mjs` or `<PLUGIN_ROOT>/dist/mcp-server.mjs` after the
+  existing closed-payload observation succeeds. Construction also requires an
+  exact match to the runtime catalog-set metadata and its backed
+  route-to-capability mappings; the constitution does not duplicate their
+  version or count literals. The installed CLI separately binds only `evolve
+  setup` to `evolution.run.qualify` and `evolve run` to
+  `evolution.run.execute`. Any profile or catalog mismatch leaves caller
+  authority absent.
+  Source or library embedding must inject an explicit authority or remain
+  `UNAUTHENTICATED`.
+- Authority exists only for that process or stdio-channel instance. Restart
+  creates a new instance with the same stable principal; effect replay remains
+  governed by E02/F04 idempotency and reconciliation. Workspace denial is not
+  collapsed into runtime unavailability, and status reports authority active
+  only after every construction check succeeds.
+
+### Installed lifecycle authority
+
+- The Codex host owns process quiescence and fencing for the installed CLI,
+  MCP, hook and their tracked child workers; owner-only snapshot storage;
+  complete package and `PLUGIN_DATA` snapshots; and atomic package-tree
+  activation guarded by the expected previous root. It must not stop or mutate
+  unrelated Codex processes, workspaces or plugin installations.
+- A complete lifecycle snapshot preserves every path and byte plus every
+  metadata class the host reports as applicable to the package and
+  `PLUGIN_DATA` roots. The existing snapshot capability reports the applicable,
+  captured and unrepresented metadata-class sets in its resolving receipt.
+  The adapter requires the captured set to equal the applicable set and the
+  unrepresented set to be empty; inability to enumerate applicability or any
+  missing class makes upgrade `UNSUPPORTED` rather than partial.
+- Foundry owns the provider-neutral migration plan, migration apply/rollback,
+  health, integrity, replay and reconciliation semantics. The host supplies
+  filesystem and process capabilities; it does not reinterpret a migration or
+  mint Foundry success.
+- Any package byte change requires explicit human trust approval bound to the
+  previous and proposed package hashes. Trust is never inferred from a prior
+  version, successful build, signature presence, migration result or health
+  result.
+- The management launcher that performs rollback remains outside the package
+  tree being replaced. On activation, migration or health failure it restores
+  the exact prior package and `PLUGIN_DATA` snapshot, then executes the prior
+  installed version and requires its health, replay and integrity results. A
+  missing verification port, missing host capability or unproven restored
+  execution is `ROLLBACK_FAILED`, never rollback success.
+
+### Installed evolution acceptance authority
+
+- E05 may qualify an evolution run and compose its Kernel promotion effect;
+  T05 may execute the provider-neutral run coordinator. Neither package, nor
+  the candidate, generator, search backend, evaluator or verifier, may accept,
+  release or promote that run. Z04 binds independent integration review to the
+  exact source and payload hashes. Only an explicit human, or a policy-pinned service principal
+  whose identity is separate from every run, candidate, generator, backend,
+  evaluator and verifier principal, may transition the reviewed result to an
+  accepted release state. The eligible release principal and policy hash are
+  fixed before the run and cannot be supplied by that run; the acceptance
+  decision itself occurs only after the run result and independent review
+  exist. This is software-release acceptance only and never promotes a Claim,
+  Passport or scientific conclusion. It also never substitutes for the
+  explicit human trust approval required before installing changed package
+  bytes.
+- Z04 alone owns the repository bundle release state already represented by
+  `manifests/acceptance_matrix.yaml:status_of_this_bundle`. After every
+  PLUGIN_ALPHA gate resolves for the same source and payload hashes, independent
+  integration review succeeds, and the eligible release actor explicitly
+  accepts, Z04 may change that existing state from `SPEC_BUNDLE` to
+  `PLUGIN_ALPHA` in the release commit. T02 Claim promotion, F04 session
+  transition and A05 scientific promotion are different domains and are never
+  reused for this software-release transition. No runtime port may self-accept
+  or write the bundle release state.
 
 ## U — Foundry Console and API
 
@@ -1237,7 +1508,7 @@ Every fan-in validates expected count and identity. Every cycle has a LoopContra
 ## X — Cross-provider adapters
 
 - **X01 — Codex plugin, hooks and subagent adapter**  
-  Dependencies: `G04, N04, T04, W04` · Risk: `high` · Review: `required`
+  Dependencies: `G04, N04, T04, T05, W04` · Risk: `high` · Review: `required`
 - **X02 — Claude Code skills, agents and worktree adapter**  
   Dependencies: `X01` · Risk: `high` · Review: `required`
 - **X03 — Model routing and fallback policy**  
@@ -1271,7 +1542,7 @@ Every fan-in validates expected count and identity. Every cycle has a LoopContra
 - **Z02 — SBOM, signing, provenance and deterministic bundle**  
   Dependencies: `Z01` · Risk: `medium` · Review: `required`
 - **Z03 — Upgrade, downgrade, migration and rollback matrix**  
-  Dependencies: `Z01` · Risk: `medium` · Review: `required`
+  Dependencies: `Z01, X01` · Risk: `medium` · Review: `required`
 - **Z04 — Final independent release gate and architecture freeze**  
   Dependencies: `Z02, Z03` · Risk: `critical` · Review: `required`
 - **Z05 — Zero-trust v4 release, 288-lens audit, migration and signing provenance**  
@@ -1287,7 +1558,7 @@ Total: **156 work packages**, dependency-checked in `manifests/development_manif
 
 ## 39. Canonical schemas
 
-Total: **127 Draft 2020-12 strict schemas** and **127 matching examples**.
+Total: **128 Draft 2020-12 strict schemas** and **128 matching examples**.
 
 - **A:** `action-intent.schema.json`, `adjudication.schema.json`, `approval-record.schema.json`, `archive-rebalance-plan.schema.json`, `argument-graph.schema.json`, `artifact-manifest.schema.json`, `artifact-receipt.schema.json`, `attestation.schema.json`
 - **B:** `backend-adapter-qualification.schema.json`, `bias-risk-register.schema.json`, `budget-envelope.schema.json`
@@ -1302,7 +1573,7 @@ Total: **127 Draft 2020-12 strict schemas** and **127 matching examples**.
 - **M:** `measurement-compatibility-report.schema.json`, `mechanism-graph.schema.json`, `memory-policy.schema.json`, `memory-retrieval-receipt.schema.json`, `minority-report.schema.json`, `model-routing-receipt.schema.json`, `multiple-testing-adjustment.schema.json`, `mutation-operator-spec.schema.json`, `mutation-receipt.schema.json`
 - **N:** `node-contract.schema.json`, `node-invocation.schema.json`, `novelty-assessment.schema.json`, `novelty-vector.schema.json`
 - **O:** `operator-bandit-state.schema.json`
-- **P:** `parent-selection-receipt.schema.json`, `pareto-front-snapshot.schema.json`, `phase-artifact-set.schema.json`, `plugin-capability-manifest.schema.json`, `plugin-health-report.schema.json`, `plugin-install-state.schema.json`, `plugin-policy-pack.schema.json`, `plugin-release-provenance.schema.json`, `policy-bundle.schema.json`, `prediction-gene.schema.json`, `promotion-decision.schema.json`, `prompt-genome.schema.json`, `prompt-mutation-proposal.schema.json`
+- **P:** `parent-selection-receipt.schema.json`, `pareto-front-snapshot.schema.json`, `phase-artifact-set.schema.json`, `plugin-capability-manifest.schema.json`, `plugin-health-report.schema.json`, `plugin-install-state.schema.json`, `plugin-policy-pack.schema.json`, `plugin-release-provenance.schema.json`, `policy-bundle.schema.json`, `prediction-gene.schema.json`, `promotion-commit-operation.schema.json`, `promotion-decision.schema.json`, `prompt-genome.schema.json`, `prompt-mutation-proposal.schema.json`
 - **Q:** `quality-diversity-map.schema.json`, `query-plan.schema.json`
 - **R:** `red-queen-round.schema.json`, `replay-report.schema.json`, `replication-plan.schema.json`, `replication-result.schema.json`, `result-envelope.schema.json`, `retrieval-candidate.schema.json`, `retrieval-run.schema.json`, `role-dispatch-plan.schema.json`, `run-spec.schema.json`
 - **S:** `schema-migration.schema.json`, `scope-vector.schema.json`, `search-completeness-certificate.schema.json`, `search-lane-receipt.schema.json`, `selective-inference-report.schema.json`, `sequential-testing-ledger.schema.json`, `shinka-backend-manifest.schema.json`, `skill-lockfile.schema.json`, `skill-routing-decision.schema.json`, `source-integrity-report.schema.json`, `source-span.schema.json`, `stage-evaluation-result.schema.json`, `surrogate-triage-report.schema.json`

@@ -5,11 +5,12 @@
 // repository — and in particular the sealed plugin payload — is never written to
 // by a test.
 
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
+  ADAPTER_ROOT,
   BINDING_DECLARATION_PATH,
   PAYLOAD_ROOT,
   PLUGIN_MANIFEST_PATH,
@@ -17,13 +18,13 @@ import {
   ROLE_MAPPING_PATH,
   ROLE_REGISTRY_PATH,
 } from "./codex-declarations.mjs";
+import { loadCodexBinding } from "./plugin-binding.mjs";
 
 /** Exactly the inputs `loadCodexBinding` reads by path. */
 export const STAGED_PATHS = Object.freeze([
   PLUGIN_MANIFEST_PATH,
   `${PAYLOAD_ROOT}/assets`,
   `${PAYLOAD_ROOT}/bin`,
-  `${PAYLOAD_ROOT}/hooks`,
   BINDING_DECLARATION_PATH,
   ROLE_MAPPING_PATH,
   ROLE_REGISTRY_PATH,
@@ -60,9 +61,48 @@ export const readStagedJson = (root, relative) => JSON.parse(readStaged(root, re
 export const writeStagedJson = (root, relative, value) =>
   writeStaged(root, relative, `${JSON.stringify(value, null, 2)}\n`);
 
-/** Stage a root and break exactly one JSON input. */
-const stageJson = (t, relative, mutate) => {
+export const stageHookEnabledRoot = (t) => {
   const root = stageRoot(t);
+  const hookPath = "hooks/session.json";
+  const declaration = readStagedJson(root, BINDING_DECLARATION_PATH);
+  const manifest = readStagedJson(root, PLUGIN_MANIFEST_PATH);
+  const document = {
+    hooks: {
+      SessionStart: [{
+        matcher: "startup|resume|clear|compact",
+        hooks: [{
+          type: "command",
+          command: 'node "${PLUGIN_ROOT}/dist/hook-runner.mjs" session-start',
+          timeout: 3,
+          statusMessage: "Observing plugin capabilities",
+        }],
+      }],
+    },
+  };
+  declaration.hook_files = [hookPath];
+  manifest.hooks = `./${hookPath}`;
+  writeStagedJson(root, BINDING_DECLARATION_PATH, declaration);
+  writeStagedJson(root, PLUGIN_MANIFEST_PATH, manifest);
+  addStaged(root, `${PAYLOAD_ROOT}/${hookPath}`, `${JSON.stringify(document, null, 2)}\n`);
+  return root;
+};
+
+export const addHookFixtureRuntime = (root) => {
+  const dist = join(root, PAYLOAD_ROOT, "dist");
+  mkdirSync(dist, { recursive: true });
+  copyFileSync(join(REPOSITORY_ROOT, PAYLOAD_ROOT, "dist/cli.mjs"), join(dist, "cli.mjs"));
+  copyFileSync(join(REPOSITORY_ROOT, ADAPTER_ROOT, "hook-runner.mjs"), join(dist, "hook-runner.mjs"));
+};
+
+export const loadHookFixtureBinding = (t) => {
+  const root = stageHookEnabledRoot(t);
+  addHookFixtureRuntime(root);
+  return loadCodexBinding({ root });
+};
+
+/** Stage a root and break exactly one JSON input. */
+const stageJson = (t, relative, mutate, makeRoot = stageRoot) => {
+  const root = makeRoot(t);
   const value = readStagedJson(root, relative);
   mutate(value, root);
   writeStagedJson(root, relative, value);
@@ -74,7 +114,7 @@ export const stageDeclaration = (t, mutate) => stageJson(t, BINDING_DECLARATION_
 export const stageManifest = (t, mutate) => stageJson(t, PLUGIN_MANIFEST_PATH, mutate);
 
 export const stageHookFile = (t, relative, mutate) =>
-  stageJson(t, `${PAYLOAD_ROOT}/${relative}`, mutate);
+  stageJson(t, `${PAYLOAD_ROOT}/${relative}`, mutate, stageHookEnabledRoot);
 
 /** Stage a root and break exactly one text input, by literal substitution. */
 export const stageText = (t, relative, mutate) => {
@@ -106,7 +146,7 @@ export const asyncRefusal = async (run) => {
 /** A raw Codex-host event whose fields are fixed, so every test is deterministic. */
 export const RAW_EVENT_TEMPLATE = Object.freeze({
   event_id: "EFX01-RAW-0001-FIXTURE",
-  hook: "pre-tool-use",
+  hook: "session-start",
   payload: Object.freeze({ command: "efoundry status", tool_input: Object.freeze({}) }),
   received_at: "2026-08-01T07:00:00Z",
   session_id: "SESSION-X01-0001",
@@ -127,9 +167,16 @@ export const RUNTIME_TEMPLATE = Object.freeze({
 });
 
 /** The raw event for a binding, with the host the binding actually selected. */
-export const rawEventFor = (binding, overrides = {}) => ({
-  ...RAW_EVENT_TEMPLATE,
-  host: binding.adapterHost,
-  payload: { ...RAW_EVENT_TEMPLATE.payload, tool_input: {} },
-  ...overrides,
-});
+export const rawEventFor = (binding, overrides = {}) => {
+  const registration = binding.registrations[0];
+  if (registration === undefined) {
+    throw new Error("fixture requires one hook registration");
+  }
+  return {
+    ...RAW_EVENT_TEMPLATE,
+    hook: registration.verb,
+    host: binding.adapterHost,
+    payload: { ...RAW_EVENT_TEMPLATE.payload, tool_input: {} },
+    ...overrides,
+  };
+};

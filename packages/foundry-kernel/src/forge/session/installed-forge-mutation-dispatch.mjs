@@ -31,6 +31,30 @@ const fail = (code, message) => {
   throw new InstalledForgeMutationDispatchError(code, message);
 };
 
+const hasThenProperty = (candidate) => {
+  let current = candidate;
+  while (current !== null) {
+    if (utilTypes.isProxy(current)) {
+      fail(
+        "INSTALLED_FORGE_MUTATION_RUNTIME_INVALID",
+        "installed Forge mutation workers must return non-proxy synchronous data",
+      );
+    }
+    let descriptor;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(current, "then");
+      current = Object.getPrototypeOf(current);
+    } catch {
+      fail(
+        "INSTALLED_FORGE_MUTATION_RUNTIME_INVALID",
+        "installed Forge mutation worker result inspection failed",
+      );
+    }
+    if (descriptor !== undefined) return true;
+  }
+  return false;
+};
+
 const requirePlainRecord = (candidate, label) => {
   if (
     candidate === null ||
@@ -166,7 +190,7 @@ export function createInstalledForgeMutationDispatch(
       if (
         result !== null &&
         ["object", "function"].includes(typeof result) &&
-        "then" in result
+        hasThenProperty(result)
       ) {
         fail(
           "INSTALLED_FORGE_MUTATION_RUNTIME_INVALID",

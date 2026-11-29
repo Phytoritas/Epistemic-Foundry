@@ -1,16 +1,10 @@
-"""Recompute the J02 skill-inventory seals after a skill body changes.
-
-Editing a `SKILL.md` invalidates its recorded sha256/byte/token seal, the
-metadata projection, and the canonical `inventory_hash`.  Recomputing those by
-hand is how the inventory drifts from the validator that checks it, so every
-value here is derived through the canonical counter in `count_tokens.py`.
-
-Usage:
+"""Reseal updated skill context files using the canonical token counter.
 
     python tools/skill-context/reseal_inventory.py <skill-id> [<skill-id> ...]
 
-Afterwards, `count_tokens.py verify-inventory` must report PASS, and the two
-J02 fixtures must be updated to the printed `inventory_hash`.
+Use --reference to name each edited reference by ID. Use --refresh-authorities
+after reviewing changes to the declared authority documents. Then run
+`count_tokens.py verify-inventory` and update the J02 fixtures.
 """
 
 from __future__ import annotations
@@ -33,31 +27,50 @@ def load_counter():
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("skill_ids", nargs="+", help="skill IDs whose bodies changed")
+parser.add_argument("skill_ids", nargs="*", help="IDs of edited skills")
+parser.add_argument("--reference", action="append", default=[], help="ID of an edited reference")
+parser.add_argument(
+    "--refresh-authorities", action="store_true", help="rehash declared authority documents"
+)
 arguments = parser.parse_args()
-edited = set(arguments.skill_ids)
+if not (arguments.skill_ids or arguments.reference or arguments.refresh_authorities):
+    parser.error("name an edited skill or reference, or request an authority refresh")
 
 counter = load_counter()
 
 encoding = counter.require_tokenizer()
-inventory_path = ROOT / "plugins/epistemic-foundry/skills/skill-inventory.json"
+plugin_root = ROOT / "plugins/epistemic-foundry"
+inventory_path = plugin_root / "skills/skill-inventory.json"
 inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
 
-known = {entry["skill_id"] for entry in inventory["skills"]}
-unknown = sorted(edited - known)
-if unknown:
-    raise SystemExit(f"unknown skill IDs: {unknown}")
 
-for entry in inventory["skills"]:
-    if entry["skill_id"] not in edited:
-        continue
-    body = ROOT / "plugins/epistemic-foundry" / entry["path"]
-    data, text = counter.read_canonical_text(body)
-    tokens, _ = counter.count_text(text, encoding)
-    entry["sha256"] = counter.sha256_bytes(data)
-    entry["byte_count"] = len(data)
-    entry["token_count"] = tokens
-    print(f"{entry['skill_id']}: bytes={len(data)} tokens={tokens}")
+def reseal(entries, id_field, edited):
+    by_id = {entry[id_field]: entry for entry in entries}
+    unknown = sorted(set(edited) - by_id.keys())
+    if unknown:
+        parser.error(f"unknown {id_field}: {', '.join(unknown)}")
+    for entry_id in sorted(set(edited)):
+        entry = by_id[entry_id]
+        data, text = counter.read_canonical_text(plugin_root / entry["path"])
+        tokens, _ = counter.count_text(text, encoding)
+        entry["sha256"] = counter.sha256_bytes(data)
+        entry["byte_count"] = len(data)
+        entry["token_count"] = tokens
+        print(f"{entry_id}: bytes={len(data)} tokens={tokens}")
+
+
+reseal(inventory["skills"], "skill_id", arguments.skill_ids)
+reseal(inventory["references"], "reference_id", arguments.reference)
+
+if arguments.refresh_authorities:
+    authorities = {}
+    for reference in inventory["references"]:
+        for source in reference["authority_sources"]:
+            source_path = source["path"]
+            if source_path not in authorities:
+                data, _ = counter.read_canonical_text(ROOT / source_path)
+                authorities[source_path] = counter.sha256_bytes(data)
+            source["sha256"] = authorities[source_path]
 
 metadata = counter.serialize_metadata(inventory["skills"])
 metadata_bytes = metadata.encode("utf-8")

@@ -30,11 +30,11 @@ from epistemic_foundry.foundry_kernel import ForgeKernel, TransitionRejected
 from epistemic_foundry.foundry_kernel.gates import GateSpec, evaluate_gate, gate_decision
 from epistemic_foundry.governance import PromotionRequest, decide_promotion
 from epistemic_foundry.governance.promotion import (
-    CANONICAL_GATE_IDS,
     MissingEffectReceipt,
     PromotionCommitter,
     PromotionIdempotencyConflict,
     PromotionLevel,
+    PROMOTION_ELIGIBILITY_GATE_IDS,
     PromotionRevisionConflict,
     promotion_idempotency_key,
 )
@@ -300,7 +300,7 @@ STAGES = (
 
 def _promotion_gate_decisions(*, not_required: tuple[str, ...] = ()) -> tuple[dict, ...]:
     decisions = []
-    for index, gate_id in enumerate(CANONICAL_GATE_IDS):
+    for index, gate_id in enumerate(PROMOTION_ELIGIBILITY_GATE_IDS):
         is_not_required = gate_id in not_required
         timestamp = "2026-07-28T00:00:00+00:00"
         decision = {
@@ -351,8 +351,12 @@ def firewall() -> VerifierFirewall:
         hidden_partition_handles=["opaque://holdout/hidden/integration-1"],
         ood_partition_handles=["opaque://holdout/ood/integration-1"],
         adversarial_partition_handles=["opaque://holdout/adversarial/integration-1"],
-        content_hashes=["sha256:" + "1" * 64],
-        acl_policy_hash="sha256:" + "2" * 64,
+        content_hashes=[
+            "sha256:" + "1" * 64,
+            "sha256:" + "2" * 64,
+            "sha256:" + "3" * 64,
+        ],
+        holdout_read_principal_ids=["PRIN-validator"],
         log_redaction_policy="redact every sealed partition handle",
         cache_isolation_policy="evaluator-only content-addressed cache",
         holdout_id="HO-INTEGRATION-1",
@@ -438,11 +442,13 @@ def _promotion_request(**overrides) -> PromotionRequest:
         "phase_e_artifact_set_id": "PAS-E-1",
         "promotion_pack_artifact_ids": ("ART-PROMOTION-PACK-1",),
         "promotion_pack_hash": PACK_HASH,
-        "gate_decision_ids": CANONICAL_GATE_IDS,
+        "gate_decision_ids": PROMOTION_ELIGIBILITY_GATE_IDS,
         "artifact_receipt_ids": ("AR-PROMOTION-PACK-1",),
         "effect_receipt_id": "EF-PROMOTION-COMMIT-1",
         "request_action_intent_id": "AI-REQUEST-PROMOTION-1",
+        "request_action_intent_hash": "sha256:" + "e" * 64,
         "commit_action_intent_id": "AI-COMMIT-PROMOTION-1",
+        "commit_action_intent_hash": "sha256:" + "f" * 64,
         "policy_bundle_hash": POLICY_HASH,
         "parliament_adjudication_id": "ADJ-1",
         "attestation_id": None,
@@ -570,7 +576,7 @@ def test_promotion_accepts_canonical_generated_gate_decisions() -> None:
             blocker_ids=(),
             evaluated_at="2026-07-28T00:00:00+00:00",
         )
-        for gate_name in CANONICAL_GATE_IDS
+        for gate_name in PROMOTION_ELIGIBILITY_GATE_IDS
     )
 
     decision = decide_promotion(
@@ -581,8 +587,10 @@ def test_promotion_accepts_canonical_generated_gate_decisions() -> None:
     )
 
     assert decision["decision"] == "PROMOTE"
-    assert tuple(gate["name"] for gate in gate_decisions) == CANONICAL_GATE_IDS
-    assert len({gate["gate_id"] for gate in gate_decisions}) == len(CANONICAL_GATE_IDS)
+    assert tuple(gate["name"] for gate in gate_decisions) == PROMOTION_ELIGIBILITY_GATE_IDS
+    assert len({gate["gate_id"] for gate in gate_decisions}) == len(
+        PROMOTION_ELIGIBILITY_GATE_IDS
+    )
     assert all(gate["gate_id"].startswith("GD-") for gate in gate_decisions)
 
 

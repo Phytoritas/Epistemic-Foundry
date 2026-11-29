@@ -1,6 +1,6 @@
 {
   "surface_id": "EF-G05-EVOLUTION-SURFACE-V4",
-  "surface_version": "4.0.0-g05.1",
+  "surface_version": "4.0.0-g05.4",
   "parent_skill_id": "foundry",
   "membership": {
     "reference_id_prefixes": ["EFREF-EVOLUTION-"],
@@ -8,6 +8,18 @@
   },
   "authority_objects": ["claim", "passport"],
   "denied_authority": ["evaluator_mutation", "holdout_read", "promotion"],
+  "runtime_commands": [
+    {
+      "command": "evolve setup",
+      "mutating": true,
+      "title": "Qualify and persist an immutable EvolutionRunSpec"
+    },
+    {
+      "command": "evolve run",
+      "mutating": true,
+      "title": "Execute one existing qualified evolution run"
+    }
+  ],
   "skills": [
     {
       "skill_id": "foundry-archive",
@@ -68,8 +80,8 @@
         "schemas/experiment-genome.schema.json",
         "schemas/hypothesis-genome.schema.json"
       ],
-      "proposed_commands": ["evolve pause", "evolve resume", "evolve run"],
-      "available_commands": []
+      "proposed_commands": ["evolve pause", "evolve resume"],
+      "available_commands": ["evolve run"]
     },
     {
       "skill_id": "foundry-evolve-setup",
@@ -77,8 +89,8 @@
         "schemas/experiment-genome.schema.json",
         "schemas/hypothesis-genome.schema.json"
       ],
-      "proposed_commands": ["evolve setup"],
-      "available_commands": []
+      "proposed_commands": [],
+      "available_commands": ["evolve setup"]
     },
     {
       "skill_id": "foundry-parliament",

@@ -7,8 +7,8 @@ from typing import ForwardRef, Literal, NotRequired, Required, TypeAlias, TypedD
 JsonScalar: TypeAlias = Union[None, bool, int, float, str]
 JsonValue: TypeAlias = Union[JsonScalar, list[object], dict[str, object]]
 
-CONTRACT_BUNDLE_SHA256 = 'sha256:ca2cae307a1d19f37504c27fc0e143fd22d0b94a7f1f93626c7c9a4dc74955cd'
-EXAMPLE_BUNDLE_SHA256 = 'sha256:1014c532c1d5d8251f9848e2cbdb953480518477c312ef8f250c652701a6479d'
+CONTRACT_BUNDLE_SHA256 = 'sha256:00bb8b4f392b0374cde45598cd06215901bb9fabeef3e02ce3f2c05f9269b324'
+EXAMPLE_BUNDLE_SHA256 = 'sha256:8338353a83477033da6a5102622f9b852715cfbb306d23bd285cff61628a45c1'
 
 ActionIntent = TypedDict(
     'ActionIntent',
@@ -511,7 +511,7 @@ CouncilBrief = TypedDict(
         'context_manifest_id': Required[str],
         'created_at': Required[str],
         'missing_evidence': Required[list[str]],
-        'role': Required[Literal['defender', 'prosecutor', 'method_auditor', 'scope_auditor', 'inductivist', 'deductivist', 'causal_auditor', 'novelty_examiner', 'abductive_mediator', 'bias_auditor', 'other']],
+        'role': Required[Literal['defender', 'prosecutor', 'method_auditor', 'scope_auditor', 'inductivist', 'deductivist', 'causal_auditor', 'novelty_examiner', 'dependency_auditor', 'abductive_mediator', 'bias_auditor', 'other']],
         'round': Required[int],
         'run_id': Required[str],
         'schema_version': Required[str],
@@ -1104,6 +1104,8 @@ EvolutionCheckpoint = TypedDict(
         'created_at': Required[str],
         'evaluator_bundle_hash': Required[str],
         'evolution_run_id': Required[str],
+        'external_backend_state_artifact_id': NotRequired[str],
+        'external_backend_state_hash': NotRequired[str],
         'generation': Required[int],
         'island_state_ids': Required[list[str]],
         'operator_bandit_state_id': Required[str],
@@ -1348,7 +1350,7 @@ GateDecision = TypedDict(
     {
         'blocker_ids': Required[list[str]],
         'created_at': Required[str],
-        'decision': Required[str],
+        'decision': Required[Literal['PASS', 'FAIL', 'BLOCK', 'WAIVE', 'NOT_REQUIRED']],
         'decision_hash': Required[str],
         'evaluated_at': Required[str],
         'evaluator_type': Required[Literal['deterministic', 'human', 'model_assisted', 'formal_verifier']],
@@ -2107,6 +2109,77 @@ PredictionGene = TypedDict(
     total=False,
 )
 
+PromotionCommitOperationInvocation = TypedDict(
+    'PromotionCommitOperationInvocation',
+    {
+        'action_intent_hash': Required[str],
+        'action_intent_id': Required[str],
+        'attempt': Required[int],
+        'attempt_id': Required[str],
+        'candidate_id': Required[str],
+        'capability': Required[Literal['promotion:commit']],
+        'capability_lease_hash': Required[str],
+        'capability_lease_id': Required[str],
+        'expected_candidate_revision': Required[int],
+        'expected_passport_revision': Required[int],
+        'fencing_token': Required[int],
+        'idempotency_key': Required[str],
+        'node_id': Required[str],
+        'operation': Required[Literal['commit_promotion']],
+        'operation_id': Required[str],
+        'passport_id': Required[str],
+        'port_binding_hash': Required[str],
+        'port_binding_id': Required[str],
+        'principal_id': Required[str],
+        'promotion_pack_artifact_set_id': Required[str],
+        'promotion_pack_hash': Required[str],
+        'request_hash': Required[str],
+        'resource_scopes': Required[list[str]],
+        'run_id': Required[str],
+    },
+    total=False,
+)
+
+PromotionCommitOperationResult = TypedDict(
+    'PromotionCommitOperationResult',
+    {
+        'artifact_receipt_bindings': Required[Union[list[dict[str, JsonValue]], None]],
+        'authorization_dispatch_hash': Required[str],
+        'capability_lease_id': Required[Union[str, None]],
+        'committed_candidate_revision': Required[Union[int, None]],
+        'committed_passport_revision': Required[Union[int, None]],
+        'disposition': Required[Literal['COMMITTED', 'EXISTING', 'OUTCOME_UNKNOWN']],
+        'effect_receipt_hash': Required[Union[str, None]],
+        'effect_receipt_id': Required[Union[str, None]],
+        'event_record_hash': Required[Union[str, None]],
+        'event_record_id': Required[Union[str, None]],
+        'fencing_token': Required[Union[int, None]],
+        'lease_use_hash': Required[Union[str, None]],
+        'lease_use_id': Required[Union[str, None]],
+        'observed_candidate_revision': Required[Union[int, None]],
+        'observed_passport_revision': Required[Union[int, None]],
+        'operation_id': Required[str],
+        'passport_revision_hash': Required[Union[str, None]],
+        'passport_revision_id': Required[Union[str, None]],
+        'port_binding_hash': Required[str],
+        'port_binding_id': Required[str],
+        'promotion_decision_hash': Required[Union[str, None]],
+        'promotion_decision_id': Required[Union[str, None]],
+        'request_hash': Required[str],
+        'result_hash': Required[str],
+    },
+    total=False,
+)
+
+PromotionCommitOperation = TypedDict(
+    'PromotionCommitOperation',
+    {
+        'invocation': Required[ForwardRef("PromotionCommitOperationInvocation")],
+        'result': Required[Union[ForwardRef("PromotionCommitOperationResult"), None]],
+    },
+    total=False,
+)
+
 PromotionDecision = TypedDict(
     'PromotionDecision',
     {
@@ -2115,13 +2188,14 @@ PromotionDecision = TypedDict(
         'attestation_id': Required[Union[str, None]],
         'candidate_id': Required[str],
         'candidate_revision': Required[int],
+        'commit_action_intent_hash': Required[str],
         'commit_action_intent_id': Required[str],
         'decision': Required[Literal['PROMOTE', 'CONDITIONAL', 'REJECT', 'UNDERDETERMINED', 'BLOCKED']],
         'decision_hash': Required[str],
         'decision_id': Required[str],
         'effect_receipt_id': Required[str],
         'fitness_vector_id': Required[str],
-        'gate_decision_ids': Required[list[Union[Literal['G00_PIN_RESOLUTION'], Literal['G01_POLICY_AUTHORITY'], Literal['G02_EVALUATOR_HOLDOUT_FIREWALL'], Literal['G03_SCHEMA_LINEAGE_COUNT'], Literal['G04_SOURCE_PROVENANCE'], Literal['G05_SEARCH_COVERAGE'], Literal['G06_METHOD_SCOPE_DEPENDENCY'], Literal['G07_VALIDATION_LEAKAGE'], Literal['G08_ADAPTIVE_STATISTICS'], Literal['G09_RED_QUEEN'], Literal['G10_REPLICATION_CEILING'], Literal['G11_PARLIAMENT'], Literal['G12_INDEPENDENT_ATTESTATION'], Literal['G13_HUMAN_POLICY_APPROVAL'], Literal['G14_ATOMIC_PROMOTION_COMMIT']]]],
+        'gate_decision_ids': Required[list[Union[Literal['G00_PIN_RESOLUTION'], Literal['G01_POLICY_AUTHORITY'], Literal['G02_EVALUATOR_HOLDOUT_FIREWALL'], Literal['G03_SCHEMA_LINEAGE_COUNT'], Literal['G04_SOURCE_PROVENANCE'], Literal['G05_SEARCH_COVERAGE'], Literal['G06_METHOD_SCOPE_DEPENDENCY'], Literal['G07_VALIDATION_LEAKAGE'], Literal['G08_ADAPTIVE_STATISTICS'], Literal['G09_RED_QUEEN'], Literal['G10_REPLICATION_CEILING'], Literal['G11_PARLIAMENT'], Literal['G12_INDEPENDENT_ATTESTATION'], Literal['G13_HUMAN_POLICY_APPROVAL']]]],
         'granted_level': Required[Union[Literal['INBOX', 'CANDIDATE', 'LITERATURE_GROUNDED', 'VALIDATION_SCREENED', 'EMPIRICALLY_TESTED', 'REPLICATED'], None]],
         'hard_gate_status': Required[Literal['PASS', 'FAIL', 'PARTIAL']],
         'idempotency_key': Required[str],
@@ -2135,6 +2209,7 @@ PromotionDecision = TypedDict(
         'rationale': Required[str],
         'replication_result_ids': Required[list[str]],
         'replication_status': Required[Literal['NOT_RUN', 'REPLICATED', 'PARTIAL', 'FAILED', 'INCONCLUSIVE', 'BLOCKED', 'FORMAL_EQUIVALENT']],
+        'request_action_intent_hash': Required[str],
         'request_action_intent_id': Required[str],
         'requested_level': Required[Literal['INBOX', 'CANDIDATE', 'LITERATURE_GROUNDED', 'VALIDATION_SCREENED', 'EMPIRICALLY_TESTED', 'REPLICATED']],
         'selective_inference_report_id': Required[str],
@@ -2740,11 +2815,13 @@ ShinkaBackendManifest = TypedDict(
         'adapter_version': Required[str],
         'backend_manifest_id': Required[str],
         'backend_name': Required[Literal['ShinkaEvolve']],
+        'bridge_protocol': NotRequired[Literal['foundry-shinka-bridge-v1']],
         'disabled_features': Required[list[str]],
         'enabled_features': Required[list[str]],
         'license': Required[Literal['Apache-2.0']],
         'manifest_hash': Required[str],
         'package_version': Required[str],
+        'runtime_artifacts': NotRequired[dict[str, JsonValue]],
         'sandbox_profile_id': Required[str],
         'source_repository': Required[str],
         'source_revision': Required[str],
@@ -3083,6 +3160,7 @@ MODEL_NAMES = (
     'PluginReleaseProvenance',
     'PolicyBundle',
     'PredictionGene',
+    'PromotionCommitOperation',
     'PromotionDecision',
     'PromptGenome',
     'PromptMutationProposal',
@@ -3213,6 +3291,7 @@ SCHEMA_IDS = {
     'PluginReleaseProvenance': 'https://epistemic-foundry.local/schemas/plugin-release-provenance.schema.json',
     'PolicyBundle': 'https://epistemic-foundry.local/schemas/policy-bundle.schema.json',
     'PredictionGene': 'https://epistemic-foundry.local/schemas/prediction-gene.schema.json',
+    'PromotionCommitOperation': 'https://epistemic-foundry.local/schemas/promotion-commit-operation.schema.json',
     'PromotionDecision': 'https://epistemic-foundry.local/schemas/promotion-decision.schema.json',
     'PromptGenome': 'https://epistemic-foundry.local/schemas/prompt-genome.schema.json',
     'PromptMutationProposal': 'https://epistemic-foundry.local/schemas/prompt-mutation-proposal.schema.json',

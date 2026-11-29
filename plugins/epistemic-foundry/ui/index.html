@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Epistemic Foundry</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="app" id="app">
+  <nav class="side" aria-label="연구 목록">
+    <div class="side-brand"><span class="mark" aria-hidden="true">EF</span><span>Epistemic Foundry</span></div>
+    <div class="side-label">연구</div>
+    <div id="run-list" class="run-list"></div>
+    <div class="side-foot"><span id="conn" class="conn"></span></div>
+  </nav>
+
+  <main class="main">
+    <header class="head">
+      <label class="mobile-runs">연구 선택<select id="run-select" aria-label="연구 선택"></select></label>
+      <span id="mobile-conn" class="conn mobile-conn" role="status"></span>
+      <div class="head-row">
+        <div class="head-title">
+          <span id="run-pill" class="pill"></span>
+          <h1 id="question">연구 기록을 불러오는 중…</h1>
+        </div>
+      </div>
+      <details id="full-question" class="full-question"><summary>연구 질문 전체</summary><p id="full-question-text"></p></details>
+      <details class="run-metadata"><summary>실행 정보</summary><div id="run-facts" class="facts"></div></details>
+      <details id="branch-memo" class="branch-memo" hidden>
+        <summary>분기 메모</summary>
+        <p class="muted">이 연구를 이어가는 이유와 검토할 해석입니다.</p>
+        <div id="branch-memo-text" class="branch-memo-text" tabindex="0" role="region" aria-label="분기 메모 내용"></div>
+      </details>
+      <div id="alert" class="alert" role="status" hidden></div>
+    </header>
+
+    <section class="sec conclusion-overview" aria-label="결론의 변화">
+      <div class="conclusion-heading"><span class="kicker">RESEARCH STORY</span><h2>결론은 어떻게 달라졌나</h2><p>현재의 핵심을 읽고, 실제로 이어간 설명을 따라가세요.</p></div>
+      <div id="conclusion-guide" class="conclusion-guide"></div>
+      <div class="conclusion-section-head"><h3>지금 남은 설명</h3><span id="conclusion-state" class="muted"></span></div>
+      <div id="conclusion-current" class="conclusion-current"></div>
+      <div class="conclusion-section-head"><h3>이 설명이 바뀐 경로</h3><span class="muted">선택된 부모를 따라 연결</span></div>
+      <div id="conclusion-path" class="conclusion-path"></div>
+    </section>
+
+    <details id="execution-details" class="secondary-view"><summary><span>논문 연결과 실행 과정 보기</span><small>원문 재탐색 · 가설 · 상호 검토 · 실행 상태</small></summary>
+    <section class="sec research-map" aria-label="연구 연결 지도">
+      <div class="sec-head"><div><span class="kicker">RESEARCH MAP</span><h2>논문에서 다음 질문까지</h2></div><button id="map-reset" class="ghost" hidden>연결 강조 해제</button></div>
+      <div id="map-status" class="map-status" role="status"></div>
+      <div id="map-lineage" class="map-lineage"></div>
+      <div class="map-layout">
+        <svg id="map-wires" class="map-wires" aria-hidden="true"></svg>
+        <section class="map-lane paper-lane" aria-label="연구에 사용한 논문"><div class="map-lane-title"><span class="map-number">01</span><h3>논문과 근거</h3><span id="papers-meta" class="muted"></span></div><p class="map-help">논문을 누르면 연결된 가설과 검토가 드러납니다.</p><div id="paper-map" class="paper-map"></div></section>
+        <section class="map-lane reasoning-lane" aria-label="가설과 검토 흐름"><div class="map-lane-title"><span class="map-number">02</span><h3>가설 · 상호 검토</h3></div><div id="map-generations" class="map-generations" aria-label="세대 선택"></div><div id="map-reading" class="map-reading"></div><div id="flow" class="flow"></div></section>
+        <section class="map-lane question-lane" aria-label="남은 질문과 새로운 연결"><div class="map-lane-title"><span class="map-number">03</span><h3>다음에 확인할 것</h3></div><p class="map-help">검토 모델의 해석과 실제 읽기 상태를 구분합니다.</p><div id="map-threads" class="map-threads"></div></section>
+      </div>
+      <p class="map-legend"><span><i class="dot DONE"></i> 저장된 응답</span><span><i class="dot RUNNING"></i> 현재 실행</span><span><i class="dot FAILED"></i> 실행 오류</span><span>논문 선택 시 밝은 선은 실제 인용 연결을 표시합니다. 인용 자체가 과학적 지지를 뜻하지는 않습니다.</span></p>
+      <details class="execution-fold"><summary>실행 기록을 표로 보기 <span id="steps-meta" class="muted"></span></summary>
+      <div id="filter-bar" class="filter-bar" role="status" hidden><span id="filter-text"></span><button id="filter-clear" class="ghost">강조 해제</button></div>
+      <table class="steps" id="steps-table">
+        <thead><tr><th class="c-gen">세대</th><th class="c-role">단계</th><th class="c-model">모델</th><th class="c-status">상태</th><th class="c-summary">요약</th><th class="c-time">시간</th></tr></thead>
+        <tbody id="steps-body"></tbody>
+      </table>
+      </details>
+    </section>
+    </details>
+
+    <details id="evidence-details" class="secondary-view"><summary><span>인용 근거 전체 보기</span><small>발췌문과 출처, 인용된 단계</small></summary>
+    <section class="sec">
+      <div class="sec-head"><h2>논문 근거</h2><span id="claims-meta" class="muted"></span><label class="search"><input id="claim-search" type="search" placeholder="근거 ID, 논문, 내용 검색" aria-label="근거 검색"></label></div>
+      <details class="scope-note"><summary>검색 범위와 인용 기준</summary><p id="searched-scope" class="muted"></p><p class="muted">‘인용 단계’는 이 근거를 사용한 실행 단계 수입니다. 같은 논문의 반복 인용을 독립된 근거로 세지 않습니다.</p></details>
+      <table class="claims" id="claims-table">
+        <thead><tr><th class="c-id">ID</th><th class="c-stmt">주장</th><th class="c-layer">근거 층</th><th class="c-paper">문서</th><th class="c-cites">인용 단계</th></tr></thead>
+        <tbody id="claims-body"></tbody>
+      </table>
+    </section>
+    </details>
+  </main>
+
+  <aside class="detail" id="detail" aria-label="상세">
+    <div class="detail-head">
+      <button id="detail-back" class="ghost" hidden>← 이전</button>
+      <span id="detail-kicker" class="kicker"></span>
+      <button id="detail-close" class="ghost" aria-label="상세 닫기">닫기</button>
+    </div>
+    <div id="detail-body" class="detail-body"><div class="detail-empty">단계 행이나 근거 행을 선택하면 내용이 여기에 표시됩니다.</div></div>
+    <div class="composer">
+      <div class="side-label">Codex 대화에 이어서 지시</div>
+      <textarea id="instruction" rows="3" spellcheck="false"></textarea>
+      <div class="composer-row"><button id="copy" class="primary">선택 맥락과 함께 복사</button><span id="copy-status" class="muted" role="status"></span></div>
+    </div>
+  </aside>
+</div>
+</body>
+</html>

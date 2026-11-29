@@ -72,16 +72,21 @@ test("t01_tool_catalog: the plugin MCP declaration is the packaged stateless STD
 
 test("t01_tool_catalog: the packaged profile advertises the whole canonical catalog", () => {
   const packaged = readJson("plugins/epistemic-foundry/dist/tool-descriptors.json");
-  const catalog = readJson("packages/plugin-host/src/mcp/generated/tool-descriptors.json");
+  const readCatalog = readJson("packages/plugin-host/src/mcp/generated/tool-descriptors.json");
+  const writeCatalog = readJson(
+    "packages/plugin-host/src/mcp/write/generated/t02-tool-descriptors.json",
+  );
+  const canonicalTools = [...readCatalog.tools, ...writeCatalog.tools];
 
-  assert.equal(packaged.protocol_version, catalog.protocol_version);
-  assert.equal(packaged.tools.length, 13);
+  assert.equal(packaged.protocol_version, readCatalog.protocol_version);
+  assert.equal(packaged.protocol_version, writeCatalog.protocol_version);
+  assert.equal(packaged.tools.length, writeCatalog.catalog_set.global_exact_count);
   assert.deepEqual(
     packaged.tools.map((tool) => tool.name),
-    catalog.tools.map((tool) => tool.name),
+    canonicalTools.map((tool) => tool.name),
   );
   for (const tool of packaged.tools) {
-    const canonical = catalog.tools.find((entry) => entry.name === tool.name);
+    const canonical = canonicalTools.find((entry) => entry.name === tool.name);
     assert.ok(canonical, tool.name);
     assert.deepEqual(tool.inputSchema, canonical.inputSchema, tool.name);
     assert.deepEqual(tool.annotations, canonical.annotations, tool.name);

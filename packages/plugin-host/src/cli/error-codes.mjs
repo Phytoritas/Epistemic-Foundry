@@ -11,23 +11,30 @@
 // tool failure indistinguishable from a launch failure.
 
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const HERE = dirname(fileURLToPath(import.meta.url));
-// packages/plugin-host/src/cli -> repository root
-const REPOSITORY_ROOT = join(HERE, "..", "..", "..", "..");
-const ERROR_SCHEMA_PATH = join(
-  REPOSITORY_ROOT,
-  "contracts",
-  "mcp",
-  "t01",
-  "foundry-mcp-tool-error.schema.json",
-);
+const IS_SOURCE_LAYOUT = basename(dirname(HERE)) === "src";
+const ERROR_SCHEMA_PATH = IS_SOURCE_LAYOUT
+  ? join(
+      HERE,
+      "..",
+      "..",
+      "..",
+      "..",
+      "contracts",
+      "mcp",
+      "t01",
+      "foundry-mcp-tool-error.schema.json",
+    )
+  : join(HERE, "foundry-mcp-tool-error.schema.json");
 
 /** Success. Reserved and never assigned to an error code. */
 export const EXIT_SUCCESS = 0;
+/** A schema-valid result envelope reported an unsuccessful handler outcome. */
+export const EXIT_UNSUCCESSFUL_RESULT = 1;
 /** The lowest and highest exit codes this CLI may ever return for an error. */
 export const EXIT_CODE_FLOOR = 1;
 export const EXIT_CODE_CEILING = 125;

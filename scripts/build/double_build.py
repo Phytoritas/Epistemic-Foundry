@@ -21,7 +21,14 @@ SOURCE_FILES = (
     "pyproject.toml",
     "uv.lock",
 )
-SOURCE_DIRECTORIES = ("packages", "src", "toolchains")
+SOURCE_DIRECTORIES = (
+    "openapi",
+    "packages",
+    "schemas",
+    "scripts/build/canonical_registry",
+    "src",
+    "toolchains",
+)
 IGNORED_NAMES = {
     ".pytest_cache",
     "__pycache__",

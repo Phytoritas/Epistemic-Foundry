@@ -26,6 +26,8 @@ import {
 
 export { HTTP_MCP_PATH, JSONRPC_VERSION, PROTOCOL_VERSION };
 
+const JSONRPC_INTERNAL_ERROR = -32603;
+
 const COMPOSED_INSTRUCTIONS =
   "Composed stateless surface: the sealed read and planning tools plus eleven " +
   "MUTATING_EFFECT tools. Every mutating call requires dry_run, " +
@@ -33,6 +35,25 @@ const COMPOSED_INSTRUCTIONS =
   "ActionIntent, a CapabilityLease id, and an EffectReceipt. An unresolved " +
   "effect answers UNKNOWN with reconciliation_required and must never be " +
   "read as either success or as proof that nothing happened.";
+
+function descriptorsFor(handlerPort) {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    handlerPort ?? {},
+    "toolDescriptors",
+  );
+  if (
+    descriptor === undefined ||
+    !("value" in descriptor) ||
+    typeof descriptor.value !== "function"
+  ) {
+    return mergedToolDescriptors();
+  }
+  const tools = descriptor.value.call(handlerPort);
+  if (!Array.isArray(tools) || tools.length !== GLOBAL_EXACT_COUNT) {
+    throw new TypeError("installed MCP descriptor projection is invalid");
+  }
+  return structuredClone(tools);
+}
 
 /**
  * Whether a completed mutating call may be presented to the model as success.
@@ -66,22 +87,34 @@ export function composedHandlerPort(handlerPort) {
 }
 
 /** Handle one JSON-RPC request against the composed surface. */
-export async function handleJsonrpc(request, handlerPort) {
+export async function handleJsonrpc(request, handlerPort, { serverVersion } = {}) {
   const response = await handleReadJsonrpc(request, composedHandlerPort(handlerPort));
   if (response === null || response.result === undefined) {
     return response;
   }
   if (request.method === "tools/list") {
-    return {
-      ...response,
-      result: { tools: mergedToolDescriptors() },
-    };
+    try {
+      return {
+        ...response,
+        result: { tools: descriptorsFor(handlerPort) },
+      };
+    } catch {
+      return {
+        ...response,
+        result: undefined,
+        error: {
+          code: JSONRPC_INTERNAL_ERROR,
+          message: "installed MCP descriptor projection is unavailable",
+        },
+      };
+    }
   }
   if (request.method === "initialize") {
-    return {
-      ...response,
-      result: { ...response.result, instructions: COMPOSED_INSTRUCTIONS },
-    };
+    const result = { ...response.result, instructions: COMPOSED_INSTRUCTIONS };
+    if (typeof serverVersion === "string" && serverVersion.length > 0) {
+      result.serverInfo = { ...result.serverInfo, version: serverVersion };
+    }
+    return { ...response, result };
   }
   return response;
 }
@@ -130,7 +163,7 @@ export async function handleHttpPost({ path, body, headers, handlerPort }) {
 }
 
 /** Line-delimited stateless STDIO loop over async line iterables. */
-export async function serveStdio(lines, write, handlerPort) {
+export async function serveStdio(lines, write, handlerPort, options) {
   let handled = 0;
   for await (const rawLine of lines) {
     const line = String(rawLine).trim();
@@ -139,7 +172,7 @@ export async function serveStdio(lines, write, handlerPort) {
     }
     let response;
     try {
-      response = await handleJsonrpc(parseJsonrpcMessage(line), handlerPort);
+      response = await handleJsonrpc(parseJsonrpcMessage(line), handlerPort, options);
     } catch (error) {
       response =
         error instanceof SyntaxError

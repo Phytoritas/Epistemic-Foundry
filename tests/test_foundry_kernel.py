@@ -290,10 +290,41 @@ def test_gate_decisions_are_deterministic_for_equal_inputs() -> None:
 
 
 def test_fail_and_block_are_never_absorbed() -> None:
-    blocked = {"status": "BLOCK", "name": "leakage"}
-    assert all_passed([{"status": "PASS"}, {"status": "WAIVE"}]) is True
-    assert all_passed([{"status": "PASS"}, blocked]) is False
-    assert all_passed([{"status": "FAIL"}]) is False
+    def decision(
+        name: str,
+        status: GateStatus,
+        *,
+        non_waivable: bool = True,
+        waive: bool = False,
+    ) -> dict:
+        return gate_decision(
+            GateEvaluation(name=name, status=status, non_waivable=non_waivable),
+            run_id="RUN-0001",
+            policy_version="4.0.0",
+            inputs={"gate": name},
+            gate_version=GATE_VERSION,
+            input_artifact_ids=GATE_INPUT_ARTIFACT_IDS,
+            policy_bundle_hash=POLICY_HASH,
+            blocker_ids=(),
+            waiver_authority="HUMAN-1" if waive else None,
+            waiver_reason="documented waivable exception" if waive else None,
+            gate_id=f"GD-{name.upper()}",
+            evaluated_at="2026-07-27T00:00:00+00:00",
+        )
+
+    passing = decision("passing", GateStatus.PASS)
+    waived = decision(
+        "style",
+        GateStatus.FAIL,
+        non_waivable=False,
+        waive=True,
+    )
+    blocked = decision("leakage", GateStatus.BLOCK)
+    failed = decision("failed", GateStatus.FAIL)
+
+    assert all_passed([passing, waived]) is True
+    assert all_passed([passing, blocked]) is False
+    assert all_passed([failed]) is False
 
 
 def test_gate_evaluation_defaults_to_non_waivable() -> None:

@@ -20,9 +20,10 @@ is collectively misleading:
 
 So `require_search_statistics` refuses a partial set and refuses a set whose
 members reference different families or candidates. `MASTER_SPEC.md` §28 also
-requires the hidden-exposure log, candidate family/lineage, selection and stop
-events, and the replication result, so those are named ids on the record rather
-than optional extras.
+requires the hidden-exposure record, candidate family/lineage, selection and
+stop events, and a truthful replication-status artifact.  In v1 the latter is
+a ``StageEvaluationResult(status=NOT_RUN)``; requiring a ``ReplicationResult``
+would fabricate work that never ran.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ REQUIRED_ARTIFACTS: tuple[str, ...] = (
     "selective_inference_report_id",
     "hidden_exposure_log_id",
     "candidate_lineage_id",
-    "replication_result_id",
+    "replication_status_artifact_id",
 )
 
 
@@ -72,11 +73,11 @@ def build_search_statistics_record(
     selective_report: Mapping[str, Any],
     hidden_exposure_log_id: str,
     candidate_lineage_id: str,
-    replication_result_id: str,
+    replication_status_artifact_id: str,
     record_id: str | None = None,
     created_at: str | None = None,
 ) -> dict[str, Any]:
-    """Bind the five statistical artifacts to one family and candidate.
+    """Bind the complete adaptive-search artifact set to one family/candidate.
 
     The artifacts are passed as records rather than as ids so their `family_id`
     and `candidate_id` can be compared here. Accepting ids alone would make the
@@ -131,7 +132,7 @@ def build_search_statistics_record(
         "selective_inference_report_id": str(selective_report.get("report_id", "")),
         "hidden_exposure_log_id": hidden_exposure_log_id,
         "candidate_lineage_id": candidate_lineage_id,
-        "replication_result_id": replication_result_id,
+        "replication_status_artifact_id": replication_status_artifact_id,
         "selection_events": list(sequential_ledger.get("selection_events", [])),
         "winner_curse_risk": str(selective_report.get("winner_curse_risk", "unknown")),
         "promotion_recommendation": str(

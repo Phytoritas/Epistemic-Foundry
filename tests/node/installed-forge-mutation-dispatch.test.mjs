@@ -49,6 +49,7 @@ const ROUTE_NAMES = Object.freeze({
 
 const auth = Object.freeze({
   principal_id: "AG-TEST",
+  principal_type: "agent",
   workspace_id: "WS-TEST",
 });
 
@@ -285,4 +286,36 @@ test("mutation workers are a synchronous port", () => {
     () => dispatch.execute(transitionDescriptor.name, context(transitionArguments)),
     (error) => assertDispatchError(error, "INSTALLED_FORGE_MUTATION_RUNTIME_INVALID"),
   );
+});
+
+test("proxy-backed worker results are runtime-invalid without invoking traps", () => {
+  let proxyTrapCalls = 0;
+  const proxyPrototype = new Proxy({}, {
+    getOwnPropertyDescriptor() {
+      proxyTrapCalls += 1;
+      throw new Error("private proxy descriptor trap");
+    },
+    getPrototypeOf() {
+      proxyTrapCalls += 1;
+      throw new Error("private proxy prototype trap");
+    },
+  });
+  const dispatch = dispatchFor({
+    classificationWorker: null,
+    openWorker: null,
+    transitionWorker: Object.freeze({
+      execute() {
+        return Object.create(proxyPrototype);
+      },
+    }),
+  });
+
+  assert.throws(
+    () => dispatch.execute(transitionDescriptor.name, context(transitionArguments)),
+    (error) => assertDispatchError(
+      error,
+      "INSTALLED_FORGE_MUTATION_RUNTIME_INVALID",
+    ),
+  );
+  assert.equal(proxyTrapCalls, 0);
 });

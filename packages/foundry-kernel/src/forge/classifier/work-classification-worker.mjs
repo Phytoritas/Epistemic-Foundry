@@ -49,6 +49,7 @@ const ARGUMENTS_PROVENANCE_ID = "PROV-T02-work-classification-arguments";
 const ARGUMENTS_ENCRYPTION_KEY_REF = "local://t02-work-classification-arguments";
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/u;
 const CLASSIFICATION_ID_PATTERN = /^EWC-[0-9a-f]{64}$/u;
+const PRINCIPAL_TYPES = new Set(["human", "agent", "service", "tool"]);
 
 const REQUEST_KEYS = OBJECT_FREEZE([
   "tool_name",
@@ -293,6 +294,13 @@ const normalizeInvocation = (candidate) => {
     "auth.principal_id",
     { min: 3, code: "WORK_CLASSIFICATION_INPUT_INVALID" },
   );
+  const authPrincipalType = readDataProperty(auth, "principal_type");
+  if (!PRINCIPAL_TYPES.has(authPrincipalType)) {
+    fail(
+      "WORK_CLASSIFICATION_INPUT_INVALID",
+      "auth.principal_type is not canonical",
+    );
+  }
   const workspaceId = requireString(
     readDataProperty(outer, "workspace_id"),
     "workspace_id",
@@ -331,6 +339,7 @@ const normalizeInvocation = (candidate) => {
       "approval_record_ids",
     ),
     authPrincipalId,
+    authPrincipalType,
     authWorkspaceId,
     classificationArguments,
     dryRun,

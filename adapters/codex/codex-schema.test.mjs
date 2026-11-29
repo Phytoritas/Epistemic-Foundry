@@ -40,7 +40,7 @@ import {
   selectDeclared,
   toHookRequest,
 } from "./index.mjs";
-import { rawEventFor, refusal } from "./codex-fixtures.mjs";
+import { loadHookFixtureBinding, rawEventFor, refusal } from "./codex-fixtures.mjs";
 
 /** Every module that ships as adapter product code, tests and fixtures aside. */
 const PRODUCT_MODULES = Object.freeze([
@@ -96,7 +96,8 @@ test("x01_schema: an undeclared value is refused rather than defaulted", () => {
     "HOOK_HOST_UNDECLARED");
 });
 
-test("x01_schema: every registered event type is one the gateway declares", () => {
+test("x01_schema: every registered event type is one the gateway declares", (t) => {
+  const binding = loadHookFixtureBinding(t);
   for (const eventType of binding.registeredEventTypes) {
     assert.ok(HOOK_EVENT_TYPES.includes(eventType), eventType);
   }
@@ -104,8 +105,11 @@ test("x01_schema: every registered event type is one the gateway declares", () =
     [...binding.registeredEventTypes, ...binding.unregisteredEventTypes].sort(),
     [...HOOK_EVENT_TYPES].sort(),
   );
-  assert.equal(binding.registeredEventTypes.length, 8);
-  assert.equal(binding.unregisteredEventTypes.length, 3);
+  assert.equal(binding.registeredEventTypes.length, binding.registrations.length);
+  assert.equal(
+    binding.unregisteredEventTypes.length,
+    HOOK_EVENT_TYPES.length - binding.registrations.length,
+  );
 });
 
 test("x01_schema: every published coverage class is one the gateway declares", () => {
@@ -195,8 +199,9 @@ test("x01_schema: the table is rebuilt from files, not from a literal role list"
   }
 });
 
-test("x01_schema: every hook verb is derived from a registration in the payload", () => {
-  assert.equal(binding.eventTypeByVerb.size, 8);
+test("x01_schema: every hook verb is derived from a registration in the payload", (t) => {
+  const binding = loadHookFixtureBinding(t);
+  assert.equal(binding.eventTypeByVerb.size, binding.registrations.length);
 
   for (const [verb, eventType] of binding.eventTypeByVerb) {
     assert.ok(binding.registeredEventTypes.includes(eventType), eventType);
@@ -207,7 +212,8 @@ test("x01_schema: every hook verb is derived from a registration in the payload"
   }
 });
 
-test("x01_schema: a bridged request is exactly the fields the gateway normalizes", () => {
+test("x01_schema: a bridged request is exactly the fields the gateway normalizes", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const request = toHookRequest(binding, rawEventFor(binding));
 
   assert.deepEqual(Object.keys(request).sort(), [...HOOK_REQUEST_FIELDS].sort());

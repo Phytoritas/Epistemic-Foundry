@@ -150,7 +150,8 @@ test("g05_disclosure: the plan reports sizes taken from the inventory, not from 
 test("g05_surface: each proposed command has exactly one owner", () => {
   const owners = new Map();
   for (const skill of loaded.surface.skills) {
-    for (const command of skill.proposed_commands) {
+    for (const command of [...skill.proposed_commands, ...skill.available_commands]) {
+      if (!loaded.proposedCommands.includes(command)) continue;
       assert.ok(!owners.has(command), command);
       owners.set(command, skill.skill_id);
     }
@@ -172,6 +173,7 @@ test("g05_surface: the loaded surface is frozen", () => {
   assert.ok(Object.isFrozen(skill.available_commands));
   assert.ok(Object.isFrozen(loaded.inventory.budgets));
   assert.ok(Object.isFrozen(loaded.projectedCommands[0]));
+  assert.ok(Object.isFrozen(loaded.runtimeCommands[0]));
   assert.throws(() => skill.available_commands.push(authorityCommand), TypeError);
   assert.throws(() => {
     loaded.inventory.budgets.activation_max_o200k_tokens = 0;

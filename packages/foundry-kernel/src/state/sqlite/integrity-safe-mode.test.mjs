@@ -334,6 +334,91 @@ test("runtime JSON corruption fails the read and immediately enters SAFE_MODE", 
     }
   }));
 
+test("read transaction rolls back before preserving the selected-row corruption code", () =>
+  withDatabasePath("foundry-d01-json-read-transaction-", (databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      store.createRevisionedRecord({
+        recordType: "candidate",
+        recordId: "invalid-in-read-transaction",
+        value: { valid: true },
+      });
+
+      const corrupter = new DatabaseSync(databasePath);
+      try {
+        corrupter.exec("PRAGMA ignore_check_constraints = ON");
+        corrupter
+          .prepare(
+            `UPDATE revisioned_records
+                SET value_json = '{'
+              WHERE record_type = 'candidate'
+                AND record_id = 'invalid-in-read-transaction'`,
+          )
+          .run();
+      } finally {
+        corrupter.close();
+      }
+
+      assert.throws(
+        () =>
+          store.readTransaction((view) =>
+            view.readRevisionedRecord("candidate", "invalid-in-read-transaction"),
+          ),
+        expectCode("SQLITE_PERSISTED_JSON_INVALID"),
+      );
+      assert.equal(store.mode, SQLITE_STORE_MODE.SAFE_MODE);
+      assert.equal(store.safeModeReason.code, "SQLITE_PERSISTED_JSON_INVALID");
+    } finally {
+      store.close();
+    }
+  }));
+
+test("read transaction cannot commit after a callback mutates and swallows selected-row corruption", () =>
+  withDatabasePath("foundry-d01-json-read-transaction-swallow-", (databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      store.createRevisionedRecord({
+        recordType: "candidate",
+        recordId: "invalid-swallowed-in-read-transaction",
+        value: { valid: true },
+      });
+
+      const corrupter = new DatabaseSync(databasePath);
+      try {
+        corrupter.exec("PRAGMA ignore_check_constraints = ON");
+        corrupter
+          .prepare(
+            `UPDATE revisioned_records
+                SET value_json = '{'
+              WHERE record_type = 'candidate'
+                AND record_id = 'invalid-swallowed-in-read-transaction'`,
+          )
+          .run();
+      } finally {
+        corrupter.close();
+      }
+
+      assert.throws(
+        () =>
+          store.readTransaction((view) => {
+            try {
+              view.readRevisionedRecord("candidate", "invalid-swallowed-in-read-transaction");
+            } catch (error) {
+              assert.equal(error.code, "SQLITE_PERSISTED_JSON_INVALID");
+              error.code = "CALLBACK_REPLACED_ERROR_CODE";
+              Object.setPrototypeOf(error, null);
+            }
+            return { swallowed: true };
+          }),
+        expectCode("SQLITE_PERSISTED_JSON_INVALID"),
+      );
+      assert.equal(store.mode, SQLITE_STORE_MODE.SAFE_MODE);
+      assert.equal(store.safeModeReason.code, "SQLITE_PERSISTED_JSON_INVALID");
+    } finally {
+      store.close();
+    }
+  }));
+
 test("runtime revision corruption is detected on read and enters SAFE_MODE", () =>
   withDatabasePath("foundry-d01-revision-runtime-", (databasePath) => {
     const store = openSQLiteStateStore(databasePath);
@@ -374,6 +459,12 @@ const runtimeSchemaVersionDriftCases = [
   {
     name: "read",
     invoke: (store) => store.readRevisionedRecord("candidate", "version-drift"),
+    assertInitialResult: (operation) =>
+      assert.throws(operation, expectCode("SQLITE_SCHEMA_VERSION_MISMATCH")),
+  },
+  {
+    name: "read transaction",
+    invoke: (store) => store.readTransaction(() => null),
     assertInitialResult: (operation) =>
       assert.throws(operation, expectCode("SQLITE_SCHEMA_VERSION_MISMATCH")),
   },
@@ -442,3 +533,147 @@ for (const driftCase of runtimeSchemaVersionDriftCases) {
       }
     }));
 }
+
+test("another connection's corruption is caught before the next unrelated mutation", () =>
+  withDatabasePath("foundry-d01-external-corruption-before-mutation-", (databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      store.createRevisionedRecord({
+        recordType: "candidate",
+        recordId: "written-before-corruption",
+        value: { valid: true },
+      });
+
+      const corrupter = new DatabaseSync(databasePath);
+      try {
+        corrupter.exec("PRAGMA ignore_check_constraints = ON");
+        const update = corrupter
+          .prepare(
+            `UPDATE revisioned_records
+                SET value_json = '{'
+              WHERE record_type = 'candidate' AND record_id = 'written-before-corruption'`,
+          )
+          .run();
+        assert.equal(Number(update.changes), 1);
+      } finally {
+        corrupter.close();
+      }
+
+      assert.throws(
+        () =>
+          store.createRevisionedRecord({
+            recordType: "candidate",
+            recordId: "unrelated-record",
+            value: { valid: true },
+          }),
+        expectCode("SQLITE_PERSISTED_JSON_INVALID"),
+      );
+      assert.equal(store.mode, SQLITE_STORE_MODE.SAFE_MODE);
+      assert.equal(store.safeModeReason.code, "SQLITE_PERSISTED_JSON_INVALID");
+    } finally {
+      store.close();
+    }
+  }));
+
+test("another connection's revision corruption is caught before the next unrelated mutation", () =>
+  withDatabasePath("foundry-d01-external-revision-before-mutation-", (databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      store.createRevisionedRecord({
+        recordType: "candidate",
+        recordId: "revision-corrupted-elsewhere",
+        value: { valid: true },
+      });
+
+      const corrupter = new DatabaseSync(databasePath);
+      try {
+        corrupter.exec("PRAGMA ignore_check_constraints = ON");
+        const update = corrupter
+          .prepare(
+            `UPDATE revisioned_records
+                SET revision = 9007199254740992
+              WHERE record_type = 'candidate' AND record_id = 'revision-corrupted-elsewhere'`,
+          )
+          .run();
+        assert.equal(Number(update.changes), 1);
+      } finally {
+        corrupter.close();
+      }
+
+      assert.throws(
+        () =>
+          store.createRevisionedRecord({
+            recordType: "candidate",
+            recordId: "unrelated-after-revision-corruption",
+            value: { valid: true },
+          }),
+        expectCode("SQLITE_PERSISTED_REVISION_INVALID"),
+      );
+      assert.equal(store.mode, SQLITE_STORE_MODE.SAFE_MODE);
+      assert.equal(store.safeModeReason.code, "SQLITE_PERSISTED_REVISION_INVALID");
+    } finally {
+      store.close();
+    }
+  }));
+
+test("a healthy sequence of mutations does not rescan every persisted row", () =>
+  withDatabasePath("foundry-d01-mutation-scan-budget-", (databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      for (let index = 0; index < 40; index += 1) {
+        store.createRevisionedRecord({
+          recordType: "candidate",
+          recordId: `preexisting-${index}`,
+          value: { index, payload: "x".repeat(64) },
+        });
+      }
+
+      // A full rescan re-decodes every row, so its cost grows with the population
+      // while an admission check that trusts the unchanged `data_version` does
+      // not. Comparing the first mutations against the last ones keeps this a
+      // relative check rather than a wall-clock threshold.
+      const timeOneMutation = (recordId) => {
+        const start = process.hrtime.bigint();
+        store.createRevisionedRecord({
+          recordType: "candidate",
+          recordId,
+          value: { recordId, payload: "y".repeat(64) },
+        });
+        return Number(process.hrtime.bigint() - start) / 1e6;
+      };
+
+      const early = [];
+      for (let index = 0; index < 20; index += 1) early.push(timeOneMutation(`early-${index}`));
+      for (let index = 0; index < 400; index += 1) {
+        store.createRevisionedRecord({
+          recordType: "candidate",
+          recordId: `filler-${index}`,
+          value: { index, payload: "z".repeat(64) },
+        });
+      }
+      const late = [];
+      for (let index = 0; index < 20; index += 1) late.push(timeOneMutation(`late-${index}`));
+
+      const median = (values) => {
+        const sorted = [...values].sort((left, right) => left - right);
+        const middle = Math.floor(sorted.length / 2);
+        return sorted.length % 2 === 0
+          ? (sorted[middle - 1] + sorted[middle]) / 2
+          : sorted[middle];
+      };
+      const earlyMedian = median(early);
+      const lateMedian = median(late);
+
+      assert.ok(
+        lateMedian < earlyMedian * 4 + 1,
+        `mutation cost grew with the record population: ${earlyMedian}ms then ${lateMedian}ms`,
+      );
+      assert.equal(store.mode, SQLITE_STORE_MODE.ACTIVE);
+      assert.equal(
+        store.readRevisionedRecord("candidate", "late-19").value.recordId,
+        "late-19",
+      );
+    } finally {
+      store.close();
+    }
+  }));

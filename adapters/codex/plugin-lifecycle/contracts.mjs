@@ -2,15 +2,26 @@ import path from "node:path";
 import {
   FAILURE,
   LIMITS,
+  PRIVATE_ROOT_GUARANTEE,
   STATUS,
   LifecycleError,
   boundedJson,
+  canonicalJson,
+  compareUtf8,
   exactFields,
   fail,
   hashJson,
   isPlainObject,
   makeResult,
 } from "./core.mjs";
+
+const SNAPSHOT_METADATA_SCOPE = "PACKAGE_AND_PLUGIN_DATA_ROOTS";
+
+export const SNAPSHOT_METADATA_CLASSES = Object.freeze([
+  "entry_type",
+  "mode",
+  "path",
+]);
 
 function stableCapabilityId(value, label) {
   if (
@@ -30,6 +41,60 @@ function optionalCapabilityId(port, label) {
     fail(FAILURE.HOST_UNSUPPORTED, `${label} port is invalid`, STATUS.UNSUPPORTED);
   }
   return stableCapabilityId(port.capability_id, label);
+}
+
+function canonicalMetadataClassList(value, label, { requireNonEmpty = false } = {}) {
+  if (!Array.isArray(value) || (requireNonEmpty && value.length === 0) || value.length > 128) {
+    fail(FAILURE.HOST_UNSUPPORTED, `${label} cannot be enumerated`, STATUS.UNSUPPORTED);
+  }
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      item.length === 0 ||
+      item !== item.normalize("NFC") ||
+      item.trim() !== item ||
+      /[\u0000-\u001f\u007f]/u.test(item) ||
+      Buffer.byteLength(item, "utf8") > 256
+    ) fail(FAILURE.HOST_UNSUPPORTED, `${label} contains an invalid class`, STATUS.UNSUPPORTED);
+  }
+  const canonical = [...value].sort(compareUtf8);
+  if (new Set(value).size !== value.length || canonicalJson(value) !== canonicalJson(canonical)) {
+    fail(FAILURE.HOST_UNSUPPORTED, `${label} is not a canonical set`, STATUS.UNSUPPORTED);
+  }
+  return value;
+}
+
+export function validateSnapshotMetadataCoverage(value, label = "snapshot metadata coverage") {
+  if (value.metadata_scope !== SNAPSHOT_METADATA_SCOPE) {
+    fail(
+      FAILURE.HOST_UNSUPPORTED,
+      `${label} does not cover both package and PLUGIN_DATA roots`,
+      STATUS.UNSUPPORTED,
+    );
+  }
+  const applicable = canonicalMetadataClassList(
+    value.applicable_metadata_classes,
+    `${label} applicable classes`,
+    { requireNonEmpty: true },
+  );
+  const captured = canonicalMetadataClassList(
+    value.captured_metadata_classes,
+    `${label} captured classes`,
+  );
+  const unrepresented = canonicalMetadataClassList(
+    value.unrepresented_metadata_classes,
+    `${label} unrepresented classes`,
+  );
+  if (
+    canonicalJson(captured) !== canonicalJson(applicable) ||
+    unrepresented.length !== 0
+  ) fail(FAILURE.HOST_UNSUPPORTED, `${label} is incomplete`, STATUS.UNSUPPORTED);
+  return Object.freeze({
+    scope: SNAPSHOT_METADATA_SCOPE,
+    applicable,
+    captured,
+    unrepresented,
+  });
 }
 
 export function callCapabilityPort(port, method, payload, label) {
@@ -55,12 +120,6 @@ export function qualifyComposition(config) {
   const privateRootCapabilityId = optionalCapabilityId(config.privateRootPort, "private root");
   const dataSnapshotCapabilityId = optionalCapabilityId(config.dataSnapshotPort, "data snapshot");
   const quiescenceCapabilityId = optionalCapabilityId(config.quiescencePort, "quiescence");
-  const commandCapabilityId = config.commandPortInjected
-    ? optionalCapabilityId(config.commandPort, "command")
-    : null;
-  const conditionalMutationCapabilityId = config.commandPort.conditional_mutation_capability_id == null
-    ? null
-    : stableCapabilityId(config.commandPort.conditional_mutation_capability_id, "conditional mutation");
   const migrationCapabilityId = optionalCapabilityId(config.migrationPort, "migration");
   const trustCapabilityId = optionalCapabilityId(config.trustPort, "trust");
   const verificationCapabilityId = optionalCapabilityId(config.verificationPort, "verification");
@@ -88,7 +147,7 @@ export function qualifyComposition(config) {
     {
       lifecycle_root: config.lifecycleRoot,
       roots_hash: rootsHash,
-      required_guarantee: "OWNER_ONLY_LOCAL_PRIVATE_STORAGE",
+      required_guarantee: PRIVATE_ROOT_GUARANTEE,
     },
     "private root",
   );
@@ -111,7 +170,8 @@ export function qualifyComposition(config) {
     "qualify",
     {
       plugin_data_root: config.pluginDataRoot,
-      required_guarantee: "FULL_FILESYSTEM_BYTE_METADATA_SNAPSHOT",
+      required_guarantee:
+        "FULL_PACKAGE_AND_PLUGIN_DATA_FILESYSTEM_BYTE_METADATA_SNAPSHOT",
       max_entries: LIMITS.maxEntries,
       max_total_bytes: LIMITS.maxTreeBytes,
       max_file_bytes: LIMITS.maxFileBytes,
@@ -127,10 +187,15 @@ export function qualifyComposition(config) {
       "max_entries",
       "max_total_bytes",
       "max_file_bytes",
+      "metadata_scope",
+      "applicable_metadata_classes",
+      "captured_metadata_classes",
+      "unrepresented_metadata_classes",
       "receipt_hash",
     ],
     "data snapshot qualification",
   );
+  validateSnapshotMetadataCoverage(dataRaw, "data snapshot qualification");
   if (
     dataRaw.status !== "FULL_FILESYSTEM_SNAPSHOT" ||
     dataRaw.plugin_data_root !== config.pluginDataRoot ||
@@ -145,11 +210,31 @@ export function qualifyComposition(config) {
       max_entries: dataRaw.max_entries,
       max_total_bytes: dataRaw.max_total_bytes,
       max_file_bytes: dataRaw.max_file_bytes,
+      metadata_scope: dataRaw.metadata_scope,
+      applicable_metadata_classes: dataRaw.applicable_metadata_classes,
+      captured_metadata_classes: dataRaw.captured_metadata_classes,
+      unrepresented_metadata_classes: dataRaw.unrepresented_metadata_classes,
     })
   ) fail(FAILURE.HOST_UNSUPPORTED, "full-filesystem data snapshots cannot be established", STATUS.UNSUPPORTED);
+  if (!dataSnapshotPortReady(config.dataSnapshotPort)) {
+    fail(FAILURE.HOST_UNSUPPORTED, "qualified data snapshot capability is incomplete", STATUS.UNSUPPORTED);
+  }
   if (!quiescencePortReady(config.quiescencePort)) {
     fail(FAILURE.HOST_UNSUPPORTED, "qualified quiescence capability identity is unavailable", STATUS.UNSUPPORTED);
   }
+  if (!verificationPortReady(config.verificationPort)) {
+    fail(FAILURE.HOST_UNSUPPORTED, "installed verification capability is unavailable", STATUS.UNSUPPORTED);
+  }
+  // The default command port probes the real Codex binary lazily. Read its
+  // capability only after mandatory local operational ports have qualified,
+  // so an unsupported composition never touches the host first.
+  const commandCapabilityId = config.commandPortInjected
+    ? optionalCapabilityId(config.commandPort, "command")
+    : null;
+  const observedConditionalMutationCapabilityId = config.commandPort.conditional_mutation_capability_id;
+  const conditionalMutationCapabilityId = observedConditionalMutationCapabilityId == null
+    ? null
+    : stableCapabilityId(observedConditionalMutationCapabilityId, "conditional mutation");
   const binding = boundedJson(
     {
       lifecycle_root: {
@@ -164,6 +249,10 @@ export function qualifyComposition(config) {
       plugin_data: {
         path: config.pluginDataRoot,
         capability_id: dataRaw.capability_id,
+        metadata_scope: dataRaw.metadata_scope,
+        applicable_metadata_classes: dataRaw.applicable_metadata_classes,
+        captured_metadata_classes: dataRaw.captured_metadata_classes,
+        unrepresented_metadata_classes: dataRaw.unrepresented_metadata_classes,
       },
       codex_executable: {
         path: config.executable.path,
@@ -208,7 +297,7 @@ export function unsupportedCompositionPort(cause) {
   const failure = known ? cause.code : FAILURE.HOST_UNSUPPORTED;
   const requiredCapabilities = [
     "privateRootPort.capability_id/qualify/revalidate",
-    "dataSnapshotPort.capability_id/qualify/capture/compare/restore/reconcile/dispose",
+    "dataSnapshotPort.capability_id/qualify/capture/compare/restore/reconcile/dispose with complete package-and-PLUGIN_DATA metadata-class coverage",
     "quiescencePort.capability_id/acquire/revalidate/renew/recover/release/reconcile",
     "capability_id on each injected command/migration/trust/verification port",
     "commandPort.conditional_mutation_capability_id for destructive lifecycle calls",
@@ -338,8 +427,17 @@ export function dataSnapshotPortReady(port) {
     typeof port.capability_id === "string" &&
     port.capability_id.length > 0 &&
     ["qualify", "capture", "compare", "restore", "reconcile", "dispose"].every(
-    (name) => typeof port[name] === "function",
-  );
+      (name) => typeof port[name] === "function",
+    );
+}
+
+export function verificationPortReady(port) {
+  return isPlainObject(port) &&
+    typeof port.capability_id === "string" &&
+    port.capability_id.length > 0 &&
+    ["health", "replay", "integrity"].every(
+      (name) => typeof port[name] === "function",
+    );
 }
 
 export function validateMigrationReceipt(value, { operationId, ownerEpoch, effectId, planHash, phase }) {

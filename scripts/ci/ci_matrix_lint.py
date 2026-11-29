@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 from pathlib import Path
@@ -17,12 +18,21 @@ ACTION_PINS = {
     "actions/checkout": "d23441a48e516b6c34aea4fa41551a30e30af803",
     "actions/setup-node": "249970729cb0ef3589644e2896645e5dc5ba9c38",
     "actions/setup-python": "ece7cb06caefa5fff74198d8649806c4678c61a1",
-    "astral-sh/setup-uv": "94527f2e458b27549849d47d273a16bec83a01e9",
+    "astral-sh/setup-uv": "37802adc94f370d6bfd71619e3f0bf239e1f3b78",
     "actions/cache": "caa296126883cff596d87d8935842f9db880ef25",
 }
-EXPECTED_JOB_KEYS = frozenset({"name", "runs-on", "timeout-minutes", "strategy", "env", "steps"})
+CROSS_PLATFORM_JOB_ID = "cross-platform"
+DOCKER_JOB_ID = "linux-docker-integration"
+EXPECTED_JOB_IDS = frozenset({CROSS_PLATFORM_JOB_ID, DOCKER_JOB_ID})
+EXPECTED_JOB_KEYS = frozenset(
+    {"name", "runs-on", "timeout-minutes", "strategy", "env", "defaults", "steps"}
+)
 EXPECTED_STRATEGY_KEYS = frozenset({"fail-fast", "matrix"})
 EXPECTED_MATRIX_KEYS = frozenset({"os"})
+#: Every run step uses bash, whose GitHub Actions invocation stops at the first
+#: failing command.  The Windows default shell (pwsh) reports only the exit code
+#: of the last command in a multi-line step.
+EXPECTED_JOB_DEFAULTS = {"run": {"shell": "bash"}}
 EXPECTED_JOB_ENV_KEYS = frozenset(
     {
         "SOURCE_DATE_EPOCH",
@@ -30,16 +40,47 @@ EXPECTED_JOB_ENV_KEYS = frozenset(
         "NO_COLOR",
         "NPM_CONFIG_AUDIT",
         "NPM_CONFIG_FUND",
-        "NPM_CONFIG_CACHE",
-        "UV_CACHE_DIR",
     }
 )
+#: Contexts GitHub Actions makes available at each workflow location.  A job
+#: whose job-level keys reference another context (for example ``runner`` in
+#: ``jobs.<job_id>.env``) is rejected before any job starts.
+WORKFLOW_CONCURRENCY_CONTEXTS = frozenset({"github", "inputs", "vars"})
+JOB_LEVEL_CONTEXTS = {
+    "name": frozenset({"github", "needs", "strategy", "matrix", "vars", "inputs"}),
+    "runs-on": frozenset({"github", "needs", "strategy", "matrix", "vars", "inputs"}),
+    "timeout-minutes": frozenset({"github", "needs", "strategy", "matrix", "vars", "inputs"}),
+    "strategy": frozenset({"github", "needs", "vars", "inputs"}),
+    "env": frozenset({"github", "needs", "strategy", "matrix", "vars", "secrets", "inputs"}),
+    "defaults": frozenset({"github", "needs", "strategy", "matrix", "env", "vars", "inputs"}),
+}
+STEP_CONTEXTS = frozenset(
+    {
+        "github",
+        "needs",
+        "strategy",
+        "matrix",
+        "job",
+        "runner",
+        "env",
+        "vars",
+        "secrets",
+        "steps",
+        "inputs",
+    }
+)
+KNOWN_CONTEXTS = STEP_CONTEXTS | {"jobs"}
+EXPRESSION_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+CONTEXT_REFERENCE_RE = re.compile(r"(?<![\w.-])([A-Za-z_][\w-]*)\s*(?=[.\[])")
 EXPECTED_STEP_NAMES = (
     "Check out source",
     "Set up Node.js",
     "Set up Python",
     "Set up uv",
     "Restore disposable dependency cache",
+    "Configure dependency cache directories",
+    "Install pinned npm",
     "Verify pinned toolchain and lockfiles",
     "Install locked dependencies",
     "Validate CI and cache policy",
@@ -47,18 +88,61 @@ EXPECTED_STEP_NAMES = (
     "Run Python regression suite",
     "Compare independent builds",
 )
-ACTION_STEP_NAMES = frozenset(EXPECTED_STEP_NAMES[:5])
-RUN_STEP_NAMES = frozenset(EXPECTED_STEP_NAMES[5:])
+ACTION_STEP_NAMES = frozenset(
+    {
+        "Check out source",
+        "Set up Node.js",
+        "Set up Python",
+        "Set up uv",
+        "Restore disposable dependency cache",
+    }
+)
+RUN_STEP_NAMES = frozenset(EXPECTED_STEP_NAMES) - ACTION_STEP_NAMES
 ACTION_STEP_KEYS = frozenset({"name", "uses", "with"})
 RUN_STEP_KEYS = frozenset({"name", "run"})
 INSTALL_STEP_NAME = "Install locked dependencies"
 PYTEST_STEP_NAME = "Run Python regression suite"
+NPM_STEP_NAME = "Install pinned npm"
+CACHE_DIRECTORY_COMMANDS = (
+    'echo "NPM_CONFIG_CACHE=${{ runner.temp }}/efoundry-cache/npm" >> "$GITHUB_ENV"',
+    'echo "UV_CACHE_DIR=${{ runner.temp }}/efoundry-cache/uv" >> "$GITHUB_ENV"',
+)
 INSTALL_COMMANDS = (
     "npm ci --ignore-scripts",
     "uv sync --locked --extra dev --group skill-context --no-python-downloads",
 )
-PYTEST_COMMAND = "uv run --locked --group skill-context pytest tests -p no:cacheprovider"
+#: Tests that need a Linux Docker daemon.  Hosted macOS and Windows runners
+#: cannot run Linux containers, so the cross-platform suite deselects exactly
+#: these node IDs and the Linux Docker job runs every module that holds them.
+LINUX_DOCKER_TEST_NODES = (
+    "tests/recovery/state/test_postgres_backup_restore.py::"
+    "test_backup_restore_test_postgres_staging_restore_preserves_corrupt_source",
+)
+LINUX_DOCKER_TEST_MODULES = tuple(
+    sorted({node.split("::", 1)[0] for node in LINUX_DOCKER_TEST_NODES})
+)
+POSTGRES_IMAGE_SOURCE = "tests/recovery/state/test_postgres_backup_restore.py"
+PYTEST_COMMAND = "uv run --locked --group skill-context pytest tests -p no:cacheprovider" + "".join(
+    f" --deselect {node}" for node in LINUX_DOCKER_TEST_NODES
+)
+DOCKER_RUNNER = "ubuntu-24.04"
+DOCKER_JOB_KEYS = frozenset({"name", "runs-on", "timeout-minutes", "env", "defaults", "steps"})
+DOCKER_JOB_ENV_KEYS = frozenset({"SOURCE_DATE_EPOCH", "PYTHONHASHSEED", "NO_COLOR"})
+DOCKER_ACTION_STEP_NAMES = ("Check out source", "Set up Python", "Set up uv")
+DOCKER_STEP_NAMES = (
+    *DOCKER_ACTION_STEP_NAMES,
+    "Install locked dependencies",
+    "Pull pinned PostgreSQL image",
+    "Run Linux Docker integration tests",
+)
+DOCKER_PYTEST_COMMAND = (
+    "uv run --locked --group skill-context pytest "
+    + " ".join(LINUX_DOCKER_TEST_MODULES)
+    + " -p no:cacheprovider"
+)
+PINNED_IMAGE_RE = re.compile(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}")
 EXPECTED_RUN_COMMANDS = {
+    "Configure dependency cache directories": CACHE_DIRECTORY_COMMANDS,
     "Verify pinned toolchain and lockfiles": ("python scripts/build/check_locks.py",),
     INSTALL_STEP_NAME: INSTALL_COMMANDS,
     "Validate CI and cache policy": (
@@ -74,6 +158,7 @@ EXPECTED_RUN_COMMANDS = {
     "Compare independent builds": ("uv run --locked python scripts/build/double_build.py",),
 }
 REQUIRED_COMMANDS = (
+    *CACHE_DIRECTORY_COMMANDS,
     "python scripts/build/check_locks.py",
     *INSTALL_COMMANDS,
     "npm run check:structure",
@@ -97,12 +182,148 @@ def scalar(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def npm_install_command(toolchain: dict[str, Any]) -> str:
+    """The command that replaces the npm bundled with Node by the pinned npm."""
+    return f"npm install --global npm@{toolchain['tools']['npm']['version']}"
+
+
+def expression_contexts(value: Any) -> set[str]:
+    """Return the context names referenced by ``${{ }}`` expressions in a value."""
+    if isinstance(value, dict):
+        return set().union(*(expression_contexts(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(expression_contexts(item) for item in value))
+    contexts: set[str] = set()
+    for expression in EXPRESSION_RE.findall(scalar(value)):
+        without_strings = STRING_LITERAL_RE.sub("''", expression)
+        contexts.update(
+            name
+            for name in CONTEXT_REFERENCE_RE.findall(without_strings)
+            if name in KNOWN_CONTEXTS
+        )
+    return contexts
+
+
+def unavailable_context_failures(
+    location: str, value: Any, allowed: frozenset[str]
+) -> list[str]:
+    return [
+        f"{location} references context {name!r}, which GitHub Actions does not provide there"
+        for name in sorted(expression_contexts(value) - allowed)
+    ]
+
+
+def pinned_postgres_image(root: Path) -> str:
+    """Read the image digest the Docker integration test itself requires."""
+    tree = ast.parse((root / POSTGRES_IMAGE_SOURCE).read_text(encoding="utf-8"))
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "POSTGRES_IMAGE"
+            for target in statement.targets
+        ):
+            return str(ast.literal_eval(statement.value))
+    raise ValueError(f"{POSTGRES_IMAGE_SOURCE} does not define POSTGRES_IMAGE")
+
+
+def missing_docker_test_nodes(root: Path) -> list[str]:
+    """Deselected node IDs whose module no longer defines the named test."""
+    missing: list[str] = []
+    for node in LINUX_DOCKER_TEST_NODES:
+        module, function = node.split("::", 1)
+        path = root / module
+        defined = path.is_file() and any(
+            isinstance(statement, ast.FunctionDef) and statement.name == function
+            for statement in ast.parse(path.read_text(encoding="utf-8")).body
+        )
+        if not defined:
+            missing.append(node)
+    return missing
+
+
+def validate_docker_job(
+    job: Any,
+    root: Path,
+    toolchain: dict[str, Any],
+    expected_action_with: dict[str, dict[str, Any]],
+) -> list[str]:
+    """The Linux job must run exactly the tests the cross-platform suite deselects."""
+    prefix = DOCKER_JOB_ID
+    if not isinstance(job, dict):
+        return [f"missing jobs.{prefix}"]
+    failures: list[str] = []
+    if set(job) != DOCKER_JOB_KEYS:
+        failures.append(f"{prefix} job keys must match the reviewed allowlist exactly")
+    if job.get("runs-on") != DOCKER_RUNNER:
+        failures.append(f"{prefix} must run on {DOCKER_RUNNER}")
+    timeout = job.get("timeout-minutes")
+    if not isinstance(timeout, int) or not 1 <= timeout <= 30:
+        failures.append(f"{prefix} timeout-minutes must be between 1 and 30")
+    if job.get("defaults") != EXPECTED_JOB_DEFAULTS:
+        failures.append(f"{prefix} job defaults must set every run step shell to bash")
+    environment = job.get("env") if isinstance(job.get("env"), dict) else {}
+    if set(environment) != DOCKER_JOB_ENV_KEYS:
+        failures.append(f"{prefix} job env keys must match the reviewed allowlist exactly")
+    if scalar(environment.get("SOURCE_DATE_EPOCH")) != str(toolchain.get("source_date_epoch")):
+        failures.append(f"{prefix} SOURCE_DATE_EPOCH must match toolchain-lock.json")
+    if scalar(environment.get("PYTHONHASHSEED")) != "0":
+        failures.append(f"{prefix} PYTHONHASHSEED must be fixed to 0")
+    for key, allowed_contexts in JOB_LEVEL_CONTEXTS.items():
+        failures.extend(
+            unavailable_context_failures(f"{prefix} {key}", job.get(key), allowed_contexts)
+        )
+
+    image = pinned_postgres_image(root)
+    if not PINNED_IMAGE_RE.fullmatch(image):
+        failures.append(f"{POSTGRES_IMAGE_SOURCE} POSTGRES_IMAGE must be pinned by digest")
+    failures.extend(
+        f"deselected Docker test no longer exists: {node}"
+        for node in missing_docker_test_nodes(root)
+    )
+    expected_run_commands = {
+        "Install locked dependencies": (INSTALL_COMMANDS[1],),
+        "Pull pinned PostgreSQL image": (f"docker pull {image}",),
+        "Run Linux Docker integration tests": (DOCKER_PYTEST_COMMAND,),
+    }
+
+    steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+    observed_names = tuple(step.get("name") if isinstance(step, dict) else None for step in steps)
+    if observed_names != DOCKER_STEP_NAMES:
+        failures.append(f"{prefix} step names must match the reviewed order exactly")
+    for step in steps:
+        if not isinstance(step, dict):
+            failures.append(f"{prefix} every workflow step must be an object")
+            continue
+        name = step.get("name")
+        failures.extend(
+            unavailable_context_failures(f"{prefix} step {name!r}", step, STEP_CONTEXTS)
+        )
+        if name in DOCKER_ACTION_STEP_NAMES:
+            if set(step) != ACTION_STEP_KEYS:
+                failures.append(f"{prefix} {name} step keys must be exactly {sorted(ACTION_STEP_KEYS)}")
+            action, _separator, revision = scalar(step.get("uses")).rpartition("@")
+            if ACTION_PINS.get(action) != revision:
+                failures.append(f"{prefix} {name} must use a reviewed action pinned to its commit")
+            if step.get("with") != expected_action_with.get(name):
+                failures.append(f"{prefix} {name} step with mapping must match the reviewed values exactly")
+        elif name in expected_run_commands:
+            if set(step) != RUN_STEP_KEYS:
+                failures.append(f"{prefix} {name} step keys must be exactly {sorted(RUN_STEP_KEYS)}")
+            run = step.get("run")
+            observed_commands = tuple(run.splitlines()) if isinstance(run, str) else ()
+            if observed_commands != expected_run_commands[name]:
+                failures.append(f"{prefix} {name} step must contain exactly the reviewed command sequence")
+    return failures
+
+
 def validate(root: Path) -> dict[str, Any]:
     failures: list[str] = []
     workflow_path = root / WORKFLOW_PATH
     workflow_text = workflow_path.read_text(encoding="utf-8")
     workflow = load_yaml(workflow_path)
     toolchain = json.loads((root / "toolchains/toolchain-lock.json").read_text(encoding="utf-8"))
+    npm_command = npm_install_command(toolchain)
+    expected_run_commands = {**EXPECTED_RUN_COMMANDS, NPM_STEP_NAME: (npm_command,)}
+    required_commands = (*REQUIRED_COMMANDS, npm_command)
 
     if "if" in workflow:
         failures.append("workflow may not define if")
@@ -118,20 +339,31 @@ def validate(root: Path) -> dict[str, Any]:
     for trigger in ("push", "pull_request", "workflow_dispatch"):
         if not re.search(rf"(?m)^  {re.escape(trigger)}\s*:\s*$", workflow_text):
             failures.append(f"workflow is missing required trigger {trigger}")
+    failures.extend(
+        unavailable_context_failures(
+            "workflow concurrency",
+            workflow.get("concurrency"),
+            WORKFLOW_CONCURRENCY_CONTEXTS,
+        )
+    )
 
     jobs = workflow.get("jobs")
-    if isinstance(jobs, dict) and set(jobs) != {"cross-platform"}:
-        failures.append("workflow jobs must contain only cross-platform")
-    job = jobs.get("cross-platform") if isinstance(jobs, dict) else None
+    if isinstance(jobs, dict) and set(jobs) != EXPECTED_JOB_IDS:
+        failures.append(f"workflow jobs must be exactly {sorted(EXPECTED_JOB_IDS)}")
+    job = jobs.get(CROSS_PLATFORM_JOB_ID) if isinstance(jobs, dict) else None
     if not isinstance(job, dict):
         failures.append("missing jobs.cross-platform")
         job = {}
     if "if" in job:
         failures.append("cross-platform job may not define if")
-    if "defaults" in job:
-        failures.append("cross-platform job may not define defaults")
+    if job.get("defaults") != EXPECTED_JOB_DEFAULTS:
+        failures.append("cross-platform job defaults must set every run step shell to bash")
     if set(job) != EXPECTED_JOB_KEYS:
         failures.append("cross-platform job keys must match the reviewed allowlist exactly")
+    for key, allowed_contexts in JOB_LEVEL_CONTEXTS.items():
+        failures.extend(
+            unavailable_context_failures(f"cross-platform {key}", job.get(key), allowed_contexts)
+        )
     if job.get("runs-on") != "${{ matrix.os }}":
         failures.append("cross-platform job must run on matrix.os")
     if job.get("continue-on-error") is not None:
@@ -173,6 +405,11 @@ def validate(root: Path) -> dict[str, Any]:
     for step in steps:
         if not isinstance(step, dict):
             continue
+        failures.extend(
+            unavailable_context_failures(
+                f"step {step.get('name')!r}", step, STEP_CONTEXTS
+            )
+        )
         name = step.get("name")
         if not isinstance(name, str):
             continue
@@ -221,8 +458,17 @@ def validate(root: Path) -> dict[str, Any]:
         if not isinstance(values, dict) or values != expected_with:
             failures.append(f"{name} step with mapping must match the reviewed values exactly")
 
+    failures.extend(
+        validate_docker_job(
+            jobs.get(DOCKER_JOB_ID) if isinstance(jobs, dict) else None,
+            root,
+            toolchain,
+            expected_action_with,
+        )
+    )
+
     step_positions: dict[str, int] = {}
-    for name, expected_commands in EXPECTED_RUN_COMMANDS.items():
+    for name, expected_commands in expected_run_commands.items():
         named_steps = [
             (index, step)
             for index, step in enumerate(steps)
@@ -300,7 +546,7 @@ def validate(root: Path) -> dict[str, Any]:
     if not isinstance(checkout_with, dict) or checkout_with.get("persist-credentials") is not False:
         failures.append("checkout must disable persisted credentials")
 
-    for required in REQUIRED_COMMANDS:
+    for required in required_commands:
         observed_count = command_lines.count(required)
         if observed_count != 1:
             failures.append(
@@ -315,7 +561,7 @@ def validate(root: Path) -> dict[str, Any]:
         "runners": runners,
         "action_pins": observed_actions,
         "action_counts": action_counts,
-        "required_commands": list(REQUIRED_COMMANDS),
+        "required_commands": list(required_commands),
         "failures": failures,
     }
 

@@ -189,15 +189,29 @@ const verifyAgentProjection = async (
   const agentPath = skill.path.replace(/SKILL\.md$/u, "agents/openai.yaml");
   const file = await readCanonicalFile(pluginRoot, agentPath, "skills");
   const expectedImplicit = skill.allow_implicit_invocation ? "true" : "false";
+  const markerMatches = [
+    ...file.text.matchAll(/^# foundry-routing-v1$/gmu),
+  ];
+  const projectionMatches = [
+    ...file.text.matchAll(
+      /^# foundry-routing-v1\n#policy:\n#  invocation_disposition: ([A-Z_]+)\n#  sensitive: (true|false)\n#  side_effecting: (true|false)$/gmu,
+    ),
+  ];
   const dispositionMatches = [
-    ...file.text.matchAll(/^  invocation_disposition: ([A-Z_]+)$/gmu),
+    ...file.text.matchAll(/^#  invocation_disposition: ([A-Z_]+)$/gmu),
   ].map((entry) => entry[1]);
+  const uncommentedDispositionMatches = [
+    ...file.text.matchAll(/^  invocation_disposition: ([A-Z_]+)$/gmu),
+  ];
   const implicitMatches = [
     ...file.text.matchAll(/^  allow_implicit_invocation: (true|false)$/gmu),
   ].map((entry) => entry[1]);
   if (
+    markerMatches.length !== 1 ||
+    projectionMatches.length !== 1 ||
     dispositionMatches.length !== 1 ||
     dispositionMatches[0] !== skill.invocation_disposition ||
+    uncommentedDispositionMatches.length !== 0 ||
     implicitMatches.length !== 1 ||
     implicitMatches[0] !== expectedImplicit
   ) {

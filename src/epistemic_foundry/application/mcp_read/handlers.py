@@ -9,6 +9,8 @@ Concealing tools answer failed authorization scoping with the same
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -86,9 +88,9 @@ class ReadToolHandler:
             if outcome.data is not None or outcome.reason is not None:
                 raise McpContractError(
                     "INTERNAL",
-                    "EMPTY_CONFIRMED requires data=None and reason=None",
+                    "EMPTY_CONFIRMED requires null data and degradation reason",
                 )
-        elif outcome.state == "DEGRADED" and (
+        elif outcome.state == WireToken.DEGRADED.value and (
             outcome.reason is None or outcome.reason == ""
         ):
             raise McpContractError(

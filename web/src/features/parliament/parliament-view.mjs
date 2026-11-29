@@ -71,6 +71,7 @@ export const BRIEF_ROLES = OBJECT_FREEZE([
   "deductivist",
   "causal_auditor",
   "novelty_examiner",
+  "dependency_auditor",
   "abductive_mediator",
   "bias_auditor",
   "other",

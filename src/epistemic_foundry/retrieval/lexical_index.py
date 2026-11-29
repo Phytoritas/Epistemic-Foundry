@@ -9,17 +9,15 @@ instead of an assumption.
 Three properties are load-bearing and are what the tests pin:
 
 * **Content-addressed scope.** `build_index` returns a corpus snapshot identity
-  computed from the per-document SHA-256 digests, following the convention in
-  ``runs/forge-hexose-gs-20260802/retrieve.py``: documents sorted by
+  computed from the per-document SHA-256 digests. Documents are sorted by
   ``document_id``, their hex digests concatenated, and that string hashed. A
   receipt naming this snapshot names exactly the documents that were searched,
   so `SEARCHED_NONE` is bounded and checkable rather than a claim about the
   world.
 * **Verifiable offsets.** Document text is stored exactly as
-  ``path.read_text(encoding="utf-8", errors="replace")`` produces it — the same
-  read used by ``runs/forge-hexose-gs-20260802/quote_locator.py`` — so every
-  returned ``char_start``/``char_end`` re-extracts its quote byte-exactly from
-  the file. A span that cannot be re-extracted is not evidence.
+  ``path.read_text(encoding="utf-8", errors="replace")`` produces it.
+  A reader can slice that text at the returned ``char_start`` and ``char_end``
+  to retrieve the quoted passage.
 * **Determinism.** No clock, no randomness, no locale-dependent ordering. Ranked
   output is ordered by ``(-bm25_score, document_id)`` in both SQL and Python, so
   an identical corpus produces byte-identical results.
@@ -41,12 +39,15 @@ Known bounds, stated rather than hidden:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
+
+from epistemic_foundry.domain.vocabularies import WireToken
 
 #: Bumped whenever the on-disk layout changes; a mismatch forces a rebuild.
 SCHEMA_VERSION = "1"
@@ -63,6 +64,82 @@ DEFAULT_LIMIT = 25
 NESTED_DOCUMENT_NAME = "text.md"
 #: Flat fallback layout: ``<root>/<document_id>.md`` or ``.txt``.
 FLAT_SUFFIXES = (".md", ".txt")
+
+# The installed MCP binds only the published ``docs/papers`` tree.  These
+# reserved markers are an additional fail-closed boundary: a holdout or sealed
+# document accidentally placed below that tree is not admitted to a public
+# retrieval snapshot or index.
+_NON_PUBLIC_MARKER = re.compile(
+    r"(?:^|[._\-])(hidden|holdout|private|restricted|sealed)(?:$|[._\-])",
+    re.IGNORECASE,
+)
+
+_PUBLIC_POLICY_KEYS = {
+    "schema_version",
+    "policy_id",
+    "corpus_root_relative",
+    "document_layout",
+    "confidentiality",
+    "deny_dot_prefixed_entries",
+    "deny_reserved_markers",
+    "deny_symlinks",
+}
+_PUBLIC_POLICY_MARKERS = [
+    "hidden",
+    WireToken.LOWER_HOLDOUT.value,
+    "private",
+    WireToken.LOWER_RESTRICTED.value,
+    "sealed",
+]
+
+
+def _is_linklike(path: Path) -> bool:
+    """Reject symlinks and Windows junctions at the public-corpus boundary."""
+    junction_probe = getattr(path, "is_junction", None)
+    return path.is_symlink() or (
+        callable(junction_probe) and bool(junction_probe())
+    )
+
+
+def _load_public_corpus_policy(policy_path: Path, corpus_root: Path) -> dict[str, Any]:
+    path = Path(policy_path)
+    if not path.is_file() or _is_linklike(path):
+        raise LexicalIndexError("public corpus policy is missing or is a symlink")
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise LexicalIndexError("public corpus policy is not canonical JSON") from error
+    if type(policy) is not dict or set(policy) != _PUBLIC_POLICY_KEYS:
+        raise LexicalIndexError("public corpus policy fields are invalid")
+    if (
+        policy["schema_version"] != 1
+        or policy["policy_id"] != "PAPER-CURATION-PUBLISHED-DOCS-V1"
+        or policy["corpus_root_relative"] != "docs/papers"
+        or policy["document_layout"] != "one-level-directory/text.md"
+        or policy["confidentiality"] != WireToken.LOWER_PUBLIC.value
+        or policy["deny_dot_prefixed_entries"] is not True
+        or policy["deny_reserved_markers"] != _PUBLIC_POLICY_MARKERS
+        or policy["deny_symlinks"] is not True
+    ):
+        raise LexicalIndexError("public corpus policy is not the installed allowlist policy")
+    declared_root = Path(corpus_root)
+    if _is_linklike(declared_root) or _is_linklike(declared_root.parent):
+        raise LexicalIndexError("public corpus root traverses a link or junction")
+    root = declared_root.resolve()
+    if tuple(part.casefold() for part in root.parts[-2:]) != ("docs", "papers"):
+        raise LexicalIndexError("public corpus root does not match the authority policy")
+    return policy
+
+
+def _public_corpus_path(document_id: str, path: Path) -> bool:
+    if (
+        document_id.startswith(".")
+        or _NON_PUBLIC_MARKER.search(document_id) is not None
+        or _is_linklike(path)
+        or _is_linklike(path.parent)
+    ):
+        return False
+    return True
 
 _DDL = """
 CREATE TABLE index_meta (
@@ -158,7 +235,11 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def iter_corpus_paths(corpus_root: Path) -> Iterator[tuple[str, Path]]:
+def iter_corpus_paths(
+    corpus_root: Path,
+    *,
+    public_corpus_policy: Path | None = None,
+) -> Iterator[tuple[str, Path]]:
     """Yield ``(document_id, path)`` in ``document_id`` order.
 
     The nested ``<root>/<document_id>/text.md`` layout wins when present so the
@@ -168,10 +249,20 @@ def iter_corpus_paths(corpus_root: Path) -> Iterator[tuple[str, Path]]:
     root = Path(corpus_root)
     if not root.is_dir():
         raise LexicalIndexError(f"corpus root is not a directory: {root}")
+    if public_corpus_policy is not None:
+        _load_public_corpus_policy(public_corpus_policy, root)
+        admitted = {
+            path.parent.name: path
+            for path in root.glob(f"*/{NESTED_DOCUMENT_NAME}")
+            if path.is_file() and _public_corpus_path(path.parent.name, path)
+        }
+        for document_id in sorted(admitted):
+            yield document_id, admitted[document_id]
+        return
     nested = {
         path.parent.name: path
         for path in root.glob(f"*/{NESTED_DOCUMENT_NAME}")
-        if path.is_file()
+        if path.is_file() and _public_corpus_path(path.parent.name, path)
     }
     if nested:
         for document_id in sorted(nested):
@@ -180,16 +271,27 @@ def iter_corpus_paths(corpus_root: Path) -> Iterator[tuple[str, Path]]:
     flat = {
         path.stem: path
         for path in root.iterdir()
-        if path.is_file() and path.suffix in FLAT_SUFFIXES
+        if (
+            path.is_file()
+            and path.suffix in FLAT_SUFFIXES
+            and _public_corpus_path(path.stem, path)
+        )
     }
     for document_id in sorted(flat):
         yield document_id, flat[document_id]
 
 
-def load_corpus(corpus_root: Path) -> list[CorpusDocument]:
+def load_corpus(
+    corpus_root: Path,
+    *,
+    public_corpus_policy: Path | None = None,
+) -> list[CorpusDocument]:
     """Read every corpus document once, in deterministic ``document_id`` order."""
     documents: list[CorpusDocument] = []
-    for document_id, path in iter_corpus_paths(corpus_root):
+    for document_id, path in iter_corpus_paths(
+        corpus_root,
+        public_corpus_policy=public_corpus_policy,
+    ):
         body = read_document_text(path)
         documents.append(
             CorpusDocument(
@@ -205,9 +307,8 @@ def load_corpus(corpus_root: Path) -> list[CorpusDocument]:
 def corpus_snapshot_digest(documents: Sequence[CorpusDocument]) -> str:
     """Hex digest binding the exact set and content of indexed documents.
 
-    Follows ``runs/forge-hexose-gs-20260802/retrieve.py``: units sorted by
-    ``document_id``, their hex digests concatenated, and the concatenation
-    hashed. Adding, removing, or editing any document changes this value, which
+    Units are sorted by ``document_id``, their hex digests concatenated, and
+    the concatenation hashed. Adding, removing, or editing any document changes this value, which
     is why a receipt carrying it bounds an absence claim.
     """
     ordered = sorted(documents, key=lambda unit: unit.document_id)
@@ -340,6 +441,7 @@ def build_index(
     db_path: Path,
     *,
     rebuild: bool = False,
+    public_corpus_policy: Path | None = None,
 ) -> dict[str, Any]:
     """Build (or reuse) the FTS5 index over ``corpus_root`` at ``db_path``.
 
@@ -355,7 +457,10 @@ def build_index(
     """
     corpus_root = Path(corpus_root)
     db_path = Path(db_path)
-    documents = load_corpus(corpus_root)
+    documents = load_corpus(
+        corpus_root,
+        public_corpus_policy=public_corpus_policy,
+    )
     if not documents:
         raise LexicalIndexError(f"no indexable documents under {corpus_root}")
     snapshot_id, corpus_snapshot_hash = snapshot_identifiers(documents)

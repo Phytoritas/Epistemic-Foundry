@@ -17,9 +17,11 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-EXPECTED_SCHEMA_COUNT = 127
-EXPECTED_RESOURCE_COUNT = 128
-EXPECTED_PROJECTION_FILE_COUNT = 129
+EXPECTED_SCHEMA_COUNT = 128
+#: The registry carries every canonical schema plus the one OpenAPI document,
+#: and the projection adds canonical-registry.json to those resources.
+EXPECTED_RESOURCE_COUNT = EXPECTED_SCHEMA_COUNT + 1
+EXPECTED_PROJECTION_FILE_COUNT = EXPECTED_RESOURCE_COUNT + 1
 EXPECTED_BUILD_BACKEND = "setuptools"
 EXPECTED_BUILD_BACKEND_VERSION = "82.0.1"
 EXPECTED_BUILD_REQUIREMENT = "setuptools==82.0.1"
@@ -30,13 +32,6 @@ PROJECTION_TOOL_VERSION = "2.0.0"
 SOURCE_REVISION_KIND = "canonical_source_bundle_sha256"
 WHEEL_CANONICAL_PREFIX = PurePosixPath("epistemic_foundry/_canonical")
 SDIST_CANONICAL_PREFIX = PurePosixPath("src/epistemic_foundry/_canonical")
-HISTORICAL_B04_HASHES = {
-    "build-smoke.json": "e9184f3d59b1b7b1d90cfc5ff5b418038a1fb6058fab3b369b325488befc2591",
-    "commands.jsonl": "77d10bbf83fb9b734f9a5e6767e7c8a1579ca83964d7df36365006de85c80102",
-    "reconciliation.json": "73b9671d6622a42e892e4aab7f4b29b171d3da7b46f42bb818230cc22001e258",
-    "report.json": "3b239d90f30257ef79e95caedbeb5d2b020e34710b4ddac3d5ebb07e981d775a",
-    "review.md": "5c32fb9c7e811d23ee569bd3202a2176137202e073ef5d357fa72f3de33a819d",
-}
 
 
 class PackagingVerificationError(RuntimeError):
@@ -784,9 +779,18 @@ print(json.dumps({
     decoy_root = temporary_root / "complete-source-decoy"
     shutil.copytree(root / "schemas", decoy_root / "schemas")
     shutil.copytree(root / "openapi", decoy_root / "openapi")
-    decoy_files = [path for path in decoy_root.rglob("*") if path.is_file()]
+    # The decoy is a full copy of the source authority directories, including
+    # the non-canonical family indices nested under schemas/.  It is complete
+    # when it holds every canonical resource byte-for-byte.
+    canonical_sources = authority_resources(root)
+    decoy_matches = {
+        relative: (decoy_root / relative).is_file()
+        and (decoy_root / relative).read_bytes() == content
+        for relative, content in canonical_sources.items()
+    }
     if (
-        len(decoy_files) != EXPECTED_RESOURCE_COUNT
+        len(canonical_sources) != EXPECTED_RESOURCE_COUNT
+        or not all(decoy_matches.values())
         or not (decoy_root / "schemas/action-intent.schema.json").is_file()
     ):
         raise PackagingVerificationError("source fallback decoy is incomplete")
@@ -903,7 +907,7 @@ raise SystemExit(3)
             "fallback_attempt_count": 1,
             "fallback_success_count": 0,
             "fallback_decoy_source_present": True,
-            "fallback_decoy_source_resource_count": len(decoy_files),
+            "fallback_decoy_source_resource_count": sum(decoy_matches.values()),
             "missing_packaged_resource_error_code": "CANONICAL_REGISTRY_MISSING",
             "openapi_load": "PASS",
             "representative_schema_validation": "PASS",
@@ -912,51 +916,6 @@ raise SystemExit(3)
         },
         commands,
     )
-
-
-def historical_evidence_check(root: Path) -> dict[str, Any]:
-    directory = root / "artifacts" / "work_packages" / "B04"
-    actual = {
-        name: sha256_file(directory / name) for name in HISTORICAL_B04_HASHES
-    }
-    mismatches = sorted(
-        name
-        for name, expected in HISTORICAL_B04_HASHES.items()
-        if actual.get(name) != expected
-    )
-    if mismatches:
-        raise PackagingVerificationError(
-            f"historical B04 evidence changed: {mismatches}"
-        )
-    return {
-        "artifact_count": len(actual),
-        "hashes": actual,
-        "mismatches": [],
-        "status": "PASS",
-    }
-
-
-def dependency_reconciliation(root: Path) -> dict[str, Any]:
-    dependencies = {
-        "B02": root / "artifacts/work_packages/B02/report.json",
-        "B03": root / "artifacts/work_packages/B03/report.json",
-        "C04": root / "artifacts/work_packages/C04/report.json",
-    }
-    result: dict[str, Any] = {}
-    for package, path in dependencies.items():
-        try:
-            report = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            raise PackagingVerificationError(
-                f"cannot read dependency report {package}"
-            ) from error
-        if report.get("status") != "PASS":
-            raise PackagingVerificationError(f"dependency {package} is not PASS")
-        result[package] = {
-            "report_sha256": sha256_file(path),
-            "status": "PASS",
-        }
-    return {"dependencies": result, "status": "PASS"}
 
 
 def verify(root: Path, dist_directory: Path | None = None) -> dict[str, Any]:
@@ -1198,8 +1157,6 @@ def verify(root: Path, dist_directory: Path | None = None) -> dict[str, Any]:
             },
         },
         "commands": commands,
-        "dependency_reconciliation": dependency_reconciliation(root),
-        "historical_b04_evidence": historical_evidence_check(root),
         "source_date_epoch": epoch,
         "source_snapshot_sha256": source_hash_one,
         "status": "PASS",

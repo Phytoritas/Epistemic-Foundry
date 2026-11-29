@@ -35,7 +35,10 @@ import * as authSource from "../../web/src/app/auth.mjs";
 import * as shellSource from "../../web/src/app/shell.mjs";
 import * as recordHashSource from "../../web/src/app/record-hash.mjs";
 import * as healthSource from "../../web/src/features/health/health-view.mjs";
+import * as healthRuntimeAdapterSource from "../../web/src/features/health/health-runtime-adapter.mjs";
+import * as healthViewRuntimeSource from "../../web/src/features/health/health-view-runtime.mjs";
 import * as atlasSource from "../../web/src/features/atlas/atlas-view.mjs";
+import * as atlasRuntimeAdapterSource from "../../web/src/features/atlas/atlas-runtime-adapter.mjs";
 import * as parliamentSource from "../../web/src/features/parliament/parliament-view.mjs";
 import * as aporiaSource from "../../web/src/features/aporia/aporia-view.mjs";
 import * as passportSource from "../../web/src/features/passport/passport-view.mjs";
@@ -223,8 +226,16 @@ export const recordSurfaces = [
  * the same implementations, never a hand-written packaged fork.
  */
 export const moduleParityCases = [
-  { feature: "health", sources: [healthSource], barrel: healthBarrel },
-  { feature: "atlas", sources: [atlasSource], barrel: atlasBarrel },
+  {
+    feature: "health",
+    sources: [healthSource, healthRuntimeAdapterSource, healthViewRuntimeSource],
+    barrel: healthBarrel,
+  },
+  {
+    feature: "atlas",
+    sources: [atlasSource, atlasRuntimeAdapterSource],
+    barrel: atlasBarrel,
+  },
   { feature: "parliament", sources: [parliamentSource], barrel: parliamentBarrel },
   { feature: "aporia", sources: [aporiaSource], barrel: aporiaBarrel },
   { feature: "passport", sources: [passportSource], barrel: passportBarrel },

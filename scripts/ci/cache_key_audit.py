@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,15 @@ EXPECTED_PATHS = {
     "${{ runner.temp }}/efoundry-cache/npm",
     "${{ runner.temp }}/efoundry-cache/uv",
 }
+#: Package-manager cache variables and the restored path each must name.  The
+#: ``runner`` context is unavailable in job-level ``env``, so a step exports
+#: them through ``$GITHUB_ENV`` before the first package-manager command.
+EXPECTED_CACHE_ENVIRONMENT = {
+    "NPM_CONFIG_CACHE": "${{ runner.temp }}/efoundry-cache/npm",
+    "UV_CACHE_DIR": "${{ runner.temp }}/efoundry-cache/uv",
+}
+GITHUB_ENV_EXPORT_RE = re.compile(r'^echo "([A-Z_]+)=(.*)" >> "\$GITHUB_ENV"$')
+PACKAGE_MANAGER_COMMAND_RE = re.compile(r"^(?:npm|uv)\b|\bcheck_locks\.py\b")
 REQUIRED_HASH_INPUTS = {
     "package-lock.json",
     "uv.lock",
@@ -50,6 +60,10 @@ def list_paths(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(item).strip() for item in value if str(item).strip()]
     return []
+
+
+def run_lines(step: dict[str, Any]) -> list[str]:
+    return [line.strip() for line in str(step.get("run") or "").splitlines() if line.strip()]
 
 
 def validate(root: Path) -> dict[str, Any]:
@@ -102,13 +116,33 @@ def validate(root: Path) -> dict[str, Any]:
         failures.append("cache miss must remain non-fatal")
 
     environment = job.get("env") if isinstance(job.get("env"), dict) else {}
-    expected_environment = {
-        "NPM_CONFIG_CACHE": "${{ runner.temp }}/efoundry-cache/npm",
-        "UV_CACHE_DIR": "${{ runner.temp }}/efoundry-cache/uv",
-    }
-    for name, expected in expected_environment.items():
-        if environment.get(name) != expected:
-            failures.append(f"{name} must point to the reviewed disposable cache path")
+    exports: dict[str, list[tuple[int, str]]] = {}
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        for line in run_lines(step):
+            match = GITHUB_ENV_EXPORT_RE.fullmatch(line)
+            if match:
+                exports.setdefault(match.group(1), []).append((index, match.group(2)))
+    first_package_manager_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step, dict)
+            and any(PACKAGE_MANAGER_COMMAND_RE.search(line) for line in run_lines(step))
+        ),
+        -1,
+    )
+    for name, expected in EXPECTED_CACHE_ENVIRONMENT.items():
+        if name in environment:
+            failures.append(f"{name} must not be set in job env, where the runner context is unavailable")
+        exported = exports.get(name, [])
+        if [value for _index, value in exported] != [expected]:
+            failures.append(f"{name} must be exported once to the reviewed disposable cache path")
+            continue
+        export_index = exported[0][0]
+        if first_package_manager_index < 0 or export_index >= first_package_manager_index:
+            failures.append(f"{name} must be exported before the first package-manager command")
 
     cache_index = steps.index(cache_step) if cache_step in steps else -1
     install_index = next(

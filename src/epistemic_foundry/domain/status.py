@@ -79,7 +79,7 @@ class CapabilityStatus(_StrEnum):
 
 
 class ExitStatus(_StrEnum):
-    """Typed exit vocabulary (MASTER_EXECUTION_PROMPT.md section 10).
+    """Typed outcomes returned by command-line checks.
 
     A truthful stop is part of the product: `BLOCKED`, `SPEC_GAP`, and
     `UNDERDETERMINED` are legitimate terminal answers, never placeholders to

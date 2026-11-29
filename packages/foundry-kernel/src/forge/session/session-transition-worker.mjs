@@ -46,7 +46,7 @@ const TRANSITION_REQUEST_SCHEMA_REF =
 const TRANSITION_REQUEST_PROVENANCE_ID = "PROV-T02-forge-transition-request";
 const TRANSITION_REQUEST_ENCRYPTION_KEY_REF = "local://t02-forge-transition-request";
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/u;
-const UNSIGNED_DECIMAL_PATTERN = /^(?:0|[1-9][0-9]*)$/u;
+const UNSIGNED_DECIMAL_PATTERN = /^(?:0|[1-9][0-9]*)(?![\s\S])/u;
 const OUTER_PHASE_TO_FORGE = OBJECT_FREEZE({
   FRAME: "F",
   OBSERVE: "O",
@@ -202,11 +202,17 @@ const requireUniqueStrings = (
 
 const requireUnsignedRevision = (candidate, label) => {
   if (typeof candidate !== "string" || !UNSIGNED_DECIMAL_PATTERN.test(candidate)) {
-    fail("SESSION_TRANSITION_BINDING_MISMATCH", `${label} is not canonical unsigned decimal`);
+    fail(
+      "SESSION_TRANSITION_INPUT_INVALID",
+      `${label} is not canonical unsigned decimal`,
+    );
   }
   const value = Number(candidate);
   if (!NUMBER_IS_SAFE_INTEGER(value) || value < 0 || String(value) !== candidate) {
-    fail("SESSION_TRANSITION_BINDING_MISMATCH", `${label} is outside the safe revision range`);
+    fail(
+      "SESSION_TRANSITION_INPUT_INVALID",
+      `${label} is outside the safe revision range`,
+    );
   }
   return value;
 };
@@ -346,10 +352,22 @@ const resolveTransitionRequestArtifact = (artifactStore, artifactId) => {
     bytes = artifactStore.readArtifact(artifactId);
     manifest = artifactStore.readManifest(artifactId);
   } catch (error) {
+    // An artifact that was never sealed is a caller-correctable missing
+    // prerequisite; retrying the same reference can never succeed. Storage and
+    // integrity failures keep the retryable lane, so only the exact not-found
+    // condition is separated here.
+    const causeCode = error?.code ?? error?.name ?? "unknown";
+    if (causeCode === "ARTIFACT_NOT_FOUND") {
+      fail(
+        "SESSION_TRANSITION_ARTIFACT_NOT_FOUND",
+        "the referenced ForgeTransitionRequest artifact does not exist",
+        { artifactId },
+      );
+    }
     fail(
       "SESSION_TRANSITION_ARTIFACT_UNAVAILABLE",
       "ForgeTransitionRequest artifact could not be resolved through D03",
-      { artifactId, causeCode: error?.code ?? error?.name ?? "unknown" },
+      { artifactId, causeCode },
       { cause: error },
     );
   }
@@ -359,18 +377,34 @@ const resolveTransitionRequestArtifact = (artifactStore, artifactId) => {
   const content = Buffer.from(bytes);
   const text = content.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(content)) {
-    fail("SESSION_TRANSITION_ARTIFACT_INVALID", "ForgeTransitionRequest is not canonical UTF-8");
+    fail(
+      "SESSION_TRANSITION_ARTIFACT_NOT_A_REQUEST",
+      "the referenced artifact is not a ForgeTransitionRequest",
+      { artifactId, reason: "bytes are not canonical UTF-8" },
+    );
   }
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    fail("SESSION_TRANSITION_ARTIFACT_INVALID", "ForgeTransitionRequest is malformed JSON", undefined, {
-      cause: error,
-    });
+    fail(
+      "SESSION_TRANSITION_ARTIFACT_NOT_A_REQUEST",
+      "the referenced artifact is not a ForgeTransitionRequest",
+      { artifactId, reason: "bytes are not JSON" },
+      { cause: error },
+    );
   }
   if (canonicalJson(parsed) !== text) {
-    fail("SESSION_TRANSITION_ARTIFACT_INVALID", "ForgeTransitionRequest bytes are not canonical JSON");
+    // Any sealed artifact of another type reaches this branch: the caller
+    // pointed at a real record that is not a ForgeTransitionRequest. That is a
+    // caller mistake, not a storage fault, so it must not claim the artifact is
+    // corrupt. Genuine D03 corruption is caught by the binding check below,
+    // which compares the manifest identity the store itself returned.
+    fail(
+      "SESSION_TRANSITION_ARTIFACT_NOT_A_REQUEST",
+      "the referenced artifact is not a ForgeTransitionRequest",
+      { artifactId, reason: "bytes are not canonical JSON" },
+    );
   }
   const contentHash = hashBytes(content);
   if (
@@ -431,6 +465,13 @@ const normalizeInvocation = (candidate) => {
   const auth = requirePlainRecord(readDataProperty(request, "auth"), "auth", {
     code: "SESSION_TRANSITION_INPUT_INVALID",
   });
+  const authPrincipalType = readDataProperty(auth, "principal_type");
+  if (!ACTOR_TYPES.has(authPrincipalType)) {
+    fail(
+      "SESSION_TRANSITION_INPUT_INVALID",
+      "auth.principal_type is not canonical",
+    );
+  }
   const semanticFingerprint = readDataProperty(request, "semantic_fingerprint");
   if (typeof semanticFingerprint !== "string" || !SHA256_PATTERN.test(semanticFingerprint)) {
     fail("SESSION_TRANSITION_INPUT_INVALID", "semantic_fingerprint is not canonical SHA-256");
@@ -444,6 +485,7 @@ const normalizeInvocation = (candidate) => {
       min: 3,
       code: "SESSION_TRANSITION_INPUT_INVALID",
     }),
+    authPrincipalType,
     authWorkspaceId: Object.hasOwn(auth, "workspace_id")
       ? requireString(readDataProperty(auth, "workspace_id"), "auth.workspace_id", {
           min: 1,
@@ -479,7 +521,16 @@ const normalizeInvocation = (candidate) => {
     transitionRequestArtifactId: requireString(
       readDataProperty(toolArguments, "transition_request_artifact_id"),
       "arguments.transition_request_artifact_id",
-      { min: 1, code: "SESSION_TRANSITION_INPUT_INVALID" },
+      // D03 is the authority on artifact identity: readArtifact and
+      // readManifest both run requireBoundedId, which rejects anything outside
+      // 3..128 characters with the store's own INVALID_INPUT code. That code
+      // belongs to no handler bucket, so a one or two character reference used
+      // to escape as a retryable INTERNAL through
+      // SESSION_TRANSITION_ARTIFACT_UNAVAILABLE even though no artifact of that
+      // length can ever exist. Rejecting the reference here keeps the caller
+      // lane truthful and matches every other bounded identifier in this
+      // worker.
+      { min: 3, max: 128, code: "SESSION_TRANSITION_INPUT_INVALID" },
     ),
     workspaceId: requireString(readDataProperty(outer, "workspace_id"), "workspace_id", {
       min: 1,
@@ -657,7 +708,10 @@ const bindInvocation = ({ invocation, transitionRequest, published, requireCurre
   ) {
     fail("SESSION_TRANSITION_BINDING_MISMATCH", "workspace binding disagrees with F04 state");
   }
-  if (invocation.authPrincipalId !== transitionRequest.actor.actor_id) {
+  if (
+    invocation.authPrincipalId !== transitionRequest.actor.actor_id ||
+    invocation.authPrincipalType !== transitionRequest.actor.actor_type
+  ) {
     fail("SESSION_TRANSITION_BINDING_MISMATCH", "authenticated principal differs from request actor");
   }
   if (invocation.idempotencyKey !== transitionRequest.idempotency_key) {
@@ -667,7 +721,10 @@ const bindInvocation = ({ invocation, transitionRequest, published, requireCurre
     outerRevision !== transitionRequest.expected_revision ||
     (requireCurrentState && outerRevision !== revision)
   ) {
-    fail("SESSION_TRANSITION_BINDING_MISMATCH", "expected revision differs from request or F04 state");
+    fail(
+      "SESSION_TRANSITION_REVISION_CONFLICT",
+      "expected revision differs from request or F04 state",
+    );
   }
   if (
     transitionRequest.to_phase !== OUTER_PHASE_TO_FORGE[invocation.outerPhase] ||
@@ -1476,7 +1533,7 @@ const makeWorker = (dependencies) => createDurableMutationOrchestrator({
         semanticFingerprint: operation.invocation.semanticFingerprint,
         idempotencyKey: operation.invocation.idempotencyKey,
         transitionRequestArtifactId: operation.invocation.transitionRequestArtifactId,
-        requestedAt: operation.transitionRequest.requested_at,
+        requestedAt: operation.startedAt,
       });
       return issueLease(dependencies, leaseContext).lease;
     },

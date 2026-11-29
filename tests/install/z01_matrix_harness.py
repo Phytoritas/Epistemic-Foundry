@@ -306,9 +306,10 @@ def build_install_matrix_report(matrix: dict, *, generated_at: str) -> dict:
     """Deterministic install/compatibility report over every declared cell."""
 
     plugin = matrix["plugin"]
+    manifest = load_plugin_manifest()
     inventory = payload_inventory()
     declared_top = sorted(matrix["payload"]["expected_top_level"])
-    actual_top = sorted(child.name for child in PLUGIN_ROOT.iterdir())
+    actual_top = sorted({entry["path"].split("/", 1)[0] for entry in inventory})
     cells = []
     allow_count = 0
     refuse_count = 0
@@ -335,8 +336,8 @@ def build_install_matrix_report(matrix: dict, *, generated_at: str) -> dict:
         "declaring_source": "manifests/compatibility_matrix.yaml",
         "matrix_status": matrix["status"],
         "plugin_identity_matches_manifest": (
-            plugin["name"] == load_plugin_manifest()["name"] == "epistemic-foundry"
-            and plugin["version"] == matrix["version"]
+            plugin["name"] == manifest["name"] == "epistemic-foundry"
+            and plugin["version"] == manifest["version"]
         ),
         "runtime_capabilities_declared": plugin["runtime_capabilities"],
         "payload_top_level_matches": declared_top == actual_top,

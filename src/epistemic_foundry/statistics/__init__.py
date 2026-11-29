@@ -1,6 +1,6 @@
 """Adaptive-search statistics: multiplicity, sequential testing, winner's curse.
 
-The three requirements MASTER_EXECUTION_PROMPT section 5 pins together:
+The statistical controls cover three aspects of adaptive search:
 
 * a sequential-testing ledger, because peeking at results and stopping when they
   look good inflates the error rate no fixed-horizon test would allow;

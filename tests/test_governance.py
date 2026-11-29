@@ -18,11 +18,11 @@ from epistemic_foundry.governance import (
 from epistemic_foundry.governance.dependency import corrected_support
 from epistemic_foundry.governance.promotion import (
     ABSENT_REFERENCE,
-    CANONICAL_GATE_IDS,
     LEGACY_PROMOTION_LEVEL_REVIEW_REQUIRED,
     LegacyPromotionLevelReviewRequired,
     PromotionLevel,
     PromotionRefused,
+    PROMOTION_ELIGIBILITY_GATE_IDS,
     ReassessmentRequired,
     migrate_legacy_promotion_level,
     promoted,
@@ -42,7 +42,7 @@ def _gate_decisions(
 ) -> tuple[dict, ...]:
     status_overrides = status_overrides or {}
     decisions = []
-    for index, gate_id in enumerate(CANONICAL_GATE_IDS):
+    for index, gate_id in enumerate(PROMOTION_ELIGIBILITY_GATE_IDS):
         is_not_required = gate_id in not_required
         status = status_overrides.get(gate_id, "PASS")
         timestamp = "2026-07-28T00:00:00+00:00"
@@ -93,11 +93,13 @@ def _complete_request(**overrides) -> PromotionRequest:
         "phase_e_artifact_set_id": "PAS-E-0001",
         "promotion_pack_artifact_ids": ("ART-PACK-0001",),
         "promotion_pack_hash": PACK_HASH,
-        "gate_decision_ids": CANONICAL_GATE_IDS,
+        "gate_decision_ids": PROMOTION_ELIGIBILITY_GATE_IDS,
         "artifact_receipt_ids": ("AR-PACK-0001",),
         "effect_receipt_id": "EF-COMMIT-0001",
         "request_action_intent_id": "AI-REQUEST-0001",
+        "request_action_intent_hash": "sha256:" + "d" * 64,
         "commit_action_intent_id": "AI-COMMIT-0001",
+        "commit_action_intent_hash": "sha256:" + "e" * 64,
         "policy_bundle_hash": POLICY_HASH,
         "parliament_adjudication_id": "ADJ-0001",
         "attestation_id": None,
@@ -150,7 +152,7 @@ def test_complete_evidence_promotes() -> None:
     assert decision["decision"] == "PROMOTE"
     assert decision["requested_level"] == "CANDIDATE"
     assert decision["granted_level"] == "CANDIDATE"
-    assert decision["gate_decision_ids"] == list(CANONICAL_GATE_IDS)
+    assert decision["gate_decision_ids"] == list(PROMOTION_ELIGIBILITY_GATE_IDS)
     assert decision["decision_hash"] == hash_excluding(decision, "decision_hash")
     assert promoted(decision) is True
 

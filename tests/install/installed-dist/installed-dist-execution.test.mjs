@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -7,6 +9,41 @@ import {
   installedChildEnvironmentAllowlist,
   runInstalledDistExecutionAutomation,
 } from "./installed-dist-harness.mjs";
+import {
+  assertIsolatedCodexCliEnvironment,
+  buildIsolatedCodexCliEnvironment,
+  isolatedCodexCliEnvironmentAllowlist,
+} from "../codex-cli-isolation.mjs";
+
+test("Codex plugin-management children select only owned isolated state", (t) => {
+  const isolationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "efoundry codex env "));
+  t.after(() => fs.rmSync(isolationRoot, { recursive: true, force: true }));
+  const userHome = path.join(isolationRoot, "user");
+  const options = {
+    appData: path.join(userHome, "AppData", "Roaming"),
+    codexExecutable: process.execPath,
+    codexHome: path.join(isolationRoot, "codex-home"),
+    isolationRoot,
+    localAppData: path.join(userHome, "AppData", "Local"),
+    temp: path.join(isolationRoot, "temp"),
+    userHome,
+  };
+  for (const directory of [
+    options.appData,
+    options.codexHome,
+    options.localAppData,
+    options.temp,
+    options.userHome,
+  ]) fs.mkdirSync(directory, { recursive: true });
+
+  const environment = buildIsolatedCodexCliEnvironment(options);
+  assert.deepEqual(Object.keys(environment).sort(), [...isolatedCodexCliEnvironmentAllowlist]);
+  assert.equal(assertIsolatedCodexCliEnvironment(environment, options), environment);
+  assert.throws(
+    () => assertIsolatedCodexCliEnvironment({ ...environment, HOME: os.homedir() }, options),
+    /does not select the isolated roots/u,
+  );
+});
 
 test("installed child environment source is explicit and repository-free by contract", () => {
   const builderSource = buildInstalledChildEnvironment.toString();
@@ -60,6 +97,9 @@ test("installed child environment source is explicit and repository-free by cont
     false,
   );
   assert.match(harnessSource, /const installedEnvironment = buildInstalledChildEnvironment\(/u);
+  assert.match(harnessSource, /const baseEnvironment = buildIsolatedCodexCliEnvironment\(codexIsolation\)/u);
+  assert.match(harnessSource, /assertIsolatedCodexCliEnvironment\(env, codexIsolation\)/u);
+  assert.doesNotMatch(harnessSource, /realConfig(?:Before|After|Path)|realSelectorCache/u);
   assert.match(
     harnessSource,
     /function spawnInstalledPayload[\s\S]*?assertRepositoryFreeChildEnvironment\([\s\S]*?permissionArguments\(permissionContext\)[\s\S]*?assertPermissionGuardInvocation\(/u,
@@ -128,7 +168,7 @@ test("installed child environment source is explicit and repository-free by cont
 });
 
 test(
-  "installed_dist_execution_automation: installed bytes run CLI, MCP, and hooks without repository fallback",
+  "installed_dist_execution_automation: installed CLI and MCP run with no registered hooks",
   { timeout: 180_000 },
   () => {
     const result = runInstalledDistExecutionAutomation();
@@ -138,12 +178,18 @@ test(
     assert.match(result.installed_payload_sha256, /^sha256:[0-9a-f]{64}$/u);
     assert.match(result.installed_dist_sha256, /^sha256:[0-9a-f]{64}$/u);
     assert.equal(result.cli_status_json, "PASS");
+    assert.deepEqual(result.codex_cli_isolation, {
+      exact_environment_allowlist: true,
+      isolated_codex_home: true,
+      isolated_user_profile: true,
+      isolated_temp: true,
+    });
     assert.deepEqual(result.mcp, {
       initialize: "PASS",
       tools_list: "PASS",
       foundry_status: "PASS",
     });
-    assert.equal(result.hooks.dist_commands_executed > 0, true);
+    assert.deepEqual(result.hooks, { dist_commands_executed: 0, session_start: "UNREGISTERED" });
     assert.deepEqual(
       {
         child_process: result.repository_access_enforcement.child_process,
@@ -151,7 +197,10 @@ test(
       },
       { child_process: "DENIED", repository_read: "DENIED" },
     );
-    assert.equal(result.repository_access_enforcement.guarded_entrypoints.length >= 3, true);
+    assert.deepEqual(
+      result.repository_access_enforcement.guarded_entrypoints,
+      ["bin/efoundry.mjs", "dist/mcp-server.mjs"],
+    );
     assert.equal(
       result.invoked_entrypoints.every(
         (entry) => entry.exit?.code === 0 && entry.exit?.signal === null,

@@ -35,6 +35,19 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  CLI_ERROR_SCHEMA_PAYLOAD,
+  CLI_ERROR_SCHEMA_SOURCE,
+  COPIED,
+  FOUNDRY_KERNEL_FILES,
+  FOUNDRY_KERNEL_OUTPUT,
+  FOUNDRY_KERNEL_SOURCE,
+  PLUGIN_HOST_FILES,
+  PLUGIN_HOST_OUTPUT,
+  PLUGIN_HOST_SOURCE,
+  RELEASE_WORKSPACE_MAP_FILES,
+} from "./payload-closure.mjs";
+
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const REPOSITORY_ROOT = dirname(dirname(PLUGIN_ROOT));
 const SOURCE_DIR = join(PLUGIN_ROOT, "src");
@@ -54,53 +67,6 @@ const PRIVATE_STAGE_MARKER = ".epistemic-foundry-private-stage";
 const PRIVATE_STAGE_MARKER_TEXT = "epistemic-foundry-private-stage-v1\n";
 const PREVIOUS_DIST_NAME = "previous-dist";
 const PREVIOUS_RUNTIME_NAME = "previous-runtime";
-const FOUNDRY_KERNEL_SOURCE = "packages/foundry-kernel/src";
-const FOUNDRY_KERNEL_OUTPUT = "foundry-kernel";
-const PLUGIN_HOST_SOURCE = "packages/plugin-host/src";
-const PLUGIN_HOST_OUTPUT = "plugin-host";
-
-/** Exact Foundry Kernel ESM closure copied into the plugin payload. */
-const FOUNDRY_KERNEL_FILES = Object.freeze([
-  "artifacts/content-addressed-artifact-store.mjs",
-  "capabilities/capability-authority.mjs",
-  "effects/effect-coordinator.mjs",
-  "effects/durable-mutation-orchestrator.mjs",
-  "ledger/noetic-ledger.mjs",
-  "state/sqlite/sqlite-state-store.mjs",
-  "forge/classifier/index.mjs",
-  "forge/classifier/epistemic-work-classifier.mjs",
-  "forge/classifier/classification-committer.mjs",
-  "forge/classifier/classification-worker-authority.mjs",
-  "forge/classifier/work-classification-worker.mjs",
-  "forge/fsm/index.mjs",
-  "forge/fsm/forge-fsm.mjs",
-  "forge/gates/index.mjs",
-  "forge/gates/transition-admission-gate.mjs",
-  "forge/session/index.mjs",
-  "forge/session/installed-forge-runtime.mjs",
-  "forge/session/durable-forge-session.mjs",
-  "forge/session/session-open-worker.mjs",
-  "forge/session/session-transition-worker.mjs",
-  "forge/session/session-worker-authority.mjs",
-  "forge/session/session-records.mjs",
-  "forge/session/canonical-json.mjs",
-]);
-
-/** Exact Plugin Host ESM/data closure copied into the plugin payload. */
-const PLUGIN_HOST_FILES = Object.freeze([
-  "mcp/read/mcp-server.mjs",
-  "mcp/read/local-stdio-handler.mjs",
-  "mcp/read/local-stdio-binding.mjs",
-  "mcp/generated/tool-descriptors.json",
-  "mcp/write/adapter.mjs",
-  "mcp/write/catalog-set.mjs",
-  "mcp/write/generated/t02-tool-descriptors.json",
-  "cli/command-surface.mjs",
-  "cli/envelope.mjs",
-  "cli/error-codes.mjs",
-  "cli/pathless.mjs",
-  "paths/path-resolution.mjs",
-]);
 
 /** Exact repository inputs that may affect the generated plugin payload. */
 const RELEASE_INPUTS = Object.freeze([
@@ -112,39 +78,23 @@ const RELEASE_INPUTS = Object.freeze([
   ...PLUGIN_HOST_FILES.map(
     (relative) => `${PLUGIN_HOST_SOURCE}/${relative}`,
   ),
+  CLI_ERROR_SCHEMA_SOURCE,
   "src/epistemic_foundry",
+  "tools/shinka/compat_runner.py",
   "packages/plugin-host/src/cli/bundle-map-worker.mjs",
   "packages/workspace-map/src",
 ]);
 
-/** Source files copied verbatim into the payload. */
-const COPIED = Object.freeze([
-  "cli.mjs",
-  "python-runtime.mjs",
-  "runtime-observation.mjs",
-  "installed-forge-runtime.mjs",
-  "store-read-model.mjs",
-  "mcp-server.mjs",
-  "hook-runner.mjs",
-]);
-/** Release-only closure duplicated from bundle-map-worker.mjs. */
-const RELEASE_WORKSPACE_MAP_FILES = Object.freeze([
-  "inventory/workspace-inventory.mjs",
-  "inventory/index.mjs",
-  "ranking/baseline/baseline-centrality.mjs",
-  "ranking/baseline/index.mjs",
-  "ranking/query/query-ranking-common.mjs",
-  "ranking/query/query-personalization.mjs",
-  "ranking/query/risk-change-impact.mjs",
-  "ranking/query/index.mjs",
-  "snapshot/repository-scan.mjs",
-  "snapshot/workspace-map-snapshot.mjs",
-  "snapshot/index.mjs",
-]);
 const RELEASE_WORKSPACE_MAP_SOURCE = "packages/workspace-map/src";
 const RELEASE_PYTHON_SOURCE = "src/epistemic_foundry";
 const RELEASE_PYTHON_BOOTSTRAP =
   "plugins/epistemic-foundry/src/python-bootstrap.py";
+const RELEASE_SHINKA_RUNNER = "tools/shinka/compat_runner.py";
+const RELEASE_RUNTIME_SOURCES = Object.freeze([
+  RELEASE_PYTHON_SOURCE,
+  RELEASE_PYTHON_BOOTSTRAP,
+  RELEASE_SHINKA_RUNNER,
+]);
 const RELEASE_PYTHON_EXCLUDED_SUFFIXES = Object.freeze([".pyc", ".pyo"]);
 const RELEASE_PYTHON_EXCLUDED_NAME = "conftest.py";
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -343,6 +293,19 @@ function readHeadOid() {
   return oid;
 }
 
+function runtimeSourceCommitAt(headOid) {
+  const oid = gitText(
+    ["rev-list", "-1", headOid, "--", ...RELEASE_RUNTIME_SOURCES],
+    "release runtime source closure",
+  ).trim();
+  if (!/^[0-9a-f]{40,64}$/u.test(oid)) {
+    throw new BuildRefusedError(
+      "release runtime source closure: Git returned no valid commit OID",
+    );
+  }
+  return oid;
+}
+
 function releaseTreeEntries(headOid) {
   const requested = [
     ...COPIED.map((relative) => `plugins/epistemic-foundry/src/${relative}`),
@@ -352,11 +315,13 @@ function releaseTreeEntries(headOid) {
     ...PLUGIN_HOST_FILES.map(
       (relative) => `${PLUGIN_HOST_SOURCE}/${relative}`,
     ),
+    CLI_ERROR_SCHEMA_SOURCE,
     ...RELEASE_WORKSPACE_MAP_FILES.map(
       (relative) => `${RELEASE_WORKSPACE_MAP_SOURCE}/${relative}`,
     ),
     RELEASE_PYTHON_SOURCE,
     RELEASE_PYTHON_BOOTSTRAP,
+    RELEASE_SHINKA_RUNNER,
   ];
   const listed = gitText(
     ["ls-tree", "-r", "-z", "--full-tree", headOid, "--", ...requested],
@@ -467,10 +432,17 @@ function captureReleaseClosure(headOid) {
       relative,
     ),
   );
+  const cliErrorSchema = pinnedFile(
+    entries,
+    blobCache,
+    CLI_ERROR_SCHEMA_SOURCE,
+    CLI_ERROR_SCHEMA_PAYLOAD,
+  );
   const distPayload = prepareDistPayloadFromBytes(
     copied,
     foundryKernelFiles,
     pluginHostFiles,
+    cliErrorSchema,
   );
 
   const workspaceFiles = RELEASE_WORKSPACE_MAP_FILES.map((relative) =>
@@ -534,6 +506,18 @@ function captureReleaseClosure(headOid) {
     sha256: bootstrap.sha256,
     source: RELEASE_PYTHON_BOOTSTRAP,
   }));
+  const shinkaRunner = pinnedFile(
+    entries,
+    blobCache,
+    RELEASE_SHINKA_RUNNER,
+    "python/epistemic_foundry/adapters/v4_t05/shinka_compat_runner.py",
+  );
+  pythonFiles.push(shinkaRunner);
+  pythonManifestEntries.push(Object.freeze({
+    path: shinkaRunner.relative,
+    sha256: shinkaRunner.sha256,
+    source: RELEASE_SHINKA_RUNNER,
+  }));
   const runtimeManifest = Object.freeze({
     contentBase64: null,
     relative: "runtime-manifest.json",
@@ -544,6 +528,7 @@ function captureReleaseClosure(headOid) {
     distPayload,
     headOid,
     pythonManifestEntries: Object.freeze(pythonManifestEntries),
+    runtimeSourceCommit: runtimeSourceCommitAt(headOid),
     runtimeFiles: Object.freeze([...pythonFiles, runtimeManifest]),
     workspaceFiles: Object.freeze([...workspaceFiles, workspaceManifest]),
   });
@@ -853,9 +838,13 @@ function prepareDistPayloadFromBytes(
   copied,
   foundryKernelFiles,
   pluginHostFiles,
+  cliErrorSchema,
 ) {
   const closedFoundryKernelFiles = Object.freeze([...foundryKernelFiles]);
-  const closedPluginHostFiles = Object.freeze([...pluginHostFiles]);
+  const closedPluginHostFiles = Object.freeze([
+    ...pluginHostFiles,
+    cliErrorSchema,
+  ]);
   const payloadKernelFiles = closedFoundryKernelFiles.map((file) =>
     immutableExpectedFile(
       `${FOUNDRY_KERNEL_OUTPUT}/${file.relative}`,
@@ -874,14 +863,103 @@ function prepareDistPayloadFromBytes(
     manifestFiles[file.relative] = `sha256:${file.sha256}`;
   }
 
-  const descriptorSource = requiredExpectedFile(
-    closedPluginHostFiles,
+  const readDescriptorProjection = (relative) => {
+    const source = requiredExpectedFile(
+      closedPluginHostFiles,
+      relative,
+      "plugin-host closure",
+    );
+    try {
+      return JSON.parse(expectedFileBytes(source).toString("utf8"));
+    } catch {
+      throw new BuildRefusedError(
+        `plugin-host closure: ${relative} is not valid JSON`,
+      );
+    }
+  };
+  const readProjection = readDescriptorProjection(
     "mcp/generated/tool-descriptors.json",
-    "plugin-host closure",
   );
-  const canonicalDescriptorBytes = expectedFileBytes(descriptorSource);
-  const canonical = JSON.parse(canonicalDescriptorBytes.toString("utf8"));
-  const { generated_from: _provenance, ...packaged } = canonical;
+  const writeProjection = readDescriptorProjection(
+    "mcp/write/generated/t02-tool-descriptors.json",
+  );
+  const catalogSet = writeProjection.catalog_set;
+  if (
+    catalogSet === null ||
+    typeof catalogSet !== "object" ||
+    Array.isArray(catalogSet) ||
+    !Array.isArray(catalogSet.catalogs) ||
+    !Array.isArray(catalogSet.merge_order) ||
+    !Number.isSafeInteger(catalogSet.global_exact_count) ||
+    catalogSet.global_exact_count < 1 ||
+    readProjection.protocol_version !== writeProjection.protocol_version
+  ) {
+    throw new BuildRefusedError(
+      "plugin-host closure: composed descriptor metadata is invalid",
+    );
+  }
+  const projections = new Map([
+    [
+      "packages/plugin-host/src/mcp/generated/tool-descriptors.json",
+      readProjection,
+    ],
+    [
+      "packages/plugin-host/src/mcp/write/generated/t02-tool-descriptors.json",
+      writeProjection,
+    ],
+  ]);
+  const catalogs = new Map(
+    catalogSet.catalogs.map((entry) => [entry.catalog_id, entry]),
+  );
+  if (catalogs.size !== catalogSet.catalogs.length) {
+    throw new BuildRefusedError(
+      "plugin-host closure: composed descriptor catalog ids are not unique",
+    );
+  }
+  const composedTools = [];
+  const seenToolNames = new Set();
+  for (const catalogId of catalogSet.merge_order) {
+    const entry = catalogs.get(catalogId);
+    const projection = entry === undefined
+      ? undefined
+      : projections.get(entry.descriptor_projection);
+    if (
+      projection === undefined ||
+      projection.protocol_version !== writeProjection.protocol_version ||
+      !Array.isArray(projection.tools) ||
+      projection.tools.length !== entry.exact_count
+    ) {
+      throw new BuildRefusedError(
+        "plugin-host closure: composed descriptor projection is inconsistent",
+      );
+    }
+    for (const tool of projection.tools) {
+      if (
+        tool === null ||
+        typeof tool !== "object" ||
+        Array.isArray(tool) ||
+        typeof tool.name !== "string" ||
+        tool.name.length === 0 ||
+        seenToolNames.has(tool.name)
+      ) {
+        throw new BuildRefusedError(
+          "plugin-host closure: composed descriptor tool identity is invalid",
+        );
+      }
+      seenToolNames.add(tool.name);
+      composedTools.push(tool);
+    }
+  }
+  if (composedTools.length !== catalogSet.global_exact_count) {
+    throw new BuildRefusedError(
+      "plugin-host closure: composed descriptor count is inconsistent",
+    );
+  }
+  const packaged = {
+    catalog_set: catalogSet,
+    protocol_version: writeProjection.protocol_version,
+    tools: composedTools,
+  };
   const descriptor = immutableExpectedFile(
     "tool-descriptors.json",
     Buffer.from(`${JSON.stringify(packaged, null, 2)}\n`, "utf8"),
@@ -919,10 +997,18 @@ function prepareDistPayload() {
       ),
     ),
   );
+  const cliErrorSchema = immutableExpectedFile(
+    CLI_ERROR_SCHEMA_PAYLOAD,
+    readStableFileBytes(
+      join(REPOSITORY_ROOT, CLI_ERROR_SCHEMA_SOURCE),
+      CLI_ERROR_SCHEMA_SOURCE,
+    ),
+  );
   return prepareDistPayloadFromBytes(
     copied,
     foundryKernelFiles,
     pluginHostFiles,
+    cliErrorSchema,
   );
 }
 
@@ -1102,9 +1188,9 @@ function verifyRuntimeManifest(manifestBytes, releaseClosure) {
       "release python runtime/runtime-manifest.json: source paths and hashes do not match pinned HEAD",
     );
   }
-  if (manifest.source_commit !== releaseClosure.headOid) {
+  if (manifest.source_commit !== releaseClosure.runtimeSourceCommit) {
     drift.push(
-      "release python runtime/runtime-manifest.json: source_commit does not match pinned HEAD",
+      "release python runtime/runtime-manifest.json: source_commit does not match the pinned runtime source closure",
     );
   }
   if (!Array.isArray(manifest.dirty_inputs) || manifest.dirty_inputs.length !== 0) {
@@ -1157,22 +1243,78 @@ function verifyReleaseGeneratedClosure(distRoot, runtimeRoot, releaseClosure) {
   return drift;
 }
 
-function bindRuntimeManifest(prepared, runtimeManifestBytes) {
+function workspaceMapPayloadFiles(manifestBytes) {
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestBytes.toString("utf8"));
+  } catch {
+    throw new BuildRefusedError(
+      "workspace map bundle manifest is not valid JSON",
+    );
+  }
+  if (
+    manifest === null ||
+    typeof manifest !== "object" ||
+    Array.isArray(manifest) ||
+    manifest.source !== "packages/workspace-map/src" ||
+    manifest.files === null ||
+    typeof manifest.files !== "object" ||
+    Array.isArray(manifest.files) ||
+    Object.keys(manifest.files).length === 0
+  ) {
+    throw new BuildRefusedError(
+      "workspace map bundle manifest has an invalid closed-file contract",
+    );
+  }
+
+  const files = {
+    "workspace-map/bundle-manifest.json": `sha256:${sha256Bytes(manifestBytes)}`,
+  };
+  for (const [relative, digest] of Object.entries(manifest.files)) {
+    const parts = relative.split("/");
+    if (
+      !relative ||
+      relative.startsWith("/") ||
+      relative.includes("\\") ||
+      parts.some((part) => !part || part === "." || part === "..") ||
+      relative === "bundle-manifest.json" ||
+      typeof digest !== "string" ||
+      !/^sha256:[0-9a-f]{64}$/u.test(digest)
+    ) {
+      throw new BuildRefusedError(
+        "workspace map bundle manifest contains an invalid file entry",
+      );
+    }
+    files[`workspace-map/${relative}`] = digest;
+  }
+  return Object.freeze(files);
+}
+
+function bindRuntimeManifest(
+  prepared,
+  runtimeManifestBytes,
+  workspaceMapManifestBytes,
+) {
   const runtimeManifestSha256 = `sha256:${sha256Bytes(runtimeManifestBytes)}`;
+  const manifestFiles = Object.freeze({
+    ...prepared.manifestFiles,
+    ...workspaceMapPayloadFiles(workspaceMapManifestBytes),
+  });
 
   const manifestText = `${JSON.stringify(
     {
-      descriptor_source: "contracts/mcp/t01/tool-catalog.yaml",
-      files: prepared.manifestFiles,
+      descriptor_source: "contracts/mcp/catalog-set.yaml",
+      files: manifestFiles,
       runtime_manifest_sha256: runtimeManifestSha256,
       source:
-        "plugins/epistemic-foundry/src + packages/foundry-kernel/src + packages/plugin-host/src",
+        "plugins/epistemic-foundry/src + packages/foundry-kernel/src + packages/plugin-host/src + packages/workspace-map/src",
     },
     null,
     2,
   )}\n`;
   return Object.freeze({
     ...prepared,
+    manifestFiles,
     manifestText,
     runtimeManifestSha256,
   });
@@ -1645,6 +1787,10 @@ function main() {
           join(RUNTIME_DIR, "runtime-manifest.json"),
           "runtime/runtime-manifest.json",
         ),
+        readStableFileBytes(
+          join(DIST_DIR, "workspace-map", "bundle-manifest.json"),
+          "dist/workspace-map/bundle-manifest.json",
+        ),
       );
       verificationErrors.push(...compareDistPayload(checkedPrepared));
       if (releaseClosure !== null) {
@@ -1718,6 +1864,15 @@ function main() {
       readStableFileBytes(
         join(privateStageRoot, "runtime", "runtime-manifest.json"),
         "staged runtime/runtime-manifest.json",
+      ),
+      readStableFileBytes(
+        join(
+          privateStageRoot,
+          "dist",
+          "workspace-map",
+          "bundle-manifest.json",
+        ),
+        "staged dist/workspace-map/bundle-manifest.json",
       ),
     );
 

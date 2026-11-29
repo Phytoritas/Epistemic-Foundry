@@ -84,12 +84,14 @@ def test_every_cited_label_exists_in_the_spec() -> None:
 #: citation to satisfy the heuristic made `rg EF4-I38 tests/` under-report which
 #: tests enforce it, which is the same wrong-coverage-evidence the rule exists to
 #: prevent. An entry here must name every file and say why they are not drift.
+invalidation_tests = {"tests/test_updates.py"}
+archive_audit = "tests/packaging/test_receipt_invalidation.py"
+if (REPO_ROOT / archive_audit).is_file():
+    invalidation_tests.add(archive_audit)
+
 MULTI_MODULE_INVARIANTS: dict[str, dict[str, object]] = {
     "EF4-I38": {
-        "files": {
-            "tests/test_updates.py",
-            "tests/packaging/test_receipt_invalidation.py",
-        },
+        "files": invalidation_tests,
         "reason": (
             "Downstream invalidation has two enforcement surfaces that do not "
             "overlap: test_updates.py covers the runtime update path, where new "

@@ -96,7 +96,7 @@ test("g06_receipt: the authority the package denies and the commands that carry 
 test("g06_receipt: the receipt records the discovery reality it found", () => {
   assert.equal(receipt.discoverable_skill_count, 29);
   assert.equal(receipt.discoverable_skills.length, 29);
-  assert.equal(receipt.cli_command_count, 22);
+  assert.equal(receipt.cli_command_count, 24);
   assert.equal(receipt.evolution_backend_skill, "foundry-shinka-adapter");
   assert.equal(receipt.inventory_hash, loaded.inventoryHash);
 });

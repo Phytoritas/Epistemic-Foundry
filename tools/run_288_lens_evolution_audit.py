@@ -18,6 +18,12 @@ from typing import Any
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# Evidence counts only when the repository distributes it: tracked files in a
+# Git checkout, present files in an extracted release archive.
+from release_inventory import repository_files  # noqa: E402
+
 
 def load_yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -28,8 +34,17 @@ def work_package_ids(root: Path) -> set[str]:
     return {str(item["id"]) for item in manifest.get("work_packages", [])}
 
 
+def evidence_present(root: Path, files: frozenset[str], raw: str) -> bool:
+    """A non-empty distributed file, or a directory holding distributed files."""
+    rel = raw.rstrip("/")
+    if rel in files:
+        return (root / rel).stat().st_size > 0
+    return any(path.startswith(rel + "/") for path in files)
+
+
 def evaluate_lens(
     root: Path,
+    files: frozenset[str],
     wp_ids: set[str],
     family: dict[str, Any],
     lens: dict[str, Any],
@@ -42,8 +57,7 @@ def evaluate_lens(
         valid = False
         verification.append("no evidence paths declared")
     for raw in paths:
-        path = root / raw
-        exists = path.exists() and (not path.is_file() or path.stat().st_size > 0)
+        exists = evidence_present(root, files, raw)
         valid = valid and exists
         verification.append(f"{raw}: exists_and_nonempty={exists}")
 
@@ -119,10 +133,11 @@ def main() -> int:
         return 2
 
     wp_ids = work_package_ids(root)
+    files = frozenset(repository_files(root))
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max(1, min(args.workers, 288))) as executor:
         futures = [
-            executor.submit(evaluate_lens, root, wp_ids, family, lens)
+            executor.submit(evaluate_lens, root, files, wp_ids, family, lens)
             for family, lens in pairs
         ]
         for future in as_completed(futures):

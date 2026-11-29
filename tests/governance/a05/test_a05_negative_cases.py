@@ -182,7 +182,7 @@ def test_a05_neg_013_replicated_request_without_ceiling_inputs_fails() -> None:
     decision = decide_promotion(request)
     assert decision["decision"] == "UNDERDETERMINED"
     assert decision["granted_level"] is None
-    assert decision["promotion_ceiling"] == PromotionLevel.EMPIRICALLY_TESTED
+    assert decision["promotion_ceiling"] == PromotionLevel.VALIDATION_SCREENED
 
     with pytest.raises(PromotionRefused):
         decide_promotion(

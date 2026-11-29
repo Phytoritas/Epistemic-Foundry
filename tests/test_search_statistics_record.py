@@ -86,7 +86,7 @@ def a_record(**overrides: object) -> dict:
         "selective_report": a_report(),
         "hidden_exposure_log_id": "HEL-1",
         "candidate_lineage_id": "CL-1",
-        "replication_result_id": "RR-1",
+        "replication_status_artifact_id": "SER-REPLICATION-1",
     }
     kwargs.update(overrides)
     return build_search_statistics_record(**kwargs)  # type: ignore[arg-type]
@@ -102,18 +102,23 @@ def test_i53_every_required_artifact_is_named_by_the_spec() -> None:
         "selective_inference_report_id",
         "hidden_exposure_log_id",
         "candidate_lineage_id",
-        "replication_result_id",
+        "replication_status_artifact_id",
     )
 
 
-def test_i53_a_complete_record_binds_all_five_artifacts() -> None:
+def test_i53_a_complete_record_binds_the_full_artifact_set() -> None:
     record = a_record()
     assert missing_statistical_artifacts(record) == []
     require_search_statistics(record)
 
 
 @pytest.mark.parametrize(
-    "field", ["hidden_exposure_log_id", "candidate_lineage_id", "replication_result_id"]
+    "field",
+    [
+        "hidden_exposure_log_id",
+        "candidate_lineage_id",
+        "replication_status_artifact_id",
+    ],
 )
 def test_i53_a_missing_artifact_is_refused_by_name(field: str) -> None:
     with pytest.raises(SearchStatisticsIncomplete) as excinfo:

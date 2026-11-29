@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import math
-import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -12,11 +10,11 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
+from tests.component_retrieval_loader import load_retrieval_contracts
 
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "retrieval" / "o02" / "backend-responses.json"
-CONTRACTS_PATH = ROOT / "python" / "epistemic_foundry" / "retrieval" / "lanes" / "contracts.py"
 
 # The checks above load the O02 component contracts directly from the component
 # root, which is not what the wheel installs.  The checks at the end of this
@@ -27,35 +25,21 @@ from epistemic_foundry.retrieval import lanes as shipped_lanes
 from epistemic_foundry.retrieval import search_state as shipped_state
 
 
-def load_contracts():
-    name = "ef_o02_integrity_contracts"
-    spec = importlib.util.spec_from_file_location(name, CONTRACTS_PATH)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-CONTRACTS = load_contracts()
+CONTRACTS, PLANNING = load_retrieval_contracts()
 DATA = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
-def load_planning():
-    """The O01 planning contracts the backend request is now bound to."""
-    name = "ef_o02_integrity_planning"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = ROOT / "python" / "epistemic_foundry" / "retrieval" / "planning" / "contracts.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def fixture_query_plan():
+def fixture_query_plan(
+    *,
+    selected_optional_lanes=(),
+    forward_queries=None,
+    reverse_queries=(),
+    null_queries=(),
+    boundary_queries=(),
+    method_queries=(),
+    novelty_queries=(),
+    plan_suffix="0001",
+):
     """Compile the QueryPlan the fixture request is a lane projection of.
 
     Every backend call now binds to an exact O01 plan, so the fixture cannot
@@ -63,7 +47,7 @@ def fixture_query_plan():
     own query batch, which is what makes the projected lexical query hash equal
     the hash the fixture records.
     """
-    planning = load_planning()
+    planning = PLANNING
     request = DATA["request"]
     forward = [
         query
@@ -72,7 +56,11 @@ def fixture_query_plan():
     ]
     return planning.compile_query_plan(
         {
-            "query_plan_id": request["query_plan_id"],
+            "query_plan_id": (
+                request["query_plan_id"]
+                if plan_suffix == "0001"
+                else f"{request['query_plan_id']}-{plan_suffix}"
+            ),
             "request_id": "REQ-O02-FIXTURE-0001",
             "request_revision": 1,
             "request_input_hash": "sha256:" + "a" * 64,
@@ -85,28 +73,38 @@ def fixture_query_plan():
             "insight_id": "INS-O02-FIXTURE-0001",
             "insight_revision": 1,
             "canonical_relation": "spaced retrieval improves delayed recall",
-            "forward_queries": forward,
-            "reverse_queries": [],
-            "null_queries": [],
-            "boundary_queries": [],
-            "method_queries": [],
-            "novelty_queries": [],
+            "forward_queries": list(forward if forward_queries is None else forward_queries),
+            "reverse_queries": list(reverse_queries),
+            "null_queries": list(null_queries),
+            "boundary_queries": list(boundary_queries),
+            "method_queries": list(method_queries),
+            "novelty_queries": list(novelty_queries),
             "scope_partitions": [],
             "budget": {"max_queries": 8, "max_documents": 40, "max_seconds": 30},
             "stop_rules": ["exhausted_query_plan"],
             "planner_prompt_hash": "sha256:" + "d" * 64,
             "created_at": "2026-08-14T00:00:00Z",
-        }
+        },
+        selected_optional_lanes=selected_optional_lanes,
     )
 
 
 QUERY_PLAN = fixture_query_plan()
 
 
-def bound_request(value=None):
-    """The fixture request with its plan_hash bound to the compiled plan."""
+def bound_request(value=None, *, query_plan=QUERY_PLAN, lane=None):
+    """Project a provider request from the exact selected QueryPlan lane."""
     request = copy.deepcopy(value if value is not None else DATA["request"])
-    request["plan_hash"] = QUERY_PLAN.payload["plan_hash"]
+    projection = PLANNING.project_lane_query(
+        query_plan,
+        lane if lane is not None else request["lane"],
+    )
+    request["query_plan_id"] = projection.query_plan_id
+    request["plan_hash"] = projection.plan_hash
+    request["lane"] = projection.lane
+    request["query_families"] = list(projection.query_families)
+    request["query_batch"] = projection.query_batch
+    request["query_hash"] = projection.query_hash
     return request
 
 
@@ -190,7 +188,7 @@ def test_policy_and_workflow_bind_business_output_integrity_and_non_vector_asses
 def test_provider_request_canonical_query_hash_and_replay_are_exact() -> None:
     first = sealed_request()
     reordered = dict(reversed(list(DATA["request"].items())))
-    second = CONTRACTS.seal_backend_request(reordered, query_plan=QUERY_PLAN)
+    second = CONTRACTS.seal_backend_request(bound_request(reordered), query_plan=QUERY_PLAN)
 
     assert first.query_text == (
         '{"families":[{"family":"FORWARD","queries":'
@@ -238,7 +236,7 @@ def test_canonical_json_uses_utf16_key_order_and_rejects_non_ijson_values() -> N
 
 
 def test_exact_large_binary64_integer_survives_sealed_request_roundtrip() -> None:
-    request_value = copy.deepcopy(DATA["request"])
+    request_value = bound_request()
     request_value["deterministic_seed"] = 2**68
 
     sealed = CONTRACTS.seal_backend_request(request_value, query_plan=QUERY_PLAN)
@@ -318,7 +316,7 @@ def test_nested_inputs_are_snapshotted_without_deepcopy_callbacks() -> None:
             self.called = True
             raise AssertionError("caller callback must not run")
 
-    request_value = copy.deepcopy(DATA["request"])
+    request_value = bound_request()
     trap = DeepcopyTrap()
     request_value["scope_filter"]["domain_extensions"]["trap"] = trap
 
@@ -383,38 +381,50 @@ def test_lane_query_family_binding_fails_closed(
     families: list[str],
     expected_code: str,
 ) -> None:
-    request = copy.deepcopy(DATA["request"])
+    if lane == "counterevidence":
+        query_plan = fixture_query_plan(
+            selected_optional_lanes=(lane,),
+            reverse_queries=("reverse query",),
+            plan_suffix="COUNTER-FAMILY",
+        )
+        request = bound_request(query_plan=query_plan, lane=lane)
+    elif lane == "null":
+        query_plan = fixture_query_plan(
+            selected_optional_lanes=(lane,),
+            null_queries=("no effect query",),
+            plan_suffix="NULL-FAMILY",
+        )
+        request = bound_request(query_plan=query_plan, lane=lane)
+    else:
+        query_plan = QUERY_PLAN
+        request = bound_request()
     request["lane"] = lane
     request["query_families"] = families
     request["query_batch"]["lane"] = lane
+    request["query_hash"] = CONTRACTS.sha256_bytes(
+        CONTRACTS.canonical_json(request["query_batch"])
+    )
 
     with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
-        CONTRACTS.seal_backend_request(request, query_plan=QUERY_PLAN)
+        CONTRACTS.seal_backend_request(request, query_plan=query_plan)
 
     assert raised.value.code == expected_code
 
 
 def test_temporal_and_external_novelty_require_bounded_scope_contracts() -> None:
-    temporal = copy.deepcopy(DATA["request"])
-    temporal["lane"] = "temporal"
-    temporal["query_batch"]["lane"] = "temporal"
-    temporal["query_hash"] = CONTRACTS.sha256_bytes(
-        CONTRACTS.canonical_json(temporal["query_batch"])
-    )
+    temporal = bound_request(lane="temporal")
     with pytest.raises(CONTRACTS.RetrievalContractError) as temporal_error:
         CONTRACTS.seal_backend_request(temporal, query_plan=QUERY_PLAN)
     assert temporal_error.value.code == "TEMPORAL_FILTER_REQUIRED"
 
-    novelty = copy.deepcopy(DATA["request"])
-    novelty["lane"] = "external_novelty"
-    novelty["query_families"] = ["NOVELTY"]
-    novelty["query_batch"] = {
-        "families": [{"family": "NOVELTY", "queries": ["external prior art"]}],
-        "lane": "external_novelty",
-    }
-    novelty["query_hash"] = CONTRACTS.sha256_bytes(CONTRACTS.canonical_json(novelty["query_batch"]))
+    novelty_plan = fixture_query_plan(
+        selected_optional_lanes=("external_novelty",),
+        novelty_queries=("external prior art",),
+        plan_suffix="NOVELTY-SCOPE",
+    )
+    novelty = bound_request(query_plan=novelty_plan, lane="external_novelty")
     with pytest.raises(CONTRACTS.RetrievalContractError) as novelty_error:
-        CONTRACTS.seal_backend_request(novelty, query_plan=QUERY_PLAN)
+        CONTRACTS.seal_backend_request(novelty, query_plan=novelty_plan)
     assert novelty_error.value.code == "EXTERNAL_NOVELTY_SCOPE_REQUIRED"
 
 
@@ -547,27 +557,21 @@ def test_partial_response_preserves_validated_candidates_with_partial_ceiling() 
 
 
 def test_complete_response_cannot_hide_missing_query_family() -> None:
-    request_value = copy.deepcopy(DATA["request"])
-    request_value["lane"] = "counterevidence"
-    request_value["query_families"] = ["FORWARD", "REVERSE"]
-    request_value["query_batch"] = {
-        "families": [
-            {"family": "FORWARD", "queries": ["support query"]},
-            {"family": "REVERSE", "queries": ["reverse query"]},
-        ],
-        "lane": "counterevidence",
-    }
-    request_value["query_hash"] = CONTRACTS.sha256_bytes(
-        CONTRACTS.canonical_json(request_value["query_batch"])
+    query_plan = fixture_query_plan(
+        selected_optional_lanes=("counterevidence",),
+        forward_queries=("support query",),
+        reverse_queries=("reverse query",),
+        plan_suffix="COUNTER-COMPLETE",
     )
-    request = CONTRACTS.seal_backend_request(request_value, query_plan=QUERY_PLAN)
+    request_value = bound_request(query_plan=query_plan, lane="counterevidence")
+    request = CONTRACTS.seal_backend_request(request_value, query_plan=query_plan)
     values = copy.deepcopy(DATA["response_values"])
     values["hits"] = []
     values["executed_query_families"] = ["FORWARD"]
-    response = CONTRACTS.seal_backend_response(request, values, query_plan=QUERY_PLAN)
+    response = CONTRACTS.seal_backend_response(request, values, query_plan=query_plan)
 
     with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
-        CONTRACTS.validate_backend_response(request, response, query_plan=QUERY_PLAN)
+        CONTRACTS.validate_backend_response(request, response, query_plan=query_plan)
 
     assert raised.value.code == "INCOMPLETE_QUERY_FAMILY_EXECUTION"
 

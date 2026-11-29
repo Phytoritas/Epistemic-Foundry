@@ -281,6 +281,51 @@ const requireString = (value, label, { allowEmpty = false, code = "INVALID_INPUT
   return value;
 };
 
+// schemas/epistemic-work-classification.schema.json constrains request_id to
+// 3..128 characters. The sealed record must satisfy its own canonical schema,
+// so the classifier enforces the bound at the input boundary instead of
+// sealing a record that later readers reject.
+const CLASSIFICATION_REQUEST_ID_MIN_LENGTH = 3;
+const CLASSIFICATION_REQUEST_ID_MAX_LENGTH = 128;
+
+const requireClassificationRequestId = (value, label, { code = "INVALID_INPUT" } = {}) => {
+  const candidate = requireString(value, label, { code });
+  if (
+    candidate.length < CLASSIFICATION_REQUEST_ID_MIN_LENGTH ||
+    candidate.length > CLASSIFICATION_REQUEST_ID_MAX_LENGTH
+  ) {
+    fail(
+      code,
+      `${label} must be between ${CLASSIFICATION_REQUEST_ID_MIN_LENGTH} and ${CLASSIFICATION_REQUEST_ID_MAX_LENGTH} characters`,
+    );
+  }
+  return candidate;
+};
+
+// MASTER_SPEC.md requires the session OPEN worker to derive run_spec_id from the
+// sealed F01 replay projection's ledger run_id, and a caller may never relabel
+// it. schemas/forge-session-state.schema.json bounds run_spec_id to 3..128, and
+// durable-forge-session.mjs, forge-fsm.mjs and transition-admission-gate.mjs
+// enforce the same bound. A shorter run_id would therefore seal a classification
+// that F04 can never open, so the classifier refuses it at the input boundary
+// rather than creating an immutable record with no reachable successor.
+const CLASSIFICATION_RUN_ID_MIN_LENGTH = 3;
+const CLASSIFICATION_RUN_ID_MAX_LENGTH = 128;
+
+const requireClassificationRunId = (value, label, { code = "INVALID_INPUT" } = {}) => {
+  const candidate = requireString(value, label, { code });
+  if (
+    candidate.length < CLASSIFICATION_RUN_ID_MIN_LENGTH ||
+    candidate.length > CLASSIFICATION_RUN_ID_MAX_LENGTH
+  ) {
+    fail(
+      code,
+      `${label} must be between ${CLASSIFICATION_RUN_ID_MIN_LENGTH} and ${CLASSIFICATION_RUN_ID_MAX_LENGTH} characters`,
+    );
+  }
+  return candidate;
+};
+
 const requireHash = (value, label, { code = "INVALID_INPUT" } = {}) => {
   const candidate = requireString(value, label, { code });
   if (!SHA256_PATTERN.test(candidate)) fail(code, `${label} must be a canonical SHA-256`);
@@ -785,8 +830,11 @@ const normalizeClassificationInput = (candidate) => {
     );
   }
   return deepFreeze({
-    run_id: requireString(readDataProperty(input, "run_id"), "run_id"),
-    request_id: requireString(readDataProperty(input, "request_id"), "request_id"),
+    run_id: requireClassificationRunId(readDataProperty(input, "run_id"), "run_id"),
+    request_id: requireClassificationRequestId(
+      readDataProperty(input, "request_id"),
+      "request_id",
+    ),
     request_text: requestText,
     request_input_hash: requestInputHash,
     classifier_version: classifierVersion,

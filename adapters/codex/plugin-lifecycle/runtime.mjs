@@ -36,6 +36,7 @@ import {
   quiescencePortReady,
   sameAbsolutePath,
   unsupportedCompositionPort,
+  verificationPortReady,
   validateMigrationReceipt,
 } from "./contracts.mjs";
 import { createResourceManager } from "./resource-manager.mjs";
@@ -51,8 +52,10 @@ import {
   durableSyncTree,
   identityFromRecord,
   inspectTree as inspectTreeRaw,
+  packageInventoryJson,
   preserveTree as preserveTreeRaw,
   reconcileOwnedStaging,
+  removeOwnedTree,
   treeRecord,
 } from "./tree.mjs";
 
@@ -195,9 +198,14 @@ export function buildLifecyclePort(options, contractPath) {
     ) fail(FAILURE.INVALID_INPUT, "prepared id is invalid");
     return value;
   };
+  const packageIdentityMatches = (identity, record) =>
+    identity.tree_hash === record.package_hash &&
+    packageInventoryJson(identity) === record.inventory_json;
   const verifyPackageRecord = (record) => {
     if (record === null) fail(FAILURE.STATE_CORRUPT, "package record is missing");
+    identityFromRecord(record);
     const observed = inspectTree(record.preserved_root, { pluginName: record.plugin_name });
+    const observedInventoryJson = packageInventoryJson(observed);
     if (
       observed.tree_hash !== record.package_hash ||
       observed.plugin_version !== record.plugin_version ||
@@ -207,8 +215,8 @@ export function buildLifecyclePort(options, contractPath) {
       observed.entry_count !== record.entry_count ||
       observed.file_count !== record.file_count ||
       observed.byte_size !== record.byte_size ||
-      observed.inventory_bytes !== record.inventory_bytes ||
-      canonicalJson(observed.inventory) !== record.inventory_json
+      Buffer.byteLength(observedInventoryJson, "utf8") !== record.inventory_bytes ||
+      observedInventoryJson !== record.inventory_json
     ) fail(FAILURE.STATE_CORRUPT, "preserved package differs from its exact database row");
     return record;
   };
@@ -281,6 +289,7 @@ export function buildLifecyclePort(options, contractPath) {
     revalidatePrivateRoots,
     inspectTree,
     verifyPackageRecord,
+    packageIdentityMatches,
   });
   const createMarketplace = (operationId, packageRecord, purpose, allocation) => {
     revalidatePrivateRoots();
@@ -306,7 +315,7 @@ export function buildLifecyclePort(options, contractPath) {
       const payload = inspectTree(path.join(finalRoot, "plugins", packageRecord.plugin_name), {
         pluginName: packageRecord.plugin_name,
       });
-      if (payload.tree_hash !== packageRecord.package_hash) {
+      if (!packageIdentityMatches(payload, packageRecord)) {
         fail(FAILURE.STATE_CORRUPT, "owned marketplace payload drifted");
       }
       let document;
@@ -352,7 +361,14 @@ export function buildLifecyclePort(options, contractPath) {
         durablePublishDirectory(stageRoot, finalRoot, operationLimits());
         revalidatePrivateRoots();
       } catch (cause) {
-        if (fs.existsSync(stageRoot)) fs.rmSync(stageRoot, { recursive: true, force: true });
+        if (fs.existsSync(stageRoot)) {
+          try {
+            removeOwnedTree(stageRoot, store.roots.staging, operationLimits());
+          } catch {
+            // The original typed lifecycle cause is authoritative; startup
+            // reconciliation owns any bounded staging orphan left behind.
+          }
+        }
         throw cause;
       }
     }
@@ -371,7 +387,14 @@ export function buildLifecyclePort(options, contractPath) {
   };
 
   const savePackageIdentity = (operationId, identity) => {
-    store.ensurePackageCapacity(identity);
+    // The store capacity contract consumes the same canonical package record
+    // that is subsequently persisted.  An inspected tree exposes `tree_hash`,
+    // while a package record exposes `package_hash`; passing the inspection
+    // object directly leaves the SQLite lookup key undefined and also accounts
+    // for the pre-envelope inventory byte size.  Materialize the record once so
+    // capacity accounting, publication, and persistence share one identity.
+    const record = treeRecord(identity, "");
+    store.ensurePackageCapacity(record);
     const preservedRoot = preserveTree({
       sourceRoot: identity.root,
       identity,
@@ -380,7 +403,7 @@ export function buildLifecyclePort(options, contractPath) {
       operationId,
       kind: "package",
     });
-    return store.savePackage(treeRecord(identity, preservedRoot));
+    return store.savePackage({ ...record, preserved_root: preservedRoot });
   };
 
   const portCall = (port, method, payload, label) => {
@@ -439,7 +462,7 @@ export function buildLifecyclePort(options, contractPath) {
   const requireTrust = (operationId, preparation, candidate, previous) => {
     if (candidate.package_hash === previous.package_hash) return;
     if (!isPlainObject(config.trustPort) || typeof config.trustPort.request !== "function") {
-      fail(FAILURE.TRUST_UNAVAILABLE, "fresh package-closure trust is unavailable", STATUS.DEGRADED);
+      fail(FAILURE.TRUST_UNAVAILABLE, "fresh package-closure trust is unavailable", STATUS.UNSUPPORTED);
     }
     const trust = portCall(
       config.trustPort,
@@ -488,7 +511,7 @@ export function buildLifecyclePort(options, contractPath) {
       trust.receipt_hash !== hashJson("PLUGIN_LIFECYCLE_V3_TRUST_RECEIPT", trustPreimage)
     ) fail(FAILURE.TRUST_REQUIRED, "trust result is not freshly bound", STATUS.BLOCKED);
     if (trust.status === "DECLINED") fail(FAILURE.TRUST_DECLINED, "trust declined", STATUS.BLOCKED);
-    if (trust.status !== "TRUSTED") fail(FAILURE.TRUST_UNAVAILABLE, "trust unavailable", STATUS.DEGRADED);
+    if (trust.status !== "TRUSTED") fail(FAILURE.TRUST_UNAVAILABLE, "trust unavailable", STATUS.UNSUPPORTED);
   };
 
   const migrationEffect = (operationId, phase, plan) => {
@@ -586,6 +609,84 @@ export function buildLifecyclePort(options, contractPath) {
     return { installed: added, lease: currentLease };
   };
 
+  const verifyInstalledVersion = (operationId, preparedId, selector, packageHash) => {
+    const checks = {};
+    const expectedPackage = packageRecord(packageHash);
+    let installed = null;
+    try {
+      installed = expectedPackage === null
+        ? null
+        : exactInstalled(operationId, selector, expectedPackage);
+    } catch {
+      installed = null;
+    }
+    const installedTrusted = installed !== null;
+    let passed = installedTrusted;
+    for (const name of ["health", "replay", "integrity"]) {
+      if (!installedTrusted) {
+        checks[name] = { ok: false, state: "UNAVAILABLE" };
+        continue;
+      }
+      try {
+        const value = portCall(
+          config.verificationPort,
+          name,
+          {
+            operation_id: operationId,
+            prepared_id: preparedId,
+            installed_root: installed.identity.root,
+            selector,
+            package_hash: packageHash,
+            capability_id: composition.capabilityIds.verification,
+          },
+          "verification",
+        );
+        exactFields(
+          value,
+          ["ok", "operation_id", "prepared_id", "selector", "package_hash", "check", "result_hash"],
+          "verification result",
+        );
+        const verificationPreimage = {
+          ok: value.ok,
+          operation_id: value.operation_id,
+          prepared_id: value.prepared_id,
+          selector: value.selector,
+          package_hash: value.package_hash,
+          check: value.check,
+        };
+        const receiptBound =
+          typeof value.ok === "boolean" &&
+          value.operation_id === operationId &&
+          value.prepared_id === preparedId &&
+          value.selector === selector &&
+          value.package_hash === packageHash &&
+          value.check === name &&
+          value.result_hash === hashJson("PLUGIN_LIFECYCLE_V3_VERIFICATION_RECEIPT", verificationPreimage);
+        const checkPassed = receiptBound && value.ok === true;
+        checks[name] = {
+          ok: checkPassed,
+          state: checkPassed ? "PASS" : receiptBound ? "FAIL" : "UNAVAILABLE",
+        };
+        if (!checkPassed) passed = false;
+      } catch {
+        checks[name] = { ok: false, state: "UNAVAILABLE" };
+        passed = false;
+      }
+    }
+    if (installedTrusted) {
+      try {
+        const installedAfterChecks = exactInstalled(operationId, selector, expectedPackage);
+        if (
+          installedAfterChecks === null ||
+          !sameAbsolutePath(installedAfterChecks.identity.root, installed.identity.root)
+        ) passed = false;
+      } catch {
+        passed = false;
+      }
+    }
+    return { passed, checks };
+  };
+
   const reconcileOwnedMarketplaces = (allowCleanup = false) => {
     revalidatePrivateRoots();
     const pending = store.pending();
@@ -624,8 +725,7 @@ export function buildLifecyclePort(options, contractPath) {
           !pendingPreparationIds.has(entry.name) &&
           cleaned < LIMITS.maxCleanupItems
         ) {
-          inspectTree(target);
-          fs.rmSync(target, { recursive: true, force: true });
+          removeOwnedTree(target, store.roots.marketplaces, operationLimits());
           cleaned += 1;
         } else if (
           allowCleanup &&
@@ -680,7 +780,11 @@ export function buildLifecyclePort(options, contractPath) {
         const fullHash = `sha256:${entry.name}`;
         if (!protectedPackageHashes.has(fullHash)) {
           if (allowCleanup && cleanedPackages < LIMITS.maxCleanupItems) {
-            fs.rmSync(path.join(store.roots.packages, entry.name), { recursive: true, force: true });
+            removeOwnedTree(
+              path.join(store.roots.packages, entry.name),
+              store.roots.packages,
+              operationLimits(),
+            );
             cleanedPackages += 1;
           } else if (allowCleanup) {
             fail(FAILURE.RESOURCE_LIMIT, "bounded package orphan cleanup is incomplete");
@@ -710,7 +814,11 @@ export function buildLifecyclePort(options, contractPath) {
         fail(FAILURE.STATE_CORRUPT, "snapshot root contains an unknown entry");
       }
       if (allowCleanup && cleanedSnapshots < LIMITS.maxCleanupItems) {
-        fs.rmSync(path.join(store.roots.snapshots, entry.name), { recursive: true, force: true });
+        removeOwnedTree(
+          path.join(store.roots.snapshots, entry.name),
+          store.roots.snapshots,
+          operationLimits(),
+        );
         cleanedSnapshots += 1;
       } else {
         fail(FAILURE.STATE_CORRUPT, "snapshot provider payload escaped into lifecycleRoot");
@@ -1060,7 +1168,7 @@ export function buildLifecyclePort(options, contractPath) {
           if (expected === null) fail(FAILURE.STATE_CORRUPT, "plugin removal package record is missing");
           const identity = inspectTree(observed.root, { pluginName: expected.plugin_name });
           status =
-            identity.tree_hash === expected.package_hash && sameAbsolutePath(observed.root, intent.expected_root)
+            packageIdentityMatches(identity, expected) && sameAbsolutePath(observed.root, intent.expected_root)
               ? "NOT_APPLIED"
               : "MISMATCH";
         }
@@ -1092,8 +1200,8 @@ export function buildLifecyclePort(options, contractPath) {
           resolution = {
             status:
               observed.enabled &&
-              identity.tree_hash === intent.expected_package_hash &&
-              payload.tree_hash === intent.expected_package_hash
+              packageIdentityMatches(identity, packageRecordValue) &&
+              packageIdentityMatches(payload, packageRecordValue)
                 ? "APPLIED"
                 : "MISMATCH",
             observed_package_hash: identity.tree_hash,
@@ -1153,7 +1261,7 @@ export function buildLifecyclePort(options, contractPath) {
         });
         const marketplaceIdentity = inspectTree(marketplace.root);
         const payloadMatches =
-          payload.tree_hash === packageRecordValue.package_hash &&
+          packageIdentityMatches(payload, packageRecordValue) &&
           marketplaceIdentity.tree_hash === intent.expected_marketplace_hash;
         let status;
         if (effect.kind === "HOST_MARKETPLACE_ADD") {
@@ -1462,6 +1570,7 @@ export function buildLifecyclePort(options, contractPath) {
     let terminalSuccess = false;
     let releaseUnusedActivationSnapshot = false;
     let safeActivationRetry = false;
+    let reconciliationData = null;
     if (["activate", "verify", "rollback"].includes(operation.method) && operation.prepared_id !== null) {
       const preparation = store.preparation(operation.prepared_id);
       if (preparation === null) fail(FAILURE.STATE_CORRUPT, "pending lifecycle preparation is missing");
@@ -1485,7 +1594,7 @@ export function buildLifecyclePort(options, contractPath) {
         const previousInstalled = exactInstalled(
           operation.operation_id,
           preparation.previous_selector,
-          previous.package_hash,
+          previous,
         );
         const plugins = listPlugins(operation.operation_id);
         const marketplaces = listMarketplaces(operation.operation_id);
@@ -1501,9 +1610,22 @@ export function buildLifecyclePort(options, contractPath) {
           exactMarketplaceEntry(marketplaces, candidateMarketplace.registration_name) !== null ||
           exactMarketplaceEntry(marketplaces, rollbackMarketplace.registration_name) !== null
         ) fail(FAILURE.HOST_AMBIGUOUS, "pending no-effect rollback observed changed host state");
+        const restoredVerification = verifyInstalledVersion(
+          operation.operation_id,
+          preparation.prepared_id,
+          preparation.previous_selector,
+          previous.package_hash,
+        );
+        if (!restoredVerification.passed) {
+          fail(
+            FAILURE.ROLLBACK_FAILED,
+            "pending unchanged previous installation failed health, replay, or integrity verification",
+          );
+        }
         rolledBack = true;
         preparationStatus = STATUS.ROLLED_BACK;
         terminalSuccess = true;
+        reconciliationData = { rollback_checks: restoredVerification.checks };
         projectionPatch = {
           active_selector: preparation.previous_selector,
           active_package_hash: previous.package_hash,
@@ -1521,13 +1643,14 @@ export function buildLifecyclePort(options, contractPath) {
         } else if (recoveredLease === null) {
           recoveredLease = recoverLease(operation.operation_id, durableLease);
         }
-        rollbackWithin(
+        const rollbackOutcome = rollbackWithin(
           operation.operation_id,
           preparation,
           candidate,
           previous,
           recoveredLease,
         );
+        reconciliationData = rollbackOutcome.data;
         recoveredLease = null;
         rolledBack = true;
         preparationStatus = STATUS.ROLLED_BACK;
@@ -1612,14 +1735,14 @@ export function buildLifecyclePort(options, contractPath) {
       ok: terminalSuccess,
       status: terminalSuccess ? STATUS.ROLLED_BACK : (rolledBack ? STATUS.ROLLED_BACK : STATUS.BLOCKED),
       code: terminalSuccess ? null : FAILURE.RECONCILIATION_REQUIRED,
-      message: terminalSuccess ? SUCCESS.rollback : undefined,
+      message: terminalSuccess ? SUCCESS.rollback : null,
       prepared_id: operation.prepared_id,
       package_hash:
         rolledBack && operation.prepared_id !== null
           ? store.preparation(operation.prepared_id).previous_package_hash
           : null,
       rolled_back: rolledBack,
-      data: null,
+      data: reconciliationData,
     };
     store.finishOperation({
       operationId: operation.operation_id,
@@ -1671,6 +1794,13 @@ export function buildLifecyclePort(options, contractPath) {
       });
       return makeResult(method, completed.outcome, projection.active_package_hash);
     } catch (cause) {
+      if (cause instanceof LifecycleError && cause.code === FAILURE.ROLLBACK_FAILED) {
+        return makeResult(
+          method,
+          errorOutcome(cause, { prepared_id: descriptor.preparedId }),
+          activeHash(),
+        );
+      }
       const recoveryKinds = new Set([
         "HOST_PLUGIN_ADD",
         "HOST_PLUGIN_REMOVE",
@@ -1820,6 +1950,10 @@ export function buildLifecyclePort(options, contractPath) {
           },
           full_filesystem_data_snapshot: {
             state: dataSnapshotPortReady(config.dataSnapshotPort) ? "SUPPORTED" : "UNSUPPORTED",
+            metadata_scope: composition.dataSnapshot.metadata_scope,
+            applicable_metadata_classes: [...composition.dataSnapshot.applicable_metadata_classes],
+            captured_metadata_classes: [...composition.dataSnapshot.captured_metadata_classes],
+            unrepresented_metadata_classes: [...composition.dataSnapshot.unrepresented_metadata_classes],
           },
           protected_private_state: { state: "SUPPORTED" },
           installed_verification: {
@@ -2056,7 +2190,7 @@ export function buildLifecyclePort(options, contractPath) {
   const prepare = (request) =>
     execute("prepare", () => prepareDescriptor(request), performPrepare);
 
-  const rollbackWithin = (operationId, preparation, candidate, previous, lease) => {
+  const performRollbackWithin = (operationId, preparation, candidate, previous, lease) => {
     const migrationWasApplied = preparationMigrationApplied(preparation.prepared_id);
     const plan = migrationWasApplied ? storedMigrationPlan(preparation) : null;
     if (migrationWasApplied && plan === null) fail(FAILURE.STATE_CORRUPT, "applied migration lost its closed plan");
@@ -2152,7 +2286,61 @@ export function buildLifecyclePort(options, contractPath) {
     }
     lease = revalidateLease(lease);
     lease = exactPreviousAdd(operationId, preparation, previous, lease).lease;
-    releaseLease(operationId, lease);
+    const restoredVerification = verifyInstalledVersion(
+      operationId,
+      preparation.prepared_id,
+      preparation.rollback_selector,
+      previous.package_hash,
+    );
+    if (!restoredVerification.passed) {
+      try {
+        const failedCheckComparison = comparePluginData(
+          operationId,
+          lease,
+          snapshot,
+          preparation.plugin_data_snapshot_operation_id,
+        );
+        lease = failedCheckComparison.lease;
+        if (!failedCheckComparison.matches) {
+          lease = restorePluginData(
+            operationId,
+            lease,
+            snapshot,
+            preparation.plugin_data_snapshot_operation_id,
+            failedCheckComparison.current_hash,
+            failedCheckComparison.current_token,
+          );
+        }
+        releaseLease(operationId, lease);
+      } catch { /* recovery owns any unresolved lease or restore */ }
+      fail(FAILURE.ROLLBACK_FAILED, "restored previous installation failed health, replay, or integrity verification");
+    }
+    const finalComparison = comparePluginData(
+      operationId,
+      lease,
+      snapshot,
+      preparation.plugin_data_snapshot_operation_id,
+    );
+    lease = finalComparison.lease;
+    if (!finalComparison.matches) {
+      try {
+        lease = restorePluginData(
+          operationId,
+          lease,
+          snapshot,
+          preparation.plugin_data_snapshot_operation_id,
+          finalComparison.current_hash,
+          finalComparison.current_token,
+        );
+        releaseLease(operationId, lease);
+      } catch { /* recovery owns any unresolved lease or restore */ }
+      fail(FAILURE.ROLLBACK_FAILED, "restored previous verification changed the captured plugin data");
+    }
+    try {
+      releaseLease(operationId, lease);
+    } catch {
+      fail(FAILURE.ROLLBACK_FAILED, "restored previous installation could not release quiescence");
+    }
     return {
       ok: false,
       status: STATUS.FAILED,
@@ -2160,8 +2348,33 @@ export function buildLifecyclePort(options, contractPath) {
       prepared_id: preparation.prepared_id,
       package_hash: candidate.package_hash,
       rolled_back: true,
-      data: null,
+      data: { rollback_checks: restoredVerification.checks },
     };
+  };
+
+  const rollbackWithin = (operationId, preparation, candidate, previous, lease) => {
+    try {
+      return performRollbackWithin(
+        operationId,
+        preparation,
+        candidate,
+        previous,
+        lease,
+      );
+    } catch (cause) {
+      if (cause instanceof LifecycleError && cause.code === FAILURE.ROLLBACK_FAILED) {
+        throw cause;
+      }
+      const causeCode = cause instanceof LifecycleError
+        ? cause.code
+        : "UNEXPECTED_ROLLBACK_FAILURE";
+      fail(
+        FAILURE.ROLLBACK_FAILED,
+        "rollback could not establish the exact prior package, data, and verified execution",
+        STATUS.FAILED,
+        { cause_code: causeCode },
+      );
+    }
   };
 
   const activate = (preparedId) =>
@@ -2178,8 +2391,11 @@ export function buildLifecyclePort(options, contractPath) {
       if (!quiescencePortReady(config.quiescencePort)) {
         fail(FAILURE.QUIESCENCE_REQUIRED, "no safe quiescence ownership contract", STATUS.UNSUPPORTED);
       }
+      if (!verificationPortReady(config.verificationPort)) {
+        fail(FAILURE.HOST_UNSUPPORTED, "installed verification is unavailable", STATUS.UNSUPPORTED);
+      }
       requireDestructiveHostCapability();
-      const observedPrevious = exactInstalled(operationId, preparation.previous_selector, previous.package_hash);
+      const observedPrevious = exactInstalled(operationId, preparation.previous_selector, previous);
       if (observedPrevious === null) fail(FAILURE.IDENTITY_MISMATCH, "previous exact selector is absent");
       const projection = store.projection();
       if (
@@ -2202,7 +2418,7 @@ export function buildLifecyclePort(options, contractPath) {
         updated_at: new Date().toISOString(),
       });
       verifyOriginalMarketplaceSource(operationId, preparation.previous_selector, previous);
-      const previousAfterSnapshot = exactInstalled(operationId, preparation.previous_selector, previous.package_hash);
+      const previousAfterSnapshot = exactInstalled(operationId, preparation.previous_selector, previous);
       if (previousAfterSnapshot === null) fail(FAILURE.IDENTITY_MISMATCH, "previous selector changed before quiescent removal");
       const marketplace = createMarketplace(operationId, candidate, "candidate", {
         marketplaceId: preparation.candidate_marketplace_id,
@@ -2322,61 +2538,13 @@ export function buildLifecyclePort(options, contractPath) {
       const candidate = packageRecord(preparation.candidate_package_hash);
       const previous = packageRecord(preparation.previous_package_hash);
       if (candidate === null || previous === null) fail(FAILURE.STATE_CORRUPT, "verification package record is missing");
-      const checks = {};
-      let passed = true;
-      try {
-        const installed = exactInstalled(operationId, preparation.activation_selector, candidate.package_hash);
-        if (installed === null) passed = false;
-      } catch {
-        passed = false;
-      }
-      const installedTrusted = passed;
-      for (const name of ["health", "replay", "integrity"]) {
-        if (!installedTrusted) {
-          checks[name] = { ok: false, state: "UNAVAILABLE" };
-          continue;
-        }
-        try {
-          const value = portCall(
-            config.verificationPort,
-            name,
-            {
-              operation_id: operationId,
-              prepared_id: preparedId,
-              selector: preparation.activation_selector,
-              package_hash: candidate.package_hash,
-              capability_id: composition.capabilityIds.verification,
-            },
-            "verification",
-          );
-          exactFields(
-            value,
-            ["ok", "operation_id", "prepared_id", "selector", "package_hash", "check", "result_hash"],
-            "verification result",
-          );
-          checks[name] = { ok: value.ok === true, state: value.ok === true ? "PASS" : "FAIL" };
-          const verificationPreimage = {
-            ok: value.ok,
-            operation_id: value.operation_id,
-            prepared_id: value.prepared_id,
-            selector: value.selector,
-            package_hash: value.package_hash,
-            check: value.check,
-          };
-          if (
-            value.ok !== true ||
-            value.operation_id !== operationId ||
-            value.prepared_id !== preparedId ||
-            value.selector !== preparation.activation_selector ||
-            value.package_hash !== candidate.package_hash ||
-            value.check !== name ||
-            value.result_hash !== hashJson("PLUGIN_LIFECYCLE_V3_VERIFICATION_RECEIPT", verificationPreimage)
-          ) passed = false;
-        } catch {
-          checks[name] = { ok: false, state: "UNAVAILABLE" };
-          passed = false;
-        }
-      }
+      const verification = verifyInstalledVersion(
+        operationId,
+        preparedId,
+        preparation.activation_selector,
+        candidate.package_hash,
+      );
+      const { checks, passed } = verification;
       if (passed) {
         return {
           outcome: {
@@ -2406,7 +2574,7 @@ export function buildLifecyclePort(options, contractPath) {
       const lease = acquireLease(operationId, preparation.activation_selector);
       const outcome = rollbackWithin(operationId, preparation, candidate, previous, lease);
       outcome.code = FAILURE.CHECK_FAILED;
-      outcome.data = { checks };
+      outcome.data = { checks, rollback_checks: outcome.data.rollback_checks };
       return {
         outcome,
         projectionPatch: {
@@ -2449,7 +2617,7 @@ export function buildLifecyclePort(options, contractPath) {
         if (preparationMigrationApplied(preparedId)) {
           fail(FAILURE.STATE_CORRUPT, "applied migration has no preceding durable host quiescence mutation");
         }
-        const existing = exactInstalled(operationId, preparation.previous_selector, previous.package_hash);
+        const existing = exactInstalled(operationId, preparation.previous_selector, previous);
         const candidatePresent = exactPluginEntry(listPlugins(operationId), preparation.activation_selector);
         const rollbackPresent = exactPluginEntry(listPlugins(operationId), preparation.rollback_selector);
         const marketplaces = listMarketplaces(operationId);
@@ -2467,6 +2635,15 @@ export function buildLifecyclePort(options, contractPath) {
         ) {
           fail(FAILURE.HOST_AMBIGUOUS, "host state changed without a durable lifecycle mutation");
         }
+        const restoredVerification = verifyInstalledVersion(
+          operationId,
+          preparedId,
+          preparation.previous_selector,
+          previous.package_hash,
+        );
+        if (!restoredVerification.passed) {
+          fail(FAILURE.ROLLBACK_FAILED, "unchanged previous installation failed health, replay, or integrity verification");
+        }
         return {
           outcome: {
             ok: true,
@@ -2476,7 +2653,7 @@ export function buildLifecyclePort(options, contractPath) {
             prepared_id: preparedId,
             package_hash: previous.package_hash,
             rolled_back: true,
-            data: null,
+            data: { rollback_checks: restoredVerification.checks },
           },
           projectionPatch: {
             active_selector: preparation.previous_selector,
@@ -2712,6 +2889,9 @@ export function buildLifecyclePort(options, contractPath) {
   const close = () => {
     if (closed) return makeResult("close", { ok: true, status: STATUS.IDLE, code: null, message: SUCCESS.close }, null);
     let activeAtClose = null;
+    const startupResult = startupReconciliation;
+    let closeTimeResult = null;
+    let operationCause = null;
     try {
       store.withOwnership((ownerEpoch) => {
         activeOwnerEpoch = ownerEpoch;
@@ -2720,7 +2900,7 @@ export function buildLifecyclePort(options, contractPath) {
           revalidatePrivateRoots();
           store.initialize({ binding: composition.binding, bindingHash: composition.bindingHash });
           revalidatePrivateRoots();
-          reconcilePending();
+          closeTimeResult = reconcilePending();
           activeAtClose = activeHash();
           startupReconciliation = null;
         } finally {
@@ -2728,14 +2908,31 @@ export function buildLifecyclePort(options, contractPath) {
           activeOwnerEpoch = null;
         }
       });
-      store.close();
-      closed = true;
-      return makeResult("close", { ok: true, status: STATUS.IDLE, code: null, message: SUCCESS.close }, activeAtClose);
     } catch (cause) {
       activeDeadline = null;
       activeOwnerEpoch = null;
-      return makeResult("close", errorOutcome(cause), activeAtClose);
+      operationCause = cause;
     }
+
+    let closeCause = null;
+    try {
+      store.close();
+      closed = true;
+    } catch (cause) {
+      closeCause = cause;
+      try {
+        store.close();
+        closed = true;
+      } catch (retryCause) {
+        closeCause = retryCause;
+      }
+    }
+
+    if (closeCause !== null) return makeResult("close", errorOutcome(closeCause), activeAtClose);
+    if (startupResult !== null && startupResult.ok === false) return startupResult;
+    if (closeTimeResult !== null && closeTimeResult.ok === false) return closeTimeResult;
+    if (operationCause !== null) return makeResult("close", errorOutcome(operationCause), activeAtClose);
+    return makeResult("close", { ok: true, status: STATUS.IDLE, code: null, message: SUCCESS.close }, activeAtClose);
   };
 
   try {

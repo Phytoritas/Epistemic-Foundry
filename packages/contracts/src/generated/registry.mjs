@@ -6,10 +6,10 @@ export const contractManifest = Object.freeze({
   "example_authority": "examples/sample_*.json",
   "canonical_schema_draft": "https://json-schema.org/draft/2020-12/schema",
   "bundle_hash_algorithm": "sha256(path_utf8 + NUL + raw_bytes + NUL), path-sorted",
-  "schema_count": 127,
-  "example_count": 127,
-  "schema_bundle_sha256": "sha256:ca2cae307a1d19f37504c27fc0e143fd22d0b94a7f1f93626c7c9a4dc74955cd",
-  "example_bundle_sha256": "sha256:1014c532c1d5d8251f9848e2cbdb953480518477c312ef8f250c652701a6479d",
+  "schema_count": 128,
+  "example_count": 128,
+  "schema_bundle_sha256": "sha256:00bb8b4f392b0374cde45598cd06215901bb9fabeef3e02ce3f2c05f9269b324",
+  "example_bundle_sha256": "sha256:8338353a83477033da6a5102622f9b852715cfbb306d23bd285cff61628a45c1",
   "contracts": [
     {
       "schema_file": "schemas/action-intent.schema.json",
@@ -2493,7 +2493,7 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_capability-lease.json",
       "title": "CapabilityLease",
       "schema_id": "https://epistemic-foundry.local/schemas/capability-lease.schema.json",
-      "source_sha256": "sha256:c5eb61b41328b055f75466fd4d1d29ed93a535a2d2375a7596fd8a77ba51946c",
+      "source_sha256": "sha256:ba3c9265f08509a4e5166c59e40fea0e46339a1d184f01298e5be556205d971a",
       "example_sha256": "sha256:80f0c98161153a609dedec87594568d92b756766c5c5a94e91b5ecbb00e23d50",
       "required_fields": [
         "lease_id",
@@ -2647,7 +2647,12 @@ export const contractManifest = Object.freeze({
           ]
         }
       ],
-      "const_entries": [],
+      "const_entries": [
+        {
+          "pointer": "/allOf/0/if/properties/revoked/const",
+          "value": true
+        }
+      ],
       "ref_entries": []
     },
     {
@@ -4590,7 +4595,7 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_council-brief.json",
       "title": "CouncilBrief",
       "schema_id": "https://epistemic-foundry.local/schemas/council-brief.schema.json",
-      "source_sha256": "sha256:7f9931f77ab37ae6393e3ae1b84d62ffc6eab8f00074b9acf42867f5fe70a5ab",
+      "source_sha256": "sha256:76aa1835d634f0cd07622baf245c2cd0ca9900cf7252053b1894d40ec306e451",
       "example_sha256": "sha256:585177da20b9917e4c091c8349b6d037aa052acf3ceffc5f6b57bef59d7e1af1",
       "required_fields": [
         "brief_id",
@@ -4735,6 +4740,7 @@ export const contractManifest = Object.freeze({
               "deductivist",
               "causal_auditor",
               "novelty_examiner",
+              "dependency_auditor",
               "abductive_mediator",
               "bias_auditor",
               "other"
@@ -4801,6 +4807,7 @@ export const contractManifest = Object.freeze({
             "deductivist",
             "causal_auditor",
             "novelty_examiner",
+            "dependency_auditor",
             "abductive_mediator",
             "bias_auditor",
             "other"
@@ -9329,7 +9336,7 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_evolution-checkpoint.json",
       "title": "EvolutionCheckpoint",
       "schema_id": "https://epistemic-foundry.local/schemas/evolution-checkpoint.schema.json",
-      "source_sha256": "sha256:e5ade7617bb46cc399f2c0b3b1d1f3b46f0ae9cb77c4a0de98c624b76471faec",
+      "source_sha256": "sha256:cb990b95671b2bc3f14f2e26c8938a898ebc9de1a14dcdb144fb550c2dc04ca8",
       "example_sha256": "sha256:ddeb8d7349db0f9f85082749fe50c29a65233e2638e67782e7c94747b022ca97",
       "required_fields": [
         "checkpoint_id",
@@ -9402,6 +9409,24 @@ export const contractManifest = Object.freeze({
           "schema": {
             "type": "string",
             "minLength": 1
+          }
+        },
+        {
+          "name": "external_backend_state_artifact_id",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "description": "ImportedRunRecord artifact that snapshots a non-authoritative external backend cache at this generation boundary."
+          }
+        },
+        {
+          "name": "external_backend_state_hash",
+          "required": false,
+          "schema": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Exact D03 content hash of external_backend_state_artifact_id."
           }
         },
         {
@@ -11793,7 +11818,7 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_gate_decision.json",
       "title": "GateDecision",
       "schema_id": "https://epistemic-foundry.local/schemas/gate-decision.schema.json",
-      "source_sha256": "sha256:ee341a7adab98d1814906c2f37b36cdbb03842b77ea8b52e94a164d061b7379c",
+      "source_sha256": "sha256:03959a8ae7921a0692f747f9084214a3ecaede60931e4b4537ee62f221bd0fa2",
       "example_sha256": "sha256:6224cf4f32e1da439fa9418f551f7dd6333c6d19e70c4a20cd6bb1a38b754982",
       "required_fields": [
         "gate_id",
@@ -11841,8 +11866,13 @@ export const contractManifest = Object.freeze({
           "name": "decision",
           "required": true,
           "schema": {
-            "type": "string",
-            "minLength": 1,
+            "enum": [
+              "PASS",
+              "FAIL",
+              "BLOCK",
+              "WAIVE",
+              "NOT_REQUIRED"
+            ],
             "description": "Stable gate conclusion such as PASS, FAIL, BLOCK, WAIVE, or policy-evidenced NOT_REQUIRED."
           }
         },
@@ -12009,6 +12039,25 @@ export const contractManifest = Object.freeze({
           ]
         },
         {
+          "pointer": "/allOf/2/if/properties/decision/enum",
+          "value": [
+            "PASS",
+            "FAIL",
+            "BLOCK",
+            "WAIVE"
+          ]
+        },
+        {
+          "pointer": "/properties/decision/enum",
+          "value": [
+            "PASS",
+            "FAIL",
+            "BLOCK",
+            "WAIVE",
+            "NOT_REQUIRED"
+          ]
+        },
+        {
           "pointer": "/properties/evaluator_type/enum",
           "value": [
             "deterministic",
@@ -12039,6 +12088,46 @@ export const contractManifest = Object.freeze({
         {
           "pointer": "/allOf/1/then/properties/non_waivable/const",
           "value": false
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/0/properties/decision/const",
+          "value": "PASS"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/0/properties/status/const",
+          "value": "PASS"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/1/properties/decision/const",
+          "value": "FAIL"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/1/properties/status/const",
+          "value": "FAIL"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/2/properties/decision/const",
+          "value": "BLOCK"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/2/properties/status/const",
+          "value": "BLOCK"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/3/properties/decision/const",
+          "value": "WAIVE"
+        },
+        {
+          "pointer": "/allOf/2/then/oneOf/3/properties/status/const",
+          "value": "WAIVE"
+        },
+        {
+          "pointer": "/allOf/3/if/properties/decision/const",
+          "value": "NOT_REQUIRED"
+        },
+        {
+          "pointer": "/allOf/3/then/properties/status/const",
+          "value": "PASS"
         }
       ],
       "ref_entries": []
@@ -12049,7 +12138,7 @@ export const contractManifest = Object.freeze({
       "title": "HoldoutManifest",
       "schema_id": "https://epistemic-foundry.local/schemas/holdout-manifest.schema.json",
       "source_sha256": "sha256:f4ab2daa1ade997fb01787e30ef96acc329b0194b3a6b2453b8248302d645fb6",
-      "example_sha256": "sha256:2a87130522066676c4ce549e6952339b61bd9f2a63f4cafdf170c5bbbcca3828",
+      "example_sha256": "sha256:af6515cba5998ca347307648ef725650fe290851ee209d06833a486a63e23430",
       "required_fields": [
         "holdout_id",
         "evaluator_id",
@@ -18657,12 +18746,269 @@ export const contractManifest = Object.freeze({
       "ref_entries": []
     },
     {
+      "schema_file": "schemas/promotion-commit-operation.schema.json",
+      "example_file": "examples/sample_promotion-commit-operation.json",
+      "title": "PromotionCommitOperation",
+      "schema_id": "https://epistemic-foundry.local/schemas/promotion-commit-operation.schema.json",
+      "source_sha256": "sha256:659ccdf975ba4a2e6decc7f7d9392c3b4e0b247c353693eae0cfd5025e3066ef",
+      "example_sha256": "sha256:37734ba567bdbdc027b79aafcc3a9e21cf55a6ca55951d052244b96a0adff23d",
+      "required_fields": [
+        "invocation",
+        "result"
+      ],
+      "properties": [
+        {
+          "name": "invocation",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/invocation"
+          }
+        },
+        {
+          "name": "result",
+          "required": true,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/result"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      ],
+      "enum_entries": [
+        {
+          "pointer": "/$defs/result/properties/disposition/enum",
+          "value": [
+            "COMMITTED",
+            "EXISTING",
+            "OUTCOME_UNKNOWN"
+          ]
+        }
+      ],
+      "const_entries": [
+        {
+          "pointer": "/$defs/invocation/properties/capability/const",
+          "value": "promotion:commit"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/operation/const",
+          "value": "commit_promotion"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/if/properties/disposition/const",
+          "value": "OUTCOME_UNKNOWN"
+        }
+      ],
+      "ref_entries": [
+        {
+          "pointer": "/$defs/invocation/properties/action_intent_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/action_intent_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/attempt_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/candidate_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/capability_lease_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/capability_lease_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/expected_candidate_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/expected_passport_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/idempotency_key/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/node_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/operation_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/passport_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/port_binding_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/port_binding_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/principal_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/promotion_pack_artifact_set_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/promotion_pack_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/request_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/invocation/properties/run_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/committed_candidate_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/committed_passport_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/effect_receipt_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/event_record_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/lease_use_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/observed_candidate_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/observed_passport_revision/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/passport_revision_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/allOf/0/else/properties/promotion_decision_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/artifact_receipt_bindings/items/properties/artifact_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/result/properties/artifact_receipt_bindings/items/properties/content_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/artifact_receipt_bindings/items/properties/receipt_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/artifact_receipt_bindings/items/properties/receipt_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/result/properties/authorization_dispatch_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/committed_candidate_revision/anyOf/0/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/properties/committed_passport_revision/anyOf/0/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/properties/effect_receipt_hash/anyOf/0/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/event_record_hash/anyOf/0/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/lease_use_hash/anyOf/0/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/observed_candidate_revision/anyOf/0/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/properties/observed_passport_revision/anyOf/0/$ref",
+          "value": "#/$defs/revision"
+        },
+        {
+          "pointer": "/$defs/result/properties/operation_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/result/properties/passport_revision_hash/anyOf/0/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/port_binding_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/port_binding_id/$ref",
+          "value": "#/$defs/identifier"
+        },
+        {
+          "pointer": "/$defs/result/properties/promotion_decision_hash/anyOf/0/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/request_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/$defs/result/properties/result_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/properties/invocation/$ref",
+          "value": "#/$defs/invocation"
+        },
+        {
+          "pointer": "/properties/result/anyOf/0/$ref",
+          "value": "#/$defs/result"
+        }
+      ]
+    },
+    {
       "schema_file": "schemas/promotion-decision.schema.json",
       "example_file": "examples/sample_promotion-decision.json",
       "title": "PromotionDecision",
       "schema_id": "https://epistemic-foundry.local/schemas/promotion-decision.schema.json",
-      "source_sha256": "sha256:5a33e660aebed94c7a74de1fa8c8767f189b4367b70a830733fdda3c7d1caea7",
-      "example_sha256": "sha256:d7512f0e94894c4dd85146879709778393a1f00c4856d1d67d9169004538312d",
+      "source_sha256": "sha256:2458a5a16bab62ffc21a46fc1b6e19e9d454364196df4d6046c912e5d81a4c1e",
+      "example_sha256": "sha256:6eb7f555cd17322df20c85a4109b7d4f0b7e956754c2e977bb3ffaf53d8d1f73",
       "required_fields": [
         "decision_id",
         "candidate_id",
@@ -18679,7 +19025,9 @@ export const contractManifest = Object.freeze({
         "artifact_receipt_ids",
         "effect_receipt_id",
         "request_action_intent_id",
+        "request_action_intent_hash",
         "commit_action_intent_id",
+        "commit_action_intent_hash",
         "policy_bundle_hash",
         "idempotency_key",
         "parliament_adjudication_id",
@@ -18747,6 +19095,13 @@ export const contractManifest = Object.freeze({
           }
         },
         {
+          "name": "commit_action_intent_hash",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        {
           "name": "commit_action_intent_id",
           "required": true,
           "schema": {
@@ -18804,8 +19159,8 @@ export const contractManifest = Object.freeze({
           "required": true,
           "schema": {
             "type": "array",
-            "minItems": 15,
-            "maxItems": 15,
+            "minItems": 14,
+            "maxItems": 14,
             "uniqueItems": true,
             "prefixItems": [
               {
@@ -18849,9 +19204,6 @@ export const contractManifest = Object.freeze({
               },
               {
                 "const": "G13_HUMAN_POLICY_APPROVAL"
-              },
-              {
-                "const": "G14_ATOMIC_PROMOTION_COMMIT"
               }
             ]
           }
@@ -18985,6 +19337,13 @@ export const contractManifest = Object.freeze({
               "BLOCKED",
               "FORMAL_EQUIVALENT"
             ]
+          }
+        },
+        {
+          "name": "request_action_intent_hash",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/sha256"
           }
         },
         {
@@ -19410,10 +19769,6 @@ export const contractManifest = Object.freeze({
         {
           "pointer": "/properties/gate_decision_ids/prefixItems/13/const",
           "value": "G13_HUMAN_POLICY_APPROVAL"
-        },
-        {
-          "pointer": "/properties/gate_decision_ids/prefixItems/14/const",
-          "value": "G14_ATOMIC_PROMOTION_COMMIT"
         }
       ],
       "ref_entries": [
@@ -19424,6 +19779,10 @@ export const contractManifest = Object.freeze({
         {
           "pointer": "/allOf/2/then/properties/granted_level/$ref",
           "value": "#/$defs/promotion_level"
+        },
+        {
+          "pointer": "/properties/commit_action_intent_hash/$ref",
+          "value": "#/$defs/sha256"
         },
         {
           "pointer": "/properties/decision_hash/$ref",
@@ -19443,6 +19802,10 @@ export const contractManifest = Object.freeze({
         },
         {
           "pointer": "/properties/promotion_pack_hash/$ref",
+          "value": "#/$defs/sha256"
+        },
+        {
+          "pointer": "/properties/request_action_intent_hash/$ref",
           "value": "#/$defs/sha256"
         },
         {
@@ -21823,7 +22186,7 @@ export const contractManifest = Object.freeze({
       "title": "RetrievalCandidate",
       "schema_id": "https://epistemic-foundry.local/schemas/retrieval-candidate.schema.json",
       "source_sha256": "sha256:1d2b28bc4bcee4ba8ad76061a15084efc1604d535cb4e6e08f782b20ba515a00",
-      "example_sha256": "sha256:ebb358d394a6f63d6fec57a24b3c218ce8039a8cdec612dc640301dc6f2461a8",
+      "example_sha256": "sha256:e8cf70b16ec3ca22c7fa5782c7f1a130abafc8b8824dcceedec4fc54540d00c7",
       "required_fields": [
         "candidate_id",
         "run_id",
@@ -25077,8 +25440,8 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_shinka-backend-manifest.json",
       "title": "ShinkaBackendManifest",
       "schema_id": "https://epistemic-foundry.local/schemas/shinka-backend-manifest.schema.json",
-      "source_sha256": "sha256:b1d9bf7243817d890a6ca2e146d9e0abb3917a3e386d444adb8c61f94c45e61c",
-      "example_sha256": "sha256:df7f28fbafc8eba7056725019025003a76126828a730b6469c29e2577131e585",
+      "source_sha256": "sha256:6b01ef89ab1188e0f9102ed0f23ff9ed56410e2b7a2a25d094140415e4730abc",
+      "example_sha256": "sha256:90e9830a0edcf0434ba5fc77eb895397c395f261a223b858071e3139347e6ae4",
       "required_fields": [
         "backend_manifest_id",
         "backend_name",
@@ -25115,6 +25478,13 @@ export const contractManifest = Object.freeze({
           "required": true,
           "schema": {
             "const": "ShinkaEvolve"
+          }
+        },
+        {
+          "name": "bridge_protocol",
+          "required": false,
+          "schema": {
+            "const": "foundry-shinka-bridge-v1"
           }
         },
         {
@@ -25164,6 +25534,53 @@ export const contractManifest = Object.freeze({
           }
         },
         {
+          "name": "runtime_artifacts",
+          "required": false,
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "python_executable_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "compatibility_runner_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "wheel_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "wheel_inventory_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "dependency_lock_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "source_inventory_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "compatibility_patch_inventory_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "python_executable_digest",
+              "compatibility_runner_digest",
+              "wheel_digest",
+              "wheel_inventory_digest",
+              "dependency_lock_digest",
+              "source_inventory_digest",
+              "compatibility_patch_inventory_digest"
+            ]
+          }
+        },
+        {
           "name": "sandbox_profile_id",
           "required": true,
           "schema": {
@@ -25205,6 +25622,10 @@ export const contractManifest = Object.freeze({
         {
           "pointer": "/properties/backend_name/const",
           "value": "ShinkaEvolve"
+        },
+        {
+          "pointer": "/properties/bridge_protocol/const",
+          "value": "foundry-shinka-bridge-v1"
         },
         {
           "pointer": "/properties/license/const",
@@ -26370,7 +26791,7 @@ export const contractManifest = Object.freeze({
       "example_file": "examples/sample_validation-cascade-plan.json",
       "title": "ValidationCascadePlan",
       "schema_id": "https://epistemic-foundry.local/schemas/validation-cascade-plan.schema.json",
-      "source_sha256": "sha256:6ca4cf6f2e4c4074289bdd98fe2dc76c3e4a89a8194b69015e6d41e7425a5174",
+      "source_sha256": "sha256:11ab40f4d84f9a79bce186fa039594ed2c8f4868c5753a14171db63b2dd29658",
       "example_sha256": "sha256:2d09c5e290bf7b572b9f9f58a00e798d70f35e50f60d21b323b62249f0af4078",
       "required_fields": [
         "cascade_plan_id",
@@ -26442,6 +26863,8 @@ export const contractManifest = Object.freeze({
                     "evidence",
                     "simulation",
                     "adversarial",
+                    "ood",
+                    "metamorphic",
                     "holdout",
                     "replication",
                     "human"
@@ -26500,6 +26923,8 @@ export const contractManifest = Object.freeze({
             "evidence",
             "simulation",
             "adversarial",
+            "ood",
+            "metamorphic",
             "holdout",
             "replication",
             "human"

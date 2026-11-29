@@ -128,6 +128,22 @@ const normalizeDependencies = (options) => {
   return { stateStore, artifactStore, ledger, classificationPort, clock };
 };
 
+const normalizeReadDependencies = (options) => {
+  const value = requirePlainRecord(options, "durable forge session read options", {
+    allowedKeys: ["stateStore"],
+    requiredKeys: ["stateStore"],
+    code: "FORGE_INVALID_DEPENDENCY",
+  });
+  const stateStore = readDataProperty(
+    value,
+    "stateStore",
+    "options",
+    "FORGE_INVALID_DEPENDENCY",
+  );
+  dependencyMethod(stateStore, "readRevisionedRecord", "stateStore");
+  return OBJECT_FREEZE({ stateStore });
+};
+
 const timestampFromClock = (clock) => {
   let candidate;
   try {
@@ -1007,6 +1023,54 @@ const readStateRecord = (stateStore, recordType, recordId) => {
   }
 };
 
+// A session record exists from the moment its operation is prepared, before
+// the D03 payload and E01 event are published. If that publication fails, the
+// record survives with a pending pointer and the caller is told reconciliation
+// is required.
+//
+// The pending pointer, not the published projection, is what says whether an
+// operation finished. `createOperationRecords` keeps the previous published
+// projection while it sets a pending pointer for a TRANSITION
+// (durable-forge-session.mjs:1592-1599), so a session can be published AND
+// unfinished at the same time. Classifying on `published === null` reported
+// that session as cleanly PUBLISHED at its stale revision, hiding an
+// unresolved effect behind an older, still-valid-looking projection.
+//
+// `attachTerminal` clears the pending pointer for both PUBLISHED and
+// CONFLICTED outcomes (durable-forge-session.mjs:1298-1316), so a record with
+// no pending pointer and no published projection is a session whose first
+// operation reached a terminal non-published state, not one still in flight.
+//
+// The four states are therefore distinguished by both fields:
+//   pending !== null                      -> PENDING_PUBLICATION (unfinished)
+//   published !== null                    -> PUBLISHED
+//   record absent                         -> ABSENT
+//   neither                               -> UNPUBLISHED_TERMINAL
+const readSessionRecordState = (stateStore, sessionId) => {
+  const id = requireString(sessionId, "session_id", { min: 3, max: 128 });
+  const record = validateSessionRecord(
+    readStateRecord(stateStore, SESSION_RECORD_VERSION, id),
+  );
+  if (record === null) return { status: "ABSENT", published: null, pending: null };
+  const published =
+    record.value.published === null ? null : detached(record.value.published);
+  const pending = record.value.pending === null ? null : detached(record.value.pending);
+  if (pending !== null) {
+    return { status: "PENDING_PUBLICATION", published, pending };
+  }
+  if (published !== null) {
+    return { status: "PUBLISHED", published, pending: null };
+  }
+  return { status: "UNPUBLISHED_TERMINAL", published: null, pending: null };
+};
+
+// The published-or-null contract the transition worker and replay depend on: a
+// session mid-transition still has a valid published projection to transition
+// from, so this deliberately ignores the pending pointer. Readers that must
+// distinguish "finished" from "in flight" use readSessionRecordState instead.
+const readSessionProjection = (stateStore, sessionId) =>
+  readSessionRecordState(stateStore, sessionId).published;
+
 const validateD03ArtifactBinding = ({
   manifest: candidateManifest,
   receipt: candidateReceipt,
@@ -1432,8 +1496,12 @@ const publishedAfterOperation = (dependencies, outboxId, { exactOperation = fals
   return detached(projection);
 };
 
-const transitionPreparationResult = (outbox, status) => {
-  const value = validateOutboxRecord(outbox);
+// Both preparation projections consume an already-validated outbox wrapper so
+// the parameter can never be a raw revisioned record. `validateOutboxRecord`
+// rejects its own output, so accepting either shape silently converted every
+// inspect call into FORGE_OUTBOX_INTEGRITY_FAILED.
+const transitionPreparationResult = (validatedOutbox, status) => {
+  const value = validatedOutbox;
   if (value === null || value.value.intent.kind !== "TRANSITION") {
     fail("FORGE_OUTBOX_INTEGRITY_FAILED", "transition preparation outbox is unavailable");
   }
@@ -1452,8 +1520,8 @@ const transitionPreparationResult = (outbox, status) => {
   });
 };
 
-const openPreparationResult = (outbox, status) => {
-  const value = validateOutboxRecord(outbox);
+const openPreparationResult = (validatedOutbox, status) => {
+  const value = validatedOutbox;
   if (value === null || value.value.intent.kind !== "OPEN") {
     fail("FORGE_OUTBOX_INTEGRITY_FAILED", "OPEN preparation outbox is unavailable");
   }
@@ -2133,7 +2201,9 @@ const makePort = (dependencies) => {
     );
     if (existing !== null) {
       return openPreparationResult(
-        transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, existing),
+        validateOutboxRecord(
+          transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, existing),
+        ),
         "EXISTING",
       );
     }
@@ -2169,7 +2239,9 @@ const makePort = (dependencies) => {
       existingSession,
     });
     return openPreparationResult(
-      transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, identity.outboxId),
+      validateOutboxRecord(
+        transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, identity.outboxId),
+      ),
       "PREPARED",
     );
   };
@@ -2265,7 +2337,9 @@ const makePort = (dependencies) => {
     );
     if (existing !== null) {
       return transitionPreparationResult(
-        transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, existing),
+        validateOutboxRecord(
+          transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, existing),
+        ),
         "EXISTING",
       );
     }
@@ -2313,7 +2387,9 @@ const makePort = (dependencies) => {
       existingSession: session,
     });
     return transitionPreparationResult(
-      transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, identity.outboxId),
+      validateOutboxRecord(
+        transactionStore.readRevisionedRecord(OUTBOX_RECORD_VERSION, identity.outboxId),
+      ),
       "PREPARED",
     );
   };
@@ -2347,14 +2423,14 @@ const makePort = (dependencies) => {
   };
 
   const readSession = (sessionId) => {
-    const id = requireString(sessionId, "session_id", { min: 3, max: 128 });
-    const record = validateSessionRecord(
-      readStateRecord(stateStore, SESSION_RECORD_VERSION, id),
-    );
-    return record === null || record.value.published === null
-      ? null
-      : detached(record.value.published);
+    return readSessionProjection(stateStore, sessionId);
   };
+
+  // Publication state for readers that must distinguish an absent session from
+  // one whose publication did not finish. `readSession` keeps its existing
+  // published-or-null contract for the transition worker.
+  const readSessionPublicationState = (sessionId) =>
+    detached(readSessionRecordState(stateStore, sessionId));
 
   const reconcilePending = () => {
     const index = validateIndexRecord(
@@ -2552,6 +2628,7 @@ const makePort = (dependencies) => {
     openSession,
     transitionSession,
     readSession,
+    readSessionPublicationState,
     reconcilePending,
     restoreSession,
   });
@@ -2572,4 +2649,13 @@ const makePort = (dependencies) => {
 export const createDurableForgeSessionPort = (options) => {
   const dependencies = normalizeDependencies(options);
   return makePort(dependencies);
+};
+
+export const createDurableForgeSessionReadPort = (options) => {
+  const { stateStore } = normalizeReadDependencies(options);
+  return OBJECT_FREEZE({
+    readSession: (sessionId) => readSessionProjection(stateStore, sessionId),
+    readSessionPublicationState: (sessionId) =>
+      detached(readSessionRecordState(stateStore, sessionId)),
+  });
 };

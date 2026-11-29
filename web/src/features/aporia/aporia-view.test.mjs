@@ -53,6 +53,7 @@ import {
   edge,
   node,
   presentation,
+  sealArgumentGraph,
 } from "./aporia-test-fixtures.mjs";
 
 const REPO = new URL("../../../../", import.meta.url);
@@ -68,7 +69,7 @@ const errorCode = (code) => (error) =>
 const withNodes = (mutate) => {
   const graph = argumentGraph();
   mutate(graph);
-  return aporiaInput({ graph });
+  return aporiaInput({ graph: sealArgumentGraph(graph) });
 };
 
 // --- schema_and_type_check ---------------------------------------------------

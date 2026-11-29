@@ -3,9 +3,8 @@
 //
 // Each case stages the declaring inputs into a temporary root and damages
 // exactly one of them, so the refusal that follows can only be caused by that
-// damage.  The real payload is never written to.  The positive control at the
-// end builds the two runtime files the payload lacks and shows the binding turn
-// BOUND, so DEGRADED is a derived status rather than a constant.
+// damage.  The real payload is never written to.  Staged roots intentionally
+// omit generated runtime files, so the positive control adds them explicitly.
 
 import assert from "node:assert/strict";
 import { symlinkSync } from "node:fs";
@@ -31,12 +30,15 @@ import {
 } from "./index.mjs";
 import {
   addStaged,
+  addHookFixtureRuntime,
   asyncRefusal,
+  loadHookFixtureBinding,
   rawEventFor,
   refusal,
   removeStaged,
   RUNTIME_TEMPLATE,
   stageDeclaration,
+  stageHookEnabledRoot,
   stageHookFile,
   stageManifest,
   stageRoot,
@@ -44,18 +46,17 @@ import {
   writeStaged,
 } from "./codex-fixtures.mjs";
 
-const binding = loadCodexBinding();
 const loadFrom = (root) => refusal(() => loadCodexBinding({ root }));
 
 test("x01_adversarial: an event type the gateway does not declare is refused", (t) => {
-  const root = stageHookFile(t, "hooks/prompt.json", (document) => {
-    document.hooks.UserPromptSubmitted = document.hooks.UserPromptSubmit;
-    delete document.hooks.UserPromptSubmit;
+  const root = stageHookFile(t, "hooks/session.json", (document) => {
+    document.hooks.SessionStarted = document.hooks.SessionStart;
+    delete document.hooks.SessionStart;
   });
 
   const error = loadFrom(root);
   assert.equal(error.code, "HOOK_EVENT_UNDECLARED");
-  assert.equal(error.context.candidate, "UserPromptSubmitted");
+  assert.equal(error.context.candidate, "SessionStarted");
 });
 
 test("x01_adversarial: a host the gateway does not declare is refused", (t) => {
@@ -77,17 +78,30 @@ test("x01_adversarial: a coverage class the gateway does not declare is refused"
 });
 
 test("x01_adversarial: a declared hook file the payload does not ship is refused", (t) => {
-  const root = stageRoot(t);
-  removeStaged(root, `${PAYLOAD_ROOT}/hooks/prompt.json`);
+  const root = stageHookEnabledRoot(t);
+  removeStaged(root, `${PAYLOAD_ROOT}/hooks/session.json`);
 
   const error = loadFrom(root);
   assert.equal(error.code, "HOOK_FILE_MISSING");
-  assert.equal(error.context.path, "hooks/prompt.json");
+  assert.equal(error.context.path, "hooks/session.json");
+});
+
+test("x01_adversarial: the manifest cannot register a hook absent from the binding", (t) => {
+  const root = stageManifest(t, (manifest) => {
+    manifest.hooks = "./hooks/session.json";
+  });
+
+  const error = loadFrom(root);
+  assert.equal(error.code, "HOOK_REGISTRATION_UNREADABLE");
+  assert.deepEqual(error.context.manifest_hook_files, ["hooks/session.json"]);
+  assert.deepEqual(error.context.declared_hook_files, []);
 });
 
 test("x01_adversarial: an unsorted declaration is refused before it can be hashed", (t) => {
   const root = stageDeclaration(t, (declaration) => {
-    declaration.hook_files = [...declaration.hook_files].reverse();
+    declaration.manifest_asset_fields = [
+      ...declaration.manifest_asset_fields,
+    ].reverse();
   });
 
   assert.equal(loadFrom(root).code, "DECLARATION_NONCANONICAL");
@@ -148,17 +162,17 @@ test("x01_adversarial: a declared entrypoint cannot escape the payload", (t) => 
 });
 
 test("x01_adversarial: a hook command the adapter cannot resolve is refused", (t) => {
-  const root = stageHookFile(t, "hooks/prompt.json", (document) => {
-    document.hooks.UserPromptSubmit[0].hooks[0].command = "bash -c 'run the hook'";
+  const root = stageHookFile(t, "hooks/session.json", (document) => {
+    document.hooks.SessionStart[0].hooks[0].command = "bash -c 'run the hook'";
   });
 
   assert.equal(loadFrom(root).code, "HOOK_COMMAND_UNPARSEABLE");
 });
 
 test("x01_adversarial: a hook command target cannot escape the payload", (t) => {
-  const root = stageHookFile(t, "hooks/prompt.json", (document, stagedRoot) => {
+  const root = stageHookFile(t, "hooks/session.json", (document, stagedRoot) => {
     addStaged(stagedRoot, "outside-hook.mjs", "export default null;\n");
-    document.hooks.UserPromptSubmit[0].hooks[0].command =
+    document.hooks.SessionStart[0].hooks[0].command =
       'node "${PLUGIN_ROOT}/../../outside-hook.mjs" user-prompt-submit';
   });
 
@@ -180,8 +194,8 @@ test("x01_adversarial: a receipt rechecks a late dispatcher target inside the pa
 });
 
 test("x01_adversarial: a registration carrying an unsupported field is refused", (t) => {
-  const root = stageHookFile(t, "hooks/tools.json", (document) => {
-    document.hooks.PreToolUse[0].priority = 1;
+  const root = stageHookFile(t, "hooks/session.json", (document) => {
+    document.hooks.SessionStart[0].priority = 1;
   });
 
   const error = loadFrom(root);
@@ -190,14 +204,13 @@ test("x01_adversarial: a registration carrying an unsupported field is refused",
 });
 
 test("x01_adversarial: two event types sharing one verb are refused", (t) => {
-  const root = stageHookFile(t, "hooks/prompt.json", (document) => {
-    document.hooks.UserPromptSubmit[0].hooks[0].command =
-      'node "${PLUGIN_ROOT}/dist/hook-runner.mjs" post-tool-use';
+  const root = stageHookFile(t, "hooks/session.json", (document) => {
+    document.hooks.UserPromptSubmit = structuredClone(document.hooks.SessionStart);
   });
 
   const error = loadFrom(root);
   assert.equal(error.code, "HOOK_VERB_AMBIGUOUS");
-  assert.equal(error.context.verb, "post-tool-use");
+  assert.equal(error.context.verb, "session-start");
 });
 
 test("x01_adversarial: a dispatcher naming no payload target is refused", (t) => {
@@ -279,7 +292,8 @@ test("x01_adversarial: a registry role missing a RoleSpec field is refused", (t)
   assert.equal(loadFrom(root).code, "REGISTRY_UNREADABLE");
 });
 
-test("x01_adversarial: a raw event from another host is not translated", () => {
+test("x01_adversarial: a raw event from another host is not translated", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const foreign = HOOK_HOSTS.find((entry) => entry !== binding.adapterHost);
   const error = refusal(() => toHookRequest(binding, rawEventFor(binding, { host: foreign })));
 
@@ -288,14 +302,16 @@ test("x01_adversarial: a raw event from another host is not translated", () => {
   assert.equal(error.context.adapter_host, binding.adapterHost);
 });
 
-test("x01_adversarial: a raw event whose verb no registration passes is refused", () => {
+test("x01_adversarial: a raw event whose verb no registration passes is refused", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const error = refusal(() => toHookRequest(binding, rawEventFor(binding, { hook: "session-end" })));
 
   assert.equal(error.code, "HOOK_VERB_UNREGISTERED");
   assert.equal(error.context.verb, "session-end");
 });
 
-test("x01_adversarial: a raw event that is not the exact minimal record is refused", () => {
+test("x01_adversarial: a raw event that is not the exact minimal record is refused", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const complete = rawEventFor(binding);
   const { tool_name: _dropped, ...missing } = complete;
 
@@ -307,7 +323,8 @@ test("x01_adversarial: a raw event that is not the exact minimal record is refus
   assert.equal(refusal(() => toHookRequest(binding, null)).code, "RAW_EVENT_UNREADABLE");
 });
 
-test("x01_adversarial: a gateway refusal is not repaired by the bridge", async () => {
+test("x01_adversarial: a gateway refusal is not repaired by the bridge", async (t) => {
+  const binding = loadHookFixtureBinding(t);
   const error = await asyncRefusal(() =>
     dispatchRawCodexEvent(binding, rawEventFor(binding, { received_at: "yesterday" }), RUNTIME_TEMPLATE),
   );
@@ -316,7 +333,8 @@ test("x01_adversarial: a gateway refusal is not repaired by the bridge", async (
   assert.equal(error.code, "INVALID_INPUT");
 });
 
-test("x01_adversarial: a tampered envelope is refused by the gateway validator", async () => {
+test("x01_adversarial: a tampered envelope is refused by the gateway validator", async (t) => {
+  const binding = loadHookFixtureBinding(t);
   const envelope = await dispatchRawCodexEvent(binding, rawEventFor(binding), RUNTIME_TEMPLATE);
   const tampered = { ...envelope, decision: "ALLOW", reasons: [...envelope.reasons] };
 
@@ -325,7 +343,8 @@ test("x01_adversarial: a tampered envelope is refused by the gateway validator",
   assert.equal(error.code, "HOOK_ENVELOPE_HASH_MISMATCH");
 });
 
-test("x01_adversarial: a callback failure never becomes an allow", async () => {
+test("x01_adversarial: a callback failure never becomes an allow", async (t) => {
+  const binding = loadHookFixtureBinding(t);
   const envelope = await dispatchRawCodexEvent(binding, rawEventFor(binding), {
     decide: () => {
       throw new Error("decision layer unavailable");
@@ -338,15 +357,20 @@ test("x01_adversarial: a callback failure never becomes an allow", async () => {
 });
 
 test("x01_adversarial: building the missing runtime files turns the binding BOUND", (t) => {
-  const root = stageRoot(t);
-  addStaged(root, `${PAYLOAD_ROOT}/dist/cli.mjs`, "export default null;\n");
-  addStaged(root, `${PAYLOAD_ROOT}/dist/hook-runner.mjs`, "export default null;\n");
+  const root = stageHookEnabledRoot(t);
+  const missing = loadCodexBinding({ root });
+  assert.equal(missing.status, BINDING_STATUS.DEGRADED);
+  assert.deepEqual(missing.findings.map((entry) => entry.code), [
+    "DISPATCHER_PAYLOAD_MISSING",
+    "HOOK_COMMAND_TARGET_MISSING",
+  ]);
+  addHookFixtureRuntime(root);
 
   const built = loadCodexBinding({ root });
 
   assert.equal(built.status, BINDING_STATUS.BOUND);
   assert.deepEqual(built.findings, []);
-  assert.deepEqual(built.registeredEventTypes, [...binding.registeredEventTypes]);
+  assert.deepEqual(built.registeredEventTypes, ["SessionStart"]);
 });
 
 test("x01_adversarial: a declaration the adapter cannot read refuses rather than defaults", (t) => {

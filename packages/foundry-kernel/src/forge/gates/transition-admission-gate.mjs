@@ -1021,16 +1021,31 @@ const validateIdleClassificationReceipt = (resolvedReceipts, state, request) => 
   if (value.classifier_version !== CLASSIFIER_VERSION) {
     fail(code, "classification was not produced by the active canonical classifier version");
   }
-  const schemaChecks = candidates[0].receipt.validation_results.filter(
-    (row) => row.check === "canonical_schema_validation",
+  // The receipt must prove the F01 committer validated this exact
+  // classification, and it must do so with the row F01 actually writes.
+  //
+  // This used to demand a `canonical_schema_validation` row. No production
+  // path emits one: the committer writes
+  // `epistemic_work_classification_contract`
+  // (classification-committer.mjs:383) and D03 prepends only the two digest
+  // rows (content-addressed-artifact-store.mjs:666). Only the F03 and F04
+  // fixtures minted it, so every real session was admitted nowhere and stayed
+  // in IDLE forever while the fixtures passed.
+  //
+  // Binding `details` to `classification_hash` rather than to `schema_ref` is
+  // the stronger check: a schema reference is the same string for every
+  // classification, whereas the hash resolves this one.
+  const contractChecks = candidates[0].receipt.validation_results.filter(
+    (row) => row.check === "epistemic_work_classification_contract",
   );
   if (
-    schemaChecks.length !== 1 ||
-    schemaChecks[0].details !== candidates[0].receipt.schema_ref
+    contractChecks.length !== 1 ||
+    contractChecks[0].status !== "PASS" ||
+    contractChecks[0].details !== value.classification_hash
   ) {
     fail(
       "CLASSIFICATION_SCHEMA_RECEIPT_REQUIRED",
-      "IDLE classification requires an exact canonical schema-validation receipt",
+      "IDLE classification requires an exact F01 contract-validation receipt",
     );
   }
   return deepFreeze({

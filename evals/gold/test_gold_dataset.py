@@ -208,7 +208,7 @@ def test_a_duplicate_case_id_is_refused() -> None:
 
 def test_the_corpus_must_cite_the_manual_it_was_labelled_under() -> None:
     payload = corpus()
-    payload["annotation_manual"] = "docs/some_other_guide.md"
+    payload["annotation_manual"] = "evals/gold/some_other_guide.md"
 
     with pytest.raises(GoldCorpusError) as caught:
         validate_corpus(payload)

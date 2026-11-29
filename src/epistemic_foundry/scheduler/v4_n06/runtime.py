@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -266,14 +268,14 @@ def derive_integration_record(
     snapshot = _snapshot_inputs(
         {
             "admission_policy": admission_policy,
-            "cancelled": cancelled,
+            WireToken.LOWER_CANCELLED.value: cancelled,
             "effect_receipts": effect_receipts,
             "failure_ledger": failure_ledger,
             "lane_limits": lane_limits,
             "lock_requirements": lock_requirements,
             "mutation_receipts": mutation_receipts,
             "progress_horizon": progress_horizon,
-            "proposed": proposed,
+            WireToken.LOWER_PROPOSED.value: proposed,
             "refusal_ledger": refusal_ledger,
             "resource_capacities": resource_capacities,
             "worker_assignments": worker_assignments,
@@ -284,7 +286,7 @@ def derive_integration_record(
     inputs = _thaw(snapshot)
     report = verify_integration(
         repository_root,
-        proposed=inputs["proposed"],
+        proposed=inputs[WireToken.LOWER_PROPOSED.value],
         events=event_snapshot,
         lane_limits=inputs["lane_limits"],
         admission_policy=inputs["admission_policy"],
@@ -296,7 +298,7 @@ def derive_integration_record(
         wait_edges=wait_snapshot,
         refusal_ledger=inputs["refusal_ledger"],
         failure_ledger=inputs["failure_ledger"],
-        cancelled=inputs["cancelled"],
+        cancelled=inputs[WireToken.LOWER_CANCELLED.value],
         effect_receipts=inputs["effect_receipts"],
         mutation_receipts=inputs["mutation_receipts"],
     )

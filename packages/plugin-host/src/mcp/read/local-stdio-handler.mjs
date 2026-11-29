@@ -21,8 +21,17 @@ const READ_MODEL_STATES = new Set([
 ]);
 const DIAGNOSTIC_TOOLS = new Set(["foundry.status", "foundry.health"]);
 const MAP_TOOL = "foundry.map.query";
-const SESSION_TOOL = "foundry.session.get";
 const TOOL_SPECS = new Map(toolDescriptors().map((descriptor) => [descriptor.name, descriptor]));
+const STORE_READ_TOOLS = new Set(
+  [...TOOL_SPECS.values()]
+    .filter(
+      (descriptor) =>
+        descriptor.annotations.sideEffectClass === "PURE_READ" &&
+        descriptor.annotations.dataSchemaRefs.length > 0 &&
+        descriptor.name !== MAP_TOOL,
+    )
+    .map((descriptor) => descriptor.name),
+);
 const FACTORY_FIELDS = new Set([
   "pluginRoot",
   "pluginData",
@@ -30,10 +39,21 @@ const FACTORY_FIELDS = new Set([
   "buildWorkspaceMapSnapshot",
   "statusProjection",
   "healthProjection",
+  "readModelPort",
+  "readAuthorityPort",
   "sessionReadPort",
   "clock",
 ]);
-const SESSION_OUTCOME_FIELDS = new Set(["found", "state", "data", "reason"]);
+const READ_OUTCOME_FIELDS = new Set(["found", "state", "data", "reason"]);
+const TRUSTED_READ_BINDING_FIELDS = new Set([
+  "principal_id",
+  "principal_type",
+  "workspace_id",
+  "workspace_root",
+  "workspace_root_identity",
+  "plugin_data_root_identity",
+  "capabilities",
+]);
 const RFC3339_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 
@@ -130,6 +150,56 @@ const assertCanonicalJson = (
 const cloneCanonicalJson = (value) => {
   assertCanonicalJson(value);
   return structuredClone(value);
+};
+
+const normalizeTrustedReadBinding = (
+  candidate,
+  { capability, resolution, workspaceId },
+) => {
+  if (!isPlainObject(candidate)) {
+    fail("UNAUTHENTICATED", "installed read authentication returned an invalid binding");
+  }
+  const keys = Reflect.ownKeys(candidate);
+  if (
+    keys.length !== TRUSTED_READ_BINDING_FIELDS.size ||
+    keys.some(
+      (key) => typeof key !== "string" || !TRUSTED_READ_BINDING_FIELDS.has(key),
+    )
+  ) {
+    fail("UNAUTHENTICATED", "installed read authentication returned an invalid binding");
+  }
+  for (const key of TRUSTED_READ_BINDING_FIELDS) {
+    readDataProperty(candidate, key, "UNAUTHENTICATED");
+  }
+  const capabilities = candidate.capabilities;
+  if (
+    typeof candidate.principal_id !== "string" ||
+    candidate.principal_id.length === 0 ||
+    !["human", "agent", "service", "tool"].includes(candidate.principal_type) ||
+    candidate.workspace_id !== workspaceId ||
+    candidate.workspace_root !== resolution.workspaceRoot ||
+    !Array.isArray(capabilities) ||
+    utilTypes.isProxy(capabilities) ||
+    Object.getPrototypeOf(capabilities) !== Array.prototype ||
+    capabilities.length !== 1 ||
+    capabilities[0] !== capability
+  ) {
+    fail("UNAUTHENTICATED", "installed read authentication returned an invalid binding");
+  }
+  try {
+    assertLocalStdioBindingRoots(candidate, resolution);
+  } catch {
+    fail("WORKSPACE_DENIED", "installed read authentication returned different roots");
+  }
+  return Object.freeze({
+    principal_id: candidate.principal_id,
+    principal_type: candidate.principal_type,
+    workspace_id: candidate.workspace_id,
+    workspace_root: candidate.workspace_root,
+    workspace_root_identity: candidate.workspace_root_identity,
+    plugin_data_root_identity: candidate.plugin_data_root_identity,
+    capabilities: Object.freeze([...capabilities]),
+  });
 };
 
 const actualJsonType = (value) => {
@@ -267,6 +337,22 @@ const bindingDetails = (error) => {
 const isBoundaryChanged = (error) =>
   error instanceof PluginPathResolutionError && error.code === "BOUNDARY_ROOT_CHANGED";
 
+// foundry.map.query declares `query` as string|null with no length, blankness,
+// normalization or token rule, so the ranking layer owns the remaining caller
+// rules and raises its own codes for a query the caller wrote. Retrying those
+// exact bytes can never succeed, so they must not ride the retryable INTERNAL
+// lane that every other map failure uses. Only codes whose sole cause is the
+// caller's `query` string belong here: scan, inventory, edge, centrality and
+// integrity failures stay internal because the caller cannot correct them.
+const MAP_QUERY_INPUT_INVALID_CODES = new Set([
+  // A blank, non-NFC, control-bearing or over-long query string.
+  "INVALID_QUERY",
+  // A non-null query that tokenizes to nothing, such as punctuation or emoji.
+  "QUERY_HAS_NO_INDEXABLE_TOKENS",
+  // Repeated tokens within the caller's own query string.
+  "DUPLICATE_QUERY_TOKEN",
+]);
+
 const unavailable = (spec, requestId, workspaceId, generatedAt) =>
   outcome(
     resultEnvelope({
@@ -296,18 +382,18 @@ const providerErrorCode = (error) => {
     : null;
 };
 
-const normalizeSessionOutcome = (candidate) => {
+const normalizeReadOutcome = (candidate) => {
   if (!isPlainObject(candidate)) {
-    fail("INTERNAL", "session read provider returned a noncanonical outcome");
+    fail("INTERNAL", "read-model provider returned a noncanonical outcome");
   }
   for (const key of Reflect.ownKeys(candidate)) {
-    if (typeof key !== "string" || !SESSION_OUTCOME_FIELDS.has(key)) {
-      fail("INTERNAL", "session read outcome contains an unexpected field");
+    if (typeof key !== "string" || !READ_OUTCOME_FIELDS.has(key)) {
+      fail("INTERNAL", "read-model outcome contains an unexpected field");
     }
   }
-  for (const key of SESSION_OUTCOME_FIELDS) {
+  for (const key of READ_OUTCOME_FIELDS) {
     if (!Object.hasOwn(candidate, key)) {
-      fail("INTERNAL", `session read outcome is missing ${key}`);
+      fail("INTERNAL", `read-model outcome is missing ${key}`);
     }
   }
 
@@ -316,16 +402,16 @@ const normalizeSessionOutcome = (candidate) => {
   const data = readDataProperty(candidate, "data", "INTERNAL");
   const reason = readDataProperty(candidate, "reason", "INTERNAL");
   if (typeof found !== "boolean") {
-    fail("INTERNAL", "session read outcome found must be boolean");
+    fail("INTERNAL", "read-model outcome found must be boolean");
   }
   if (typeof state !== "string" || !READ_MODEL_STATES.has(state)) {
-    fail("INTERNAL", "session read outcome state is not canonical");
+    fail("INTERNAL", "read-model outcome state is not canonical");
   }
   if (data !== null && !isPlainObject(data)) {
-    fail("INTERNAL", "session read outcome data must be an object or null");
+    fail("INTERNAL", "read-model outcome data must be an object or null");
   }
   if (reason !== null && typeof reason !== "string") {
-    fail("INTERNAL", "session read outcome reason must be a string or null");
+    fail("INTERNAL", "read-model outcome reason must be a string or null");
   }
   if (state === "READY" && (!found || data === null)) {
     fail("INTERNAL", "READY requires found data");
@@ -347,23 +433,31 @@ const normalizeSessionOutcome = (candidate) => {
   });
 };
 
-const sessionRead = async ({
+const storeReadOperation = (toolName) => {
+  const parts = toolName.split(".");
+  if (parts.length !== 3 || parts[0] !== "foundry") {
+    fail("INTERNAL", "read-model tool name is not canonical");
+  }
+  return `read_${parts[1]}${parts[2] === "diff" ? "_diff" : ""}`;
+};
+
+const storeRead = async ({
   spec,
   args,
   requestId,
   generatedAt,
   binding,
   resolution,
-  sessionReadPort,
-  sessionFetch,
+  readModelPort,
+  readModelFetch,
 }) => {
   let candidate;
   let providerFailed = false;
   let providerFailure;
   try {
-    candidate = await sessionFetch.call(
-      sessionReadPort,
-      "read_session",
+    candidate = await readModelFetch.call(
+      readModelPort,
+      storeReadOperation(spec.name),
       binding.workspace_id,
       args,
     );
@@ -395,7 +489,7 @@ const sessionRead = async ({
         spec,
         requestId,
         "INVALID_INPUT",
-        "the session read provider rejected the canonical input",
+        "the read-model provider rejected the canonical input",
       );
     }
     if (code === "READ_MODEL_NOT_FOUND") {
@@ -413,7 +507,7 @@ const sessionRead = async ({
         workspaceId: binding.workspace_id,
         state: "UNAVAILABLE",
         data: null,
-        degradationReason: "the session read provider is unavailable",
+        degradationReason: "the read-model provider is unavailable",
         generatedAt,
       }),
     );
@@ -421,7 +515,7 @@ const sessionRead = async ({
 
   let normalized;
   try {
-    normalized = normalizeSessionOutcome(candidate);
+    normalized = normalizeReadOutcome(candidate);
   } catch (error) {
     if (error instanceof LocalStdioHandlerError) {
       return failure(spec, requestId, error.errorCode, error.message, error.details);
@@ -430,7 +524,7 @@ const sessionRead = async ({
       spec,
       requestId,
       "INTERNAL",
-      "session read provider returned an invalid outcome",
+      "read-model provider returned an invalid outcome",
     );
   }
   if (!normalized.found && normalized.state === "EMPTY_CONFIRMED") {
@@ -565,6 +659,26 @@ const diagnostic = async ({
   );
 };
 
+/**
+ * Read one non-negative coverage count the map producer sealed into
+ * `tool_versions`.
+ *
+ * A missing key means this producer does not report that dimension, which is
+ * not the same as reporting zero; a malformed one is a producer defect. Both
+ * fail closed rather than being silently read as "no gaps": `null` means
+ * "unreported" and the caller degrades on it, because a map that cannot say
+ * what it failed to see must not be published as a clean one.
+ */
+const mapCoverageCount = (snapshot, key) => {
+  const versions = snapshot?.tool_versions;
+  if (!isPlainObject(versions) || !Object.hasOwn(versions, key)) return null;
+  const raw = readDataProperty(versions, key, "INTERNAL");
+  if (typeof raw !== "string" || !/^\d{1,15}$/u.test(raw)) {
+    fail("INTERNAL", "workspace map producer returned an invalid coverage count");
+  }
+  return Number.parseInt(raw, 10);
+};
+
 const mapQuery = async ({
   spec,
   args,
@@ -576,6 +690,8 @@ const mapQuery = async ({
 }) => {
   let snapshot;
   let nodeCount;
+  let unreadableCount;
+  let unresolvedCount;
   try {
     snapshot = await buildWorkspaceMapSnapshot({
       workspaceRoot: resolution.workspaceRoot,
@@ -596,6 +712,11 @@ const mapQuery = async ({
       fail("INTERNAL", "workspace map producer returned invalid nodes");
     }
     nodeCount = nodes.length;
+    // Read inside the producer-validation block: a malformed count is a
+    // producer defect and must reach the same INTERNAL lane as any other
+    // malformed snapshot field rather than escaping as a raw throw.
+    unreadableCount = mapCoverageCount(snapshot, "unreadable_path_count");
+    unresolvedCount = mapCoverageCount(snapshot, "unresolved_edge_count");
     assertLocalStdioBindingRoots(binding, resolution);
   } catch (error) {
     if (isBoundaryChanged(error)) {
@@ -617,6 +738,15 @@ const mapQuery = async ({
       );
     }
     const code = safeRuntimeCode(error?.code);
+    if (code !== null && MAP_QUERY_INPUT_INVALID_CODES.has(code)) {
+      return failure(
+        spec,
+        requestId,
+        "INVALID_INPUT",
+        "the workspace map query is not a usable search string",
+        { map_code: code },
+      );
+    }
     return failure(
       spec,
       requestId,
@@ -626,18 +756,43 @@ const mapQuery = async ({
     );
   }
 
+  // A map is degraded by what it could not see, not only by how much of it was
+  // returned. Files the scan could not read and import edges it could not
+  // resolve are absent from `nodes` and `edges`, so a caller comparing only
+  // those lists cannot distinguish a complete map from a partial one.
   const limit = args.limit ?? 50;
-  const overLimit = nodeCount > limit;
+  const reasons = [];
+  if (nodeCount > limit) {
+    reasons.push(
+      `the workspace map contains more than the requested limit of ${limit}; the full snapshot is returned`,
+    );
+  }
+  if (unreadableCount === null) {
+    reasons.push(
+      "the workspace map producer did not report how many paths it could not read",
+    );
+  } else if (unreadableCount > 0) {
+    reasons.push(
+      `${unreadableCount} workspace path(s) could not be read and are absent from the map`,
+    );
+  }
+  if (unresolvedCount === null) {
+    reasons.push(
+      "the workspace map producer did not report how many references failed to resolve",
+    );
+  } else if (unresolvedCount > 0) {
+    reasons.push(
+      `${unresolvedCount} reference(s) did not resolve to a known entity and are absent from the edges`,
+    );
+  }
   return outcome(
     resultEnvelope({
       spec,
       requestId,
       workspaceId: binding.workspace_id,
-      state: overLimit ? "DEGRADED" : "READY",
+      state: reasons.length > 0 ? "DEGRADED" : "READY",
       data: cloneCanonicalJson(snapshot),
-      degradationReason: overLimit
-        ? `the workspace map contains more than the requested limit of ${limit}; the full snapshot is returned`
-        : null,
+      degradationReason: reasons.length > 0 ? reasons.join("; ") : null,
       generatedAt,
     }),
   );
@@ -668,17 +823,48 @@ export function createLocalStdioHandlerPort(options) {
   );
   const statusProjection = readDataProperty(options, "statusProjection", "INTERNAL");
   const healthProjection = readDataProperty(options, "healthProjection", "INTERNAL");
-  const sessionReadPort = Object.hasOwn(options, "sessionReadPort")
-    ? readDataProperty(options, "sessionReadPort", "INTERNAL")
-    : null;
-  let sessionFetch = null;
-  if (sessionReadPort !== null) {
-    if (!isPlainObject(sessionReadPort)) {
-      throw new TypeError("sessionReadPort must be null or a trusted plain object");
+  const readModelPort = Object.hasOwn(options, "readModelPort")
+    ? readDataProperty(options, "readModelPort", "INTERNAL")
+    : Object.hasOwn(options, "sessionReadPort")
+      ? readDataProperty(options, "sessionReadPort", "INTERNAL")
+      : null;
+  let readModelFetch = null;
+  if (readModelPort !== null) {
+    if (!isPlainObject(readModelPort)) {
+      throw new TypeError("readModelPort must be null or a trusted plain object");
     }
-    sessionFetch = readDataProperty(sessionReadPort, "fetch", "INTERNAL");
-    if (typeof sessionFetch !== "function") {
-      throw new TypeError("sessionReadPort.fetch must be a function");
+    readModelFetch = readDataProperty(readModelPort, "fetch", "INTERNAL");
+    if (typeof readModelFetch !== "function") {
+      throw new TypeError("readModelPort.fetch must be a function");
+    }
+  }
+  const readAuthorityPort = Object.hasOwn(options, "readAuthorityPort")
+    ? readDataProperty(options, "readAuthorityPort", "INTERNAL")
+    : null;
+  let authorizeRead = null;
+  let authenticateRead = null;
+  if (readAuthorityPort !== null) {
+    if (!isPlainObject(readAuthorityPort)) {
+      throw new TypeError("readAuthorityPort must be null or a trusted plain object");
+    }
+    authorizeRead = readDataProperty(readAuthorityPort, "authorizeRead", "INTERNAL");
+    if (typeof authorizeRead !== "function" || utilTypes.isProxy(authorizeRead)) {
+      throw new TypeError("readAuthorityPort.authorizeRead must be a trusted function");
+    }
+    if (Object.hasOwn(readAuthorityPort, "authenticateRead")) {
+      authenticateRead = readDataProperty(
+        readAuthorityPort,
+        "authenticateRead",
+        "INTERNAL",
+      );
+      if (
+        typeof authenticateRead !== "function" ||
+        utilTypes.isProxy(authenticateRead)
+      ) {
+        throw new TypeError(
+          "readAuthorityPort.authenticateRead must be a trusted function",
+        );
+      }
     }
   }
   const clock = Object.hasOwn(options, "clock")
@@ -726,7 +912,24 @@ export function createLocalStdioHandlerPort(options) {
       let binding;
       try {
         resolution = resolvePluginPaths({ pluginRoot, pluginData, workspaceRoot });
-        binding = loadLocalStdioBinding({ resolution, now: generatedAt });
+        if (authenticateRead === null) {
+          binding = loadLocalStdioBinding({ resolution, now: generatedAt });
+        } else {
+          const capability = spec.annotations.capability;
+          binding = normalizeTrustedReadBinding(
+            authenticateRead.call(
+              readAuthorityPort,
+              capability,
+              validated.workspace_id,
+              resolution,
+            ),
+            {
+              capability,
+              resolution,
+              workspaceId: validated.workspace_id,
+            },
+          );
+        }
       } catch (error) {
         if (isBoundaryChanged(error)) {
           return failure(
@@ -777,7 +980,20 @@ export function createLocalStdioHandlerPort(options) {
         return unavailable(spec, requestId, binding.workspace_id, generatedAt);
       }
       const requiredCapability = spec.annotations.capability;
-      if (!binding.capabilities.includes(requiredCapability)) {
+      let capabilityAuthorized = binding.capabilities.includes(requiredCapability);
+      if (!capabilityAuthorized && authorizeRead !== null) {
+        try {
+          const result = authorizeRead.call(
+            readAuthorityPort,
+            requiredCapability,
+            binding.workspace_id,
+          );
+          capabilityAuthorized = result === undefined;
+        } catch {
+          capabilityAuthorized = false;
+        }
+      }
+      if (!capabilityAuthorized) {
         return failure(
           spec,
           requestId,
@@ -810,16 +1026,16 @@ export function createLocalStdioHandlerPort(options) {
           buildWorkspaceMapSnapshot,
         });
       }
-      if (spec.name === SESSION_TOOL && sessionFetch !== null) {
-        return sessionRead({
+      if (STORE_READ_TOOLS.has(spec.name) && readModelFetch !== null) {
+        return storeRead({
           spec,
           args: validated,
           requestId,
           generatedAt,
           binding,
           resolution,
-          sessionReadPort,
-          sessionFetch,
+          readModelPort,
+          readModelFetch,
         });
       }
       return unavailable(spec, requestId, binding.workspace_id, generatedAt);

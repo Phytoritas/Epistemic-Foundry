@@ -293,7 +293,7 @@ test("transition_receipt_test: IDLE classification projection and state binding 
   );
 });
 
-test("transition_receipt_test: IDLE classification requires exact schema-validation evidence", (t) => {
+test("transition_receipt_test: IDLE classification requires exact contract-validation evidence", (t) => {
   const store = activeArtifactStore(t);
   const { registration } = registerClassification(store, { suffix: "schema-receipt" });
   const state = sealState({ phase: "IDLE", revision: 0 });
@@ -303,7 +303,7 @@ test("transition_receipt_test: IDLE classification requires exact schema-validat
       const receipt = {
         ...resolved.receipt,
         validation_results: resolved.receipt.validation_results.filter(
-          (row) => row.check !== "canonical_schema_validation",
+          (row) => row.check !== "epistemic_work_classification_contract",
         ),
       };
       const { receipt_hash: ignored, ...semantic } = receipt;

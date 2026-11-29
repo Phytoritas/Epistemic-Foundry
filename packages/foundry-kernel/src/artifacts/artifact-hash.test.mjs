@@ -195,6 +195,193 @@ test("artifact_hash_test: exact bytes address an opaque artifact and resolving r
   });
 });
 
+test("artifact_hash_test: batch reads preserve order and isolate shared-content copies", (t) => {
+  const { store } = activeStore(t);
+  const shared = Buffer.from("shared batch bytes", "utf8");
+  const distinct = Buffer.from("distinct batch bytes", "utf8");
+  store.putArtifact(
+    shared,
+    metadata({ artifactId: "ART-batch-shared-A", receiptId: "AR-batch-shared-A" }),
+  );
+  store.putArtifact(
+    shared,
+    metadata({ artifactId: "ART-batch-shared-B", receiptId: "AR-batch-shared-B" }),
+  );
+  store.putArtifact(
+    distinct,
+    metadata({ artifactId: "ART-batch-distinct", receiptId: "AR-batch-distinct" }),
+  );
+
+  const result = store.readArtifacts([
+    "ART-batch-shared-B",
+    "ART-batch-distinct",
+    "ART-batch-shared-A",
+    "ART-batch-shared-B",
+  ]);
+  assert.equal(Object.isFrozen(result), true);
+  assert.deepEqual(result, [shared, distinct, shared, shared]);
+  assert.notEqual(result[0], result[2]);
+  assert.notEqual(result[0], result[3]);
+  result[0].fill(0x7a);
+  assert.deepEqual(result[2], shared);
+  assert.deepEqual(store.readArtifact("ART-batch-shared-B"), shared);
+
+  const entries = store.readArtifactEntries([
+    "ART-batch-shared-B",
+    "ART-batch-distinct",
+    "ART-batch-shared-B",
+  ]);
+  assert.equal(Object.isFrozen(entries), true);
+  assert.equal(Object.isFrozen(entries[0]), true);
+  assert.deepEqual(entries.map((entry) => entry.bytes), [shared, distinct, shared]);
+  assert.deepEqual(
+    entries.map((entry) => entry.manifest.artifact_id),
+    ["ART-batch-shared-B", "ART-batch-distinct", "ART-batch-shared-B"],
+  );
+  assert.notEqual(entries[0].bytes, entries[2].bytes);
+  entries[0].bytes.fill(0x31);
+  assert.deepEqual(entries[2].bytes, shared);
+
+  const receipts = store.resolveReceipts([
+    "AR-batch-shared-B",
+    "AR-batch-distinct",
+    "AR-batch-shared-B",
+  ]);
+  assert.equal(Object.isFrozen(receipts), true);
+  assert.equal(Object.isFrozen(receipts[0]), true);
+  assert.deepEqual(receipts.map((entry) => entry.bytes), [shared, distinct, shared]);
+  assert.deepEqual(
+    receipts.map((entry) => entry.receipt.receipt_id),
+    ["AR-batch-shared-B", "AR-batch-distinct", "AR-batch-shared-B"],
+  );
+  assert.notEqual(receipts[0].bytes, receipts[2].bytes);
+  receipts[0].bytes.fill(0x32);
+  assert.deepEqual(receipts[2].bytes, shared);
+  assert.deepEqual(store.readArtifact("ART-batch-shared-B"), shared);
+
+  assert.deepEqual(store.readArtifacts([]), []);
+  assert.equal(Object.isFrozen(store.readArtifacts([])), true);
+  assert.deepEqual(store.readArtifactEntries([]), []);
+  assert.equal(Object.isFrozen(store.readArtifactEntries([])), true);
+  assert.deepEqual(store.resolveReceipts([]), []);
+  assert.equal(Object.isFrozen(store.resolveReceipts([])), true);
+
+  assert.throws(
+    () => store.readArtifacts(["ART-batch-shared-A", "ART-batch-missing"]),
+    (error) =>
+      error instanceof ArtifactStoreError &&
+      error.code === "ARTIFACT_NOT_FOUND" &&
+      error.details?.artifactId === "ART-batch-missing" &&
+      error.details?.requestIndex === 1,
+  );
+  assert.throws(
+    () => store.readArtifactEntries(["ART-batch-shared-A", "ART-entry-missing"]),
+    (error) =>
+      error instanceof ArtifactStoreError &&
+      error.code === "ARTIFACT_NOT_FOUND" &&
+      error.details?.artifactId === "ART-entry-missing" &&
+      error.details?.requestIndex === 1,
+  );
+  assert.throws(
+    () => store.resolveReceipts(["AR-batch-shared-A", "AR-receipt-missing"]),
+    (error) =>
+      error instanceof ArtifactStoreError &&
+      error.code === "ARTIFACT_RECEIPT_NOT_FOUND" &&
+      error.details?.receiptId === "AR-receipt-missing" &&
+      error.details?.requestIndex === 1,
+  );
+  for (const [invoke, idKey] of [
+    [
+      (ids) => store.readArtifacts(ids),
+      "artifactId",
+    ],
+    [
+      (ids) => store.readArtifactEntries(ids),
+      "artifactId",
+    ],
+    [
+      (ids) => store.resolveReceipts(ids),
+      "receiptId",
+    ],
+  ]) {
+    assert.throws(
+      () => invoke([idKey === "receiptId" ? "AR-batch-shared-A" : "ART-batch-shared-A", "x"]),
+      (error) =>
+        error instanceof ArtifactStoreError &&
+        error.code === "INVALID_INPUT" &&
+        error.details?.[idKey] === "x" &&
+        error.details?.requestIndex === 1,
+    );
+  }
+  const sparse = new Array(1);
+  assert.throws(() => store.readArtifacts(sparse), expectCode("INVALID_INPUT"));
+  const accessorBacked = new Array(1);
+  Object.defineProperty(accessorBacked, "0", {
+    enumerable: true,
+    get() {
+      throw new Error("batch ID accessor must not execute");
+    },
+  });
+  assert.throws(
+    () => store.readArtifacts(accessorBacked),
+    expectCode("INVALID_INPUT"),
+  );
+  assert.throws(
+    () => store.readArtifacts(new Proxy(["ART-batch-shared-A"], {})),
+    expectCode("INVALID_INPUT"),
+  );
+  assert.throws(
+    () => store.readArtifactEntries(new Proxy(["ART-batch-shared-A"], {})),
+    expectCode("INVALID_INPUT"),
+  );
+  assert.throws(
+    () => store.resolveReceipts(new Proxy(["AR-batch-shared-A"], {})),
+    expectCode("INVALID_INPUT"),
+  );
+  assert.equal(store.mode, ARTIFACT_STORE_MODE.ACTIVE);
+});
+
+test("artifact_hash_test: an empty batch still validates D03 integrity", (t) => {
+  for (const method of ["readArtifacts", "readArtifactEntries", "resolveReceipts"]) {
+    const { root, store } = activeStore(t);
+    writeFileSync(path.join(root, "unmanaged-batch-entry"), "invalid", "utf8");
+
+    assert.throws(
+      () => store[method]([]),
+      (error) =>
+        error instanceof ArtifactStoreError &&
+        error.code === "ARTIFACT_STORE_STRUCTURE_INVALID" &&
+        error.details?.requestIndex === undefined,
+    );
+    assert.equal(store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  }
+});
+
+test("artifact_hash_test: indexed ID errors precede the D03 tree scan", (t) => {
+  for (const { method, validId, idKey } of [
+    { method: "readArtifacts", validId: "ART-valid-batch-id", idKey: "artifactId" },
+    {
+      method: "readArtifactEntries",
+      validId: "ART-valid-entry-id",
+      idKey: "artifactId",
+    },
+    { method: "resolveReceipts", validId: "AR-valid-batch-id", idKey: "receiptId" },
+  ]) {
+    const { root, store } = activeStore(t);
+    writeFileSync(path.join(root, "unmanaged-batch-entry"), "invalid", "utf8");
+
+    assert.throws(
+      () => store[method]([validId, "x"]),
+      (error) =>
+        error instanceof ArtifactStoreError &&
+        error.code === "INVALID_INPUT" &&
+        error.details?.[idKey] === "x" &&
+        error.details?.requestIndex === 1,
+    );
+    assert.equal(store.mode, ARTIFACT_STORE_MODE.ACTIVE);
+  }
+});
+
 test("artifact_hash_test: empty bytes have a real content address", (t) => {
   const { store } = activeStore(t);
   const result = store.putArtifact(
@@ -207,6 +394,48 @@ test("artifact_hash_test: empty bytes have a real content address", (t) => {
   );
   assert.equal(result.manifest.byte_size, 0);
   assert.deepEqual(store.readArtifact("ART-empty"), Buffer.alloc(0));
+});
+
+test("artifact_hash_test: a publish batch preserves per-artifact reconciliation", (t) => {
+  const { store } = activeStore(t);
+  const results = store.putArtifacts([
+    {
+      bytes: Buffer.from("batch A", "utf8"),
+      metadata: metadata({ artifactId: "ART-put-batch-A", receiptId: "AR-put-batch-A" }),
+    },
+    {
+      bytes: Buffer.from("batch B", "utf8"),
+      metadata: metadata({ artifactId: "ART-put-batch-B", receiptId: "AR-put-batch-B" }),
+    },
+  ]);
+
+  assert.deepEqual(results.map((entry) => entry.status), ["CREATED", "CREATED"]);
+  assert.deepEqual(
+    store.readArtifacts(["ART-put-batch-A", "ART-put-batch-B"]).map((bytes) =>
+      bytes.toString("utf8")
+    ),
+    ["batch A", "batch B"],
+  );
+  const replay = store.putArtifacts([
+    {
+      bytes: Buffer.from("batch A", "utf8"),
+      metadata: metadata({ artifactId: "ART-put-batch-A", receiptId: "AR-put-batch-A" }),
+    },
+  ]);
+  assert.equal(replay[0].status, "EXISTING");
+});
+
+test("artifact_hash_test: an empty publish batch still validates D03 integrity", (t) => {
+  const { root, store } = activeStore(t);
+  writeFileSync(path.join(root, "unmanaged-put-batch-entry"), "invalid", "utf8");
+
+  assert.throws(
+    () => store.putArtifacts([]),
+    (error) =>
+      error instanceof ArtifactStoreError &&
+      error.code === "ARTIFACT_STORE_STRUCTURE_INVALID",
+  );
+  assert.equal(store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
 });
 
 test("artifact_hash_test: artifact ID satisfies the manifest/receipt schema intersection", (t) => {
@@ -529,7 +758,10 @@ test("artifact_hash_test: exact content tamper enters SAFE_MODE and denies reuse
   );
   writeFileSync(path.join(recordPath(root, bytes), "content.bin"), Buffer.from("changed! bytes"));
 
-  assert.throws(() => store.readArtifact(result.manifest.artifact_id), expectCode("ARTIFACT_HASH_MISMATCH"));
+  assert.throws(
+    () => store.readArtifact(result.manifest.artifact_id),
+    expectCode("ARTIFACT_HASH_MISMATCH"),
+  );
   assert.equal(store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
   assert.equal(store.safeModeReason.code, "ARTIFACT_HASH_MISMATCH");
   assert.throws(() => store.readManifest(result.manifest.artifact_id), expectCode("STORE_SAFE_MODE"));
@@ -541,6 +773,140 @@ test("artifact_hash_test: exact content tamper enters SAFE_MODE and denies reuse
       ),
     expectCode("STORE_SAFE_MODE"),
   );
+});
+
+test("artifact_hash_test: batch content tamper enters SAFE_MODE", (t) => {
+  const { root, store } = activeStore(t);
+  const bytes = Buffer.from("batch original bytes", "utf8");
+  const result = store.putArtifact(
+    bytes,
+    metadata({ artifactId: "ART-batch-tamper", receiptId: "AR-batch-tamper" }),
+  );
+  writeFileSync(
+    path.join(recordPath(root, bytes), "content.bin"),
+    Buffer.from("batch changed bytes", "utf8"),
+  );
+
+  assert.throws(
+    () => store.readArtifacts([result.manifest.artifact_id]),
+    expectCode("ARTIFACT_HASH_MISMATCH"),
+  );
+  assert.equal(store.mode, ARTIFACT_STORE_MODE.SAFE_MODE);
+  assert.equal(store.safeModeReason.code, "ARTIFACT_HASH_MISMATCH");
+});
+
+test("artifact_hash_test: batch registration drift preserves fail-safe identity", (t) => {
+  for (const { method, idDetailKey } of [
+    { method: "readArtifacts", idDetailKey: "artifactId" },
+    { method: "readArtifactEntries", idDetailKey: "artifactId" },
+    { method: "resolveReceipts", idDetailKey: "receiptId" },
+  ]) {
+    const primary = activeStore(t);
+    const replacement = activeStore(t);
+    const bytes = Buffer.from(`batch registration drift ${method}`, "utf8");
+    const ids = {
+      artifactId: `ART-batch-registration-drift-${method}`,
+      receiptId: `AR-batch-registration-drift-${method}`,
+    };
+    primary.store.putArtifact(bytes, metadata(ids));
+    replacement.store.putArtifact(
+      bytes,
+      metadata({
+        artifact: {
+          createdBy: "ACT-D03-replacement-author",
+          provenanceManifestId: "PROV-D03-replacement",
+        },
+        ...ids,
+        receipt: {
+          createdBy: {
+            actorId: "ACT-D03-replacement-writer",
+            actorType: "service",
+          },
+        },
+      }),
+    );
+    primary.store.close();
+    replacement.store.close();
+    const targetRegistration = registrationPath(
+      primary.root,
+      bytes,
+      ids.artifactId,
+    );
+    const replacementRegistration = registrationPath(
+      replacement.root,
+      bytes,
+      ids.artifactId,
+    );
+    const backupRegistration = path.join(
+      path.dirname(primary.root),
+      `${path.basename(primary.root)}-registration-backup`,
+    );
+    t.after(() => rmSync(backupRegistration, { recursive: true, force: true }));
+    const moduleUrl = new URL("./content-addressed-artifact-store.mjs", import.meta.url).href;
+    const requestedId = idDetailKey === "receiptId" ? ids.receiptId : ids.artifactId;
+    const script = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const module = await import(${JSON.stringify(moduleUrl)});
+      const store = module.openContentAddressedArtifactStore(${JSON.stringify(primary.root)});
+      const originalOpenSync = fs.openSync;
+      let contentOpens = 0;
+      let swapped = false;
+      fs.openSync = (candidate, ...args) => {
+        if (String(candidate).endsWith("content.bin")) {
+          contentOpens += 1;
+          if (contentOpens === 2 && !swapped) {
+            fs.renameSync(
+              ${JSON.stringify(targetRegistration)},
+              ${JSON.stringify(backupRegistration)},
+            );
+            fs.cpSync(
+              ${JSON.stringify(replacementRegistration)},
+              ${JSON.stringify(targetRegistration)},
+              { recursive: true },
+            );
+            swapped = true;
+          }
+        }
+        return originalOpenSync(candidate, ...args);
+      };
+      syncBuiltinESMExports();
+      let observed;
+      try {
+        store[${JSON.stringify(method)}]([${JSON.stringify(requestedId)}]);
+        observed = { ok: true };
+      } catch (error) {
+        observed = {
+          ok: false,
+          code: error?.code,
+          artifactId: error?.details?.artifactId,
+          receiptId: error?.details?.receiptId,
+          requestIndex: error?.details?.requestIndex,
+          mode: store.mode,
+          reason: store.safeModeReason?.code,
+        };
+      } finally {
+        fs.openSync = originalOpenSync;
+        syncBuiltinESMExports();
+      }
+      process.stdout.write(JSON.stringify(observed));
+    `;
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "--eval", script],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      ok: false,
+      code: "ARTIFACT_BINDING_CHANGED_DURING_READ",
+      [idDetailKey]: requestedId,
+      requestIndex: 0,
+      mode: ARTIFACT_STORE_MODE.SAFE_MODE,
+      reason: "ARTIFACT_BINDING_CHANGED_DURING_READ",
+    });
+  }
 });
 
 test("artifact_hash_test: noncanonical manifest and receipt tamper fail closed", (t) => {

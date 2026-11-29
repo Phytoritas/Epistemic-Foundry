@@ -220,23 +220,73 @@ test("lease_expiry_test: authority clock regression during commit fails closed",
   assert.equal(stateStore.readRevisionedRecord("e03.test.result", "CLOCK-REGRESSION"), null);
 });
 
-test("lease_expiry_test: lease issuance is bound to declared subject run and scope", (t) => {
-  const { authority, stateStore } = createCapabilityFixture(t);
+test("lease_expiry_test: non-approval leases use principal scope while approval leases remain subject-bound", (t) => {
+  const dynamicFixture = createCapabilityFixture(t);
+  const dynamicLease = dynamicFixture.authority.issueLease(
+    E03_IDS.AUTHORITY,
+    defaultLeaseCommand({
+      lease_id: "LEASE-E03-dynamic",
+      run_id: "RUN-E03-dynamic",
+      resource_scopes: ["workspace/e03"],
+    }),
+  );
+  assert.deepEqual(dynamicLease.resource_scopes, ["workspace/e03"]);
+  const committed = dynamicFixture.authority.commitWithLease(
+    defaultUseCommand(dynamicLease, {
+      operation_id: "OP-E03-dynamic-run",
+      run_id: "RUN-E03-dynamic",
+      resource_scopes: ["workspace/e03"],
+    }),
+    () => ({ run_binding_verified: true }),
+  );
+  assert.equal(committed.status, "COMMITTED");
+  assert.deepEqual(committed.result, { run_binding_verified: true });
   assert.throws(
     () =>
-      authority.issueLease(
-        E03_IDS.AUTHORITY,
-        defaultLeaseCommand({ run_id: "RUN-E03-other" }),
+      dynamicFixture.authority.commitWithLease(
+        defaultUseCommand(dynamicLease, {
+          operation_id: "OP-E03-dynamic-wrong-run",
+          run_id: "RUN-E03-other",
+          resource_scopes: ["workspace/e03"],
+        }),
+        () => null,
       ),
     expectCode("LEASE_RUN_SCOPE_MISMATCH"),
   );
   assert.throws(
     () =>
-      authority.issueLease(
+      dynamicFixture.authority.issueLease(
         E03_IDS.AUTHORITY,
-        defaultLeaseCommand({ resource_scopes: ["workspace/e03"] }),
+        defaultLeaseCommand({
+          lease_id: "LEASE-E03-unauthorized-scope",
+          run_id: "RUN-E03-dynamic",
+          resource_scopes: ["workspace/other"],
+        }),
+      ),
+    expectCode("RESOURCE_SCOPE_NOT_AUTHORIZED"),
+  );
+
+  const approvalFixture = createCapabilityFixture(t);
+  const approvedCommand = {
+    ...defaultLeaseCommand(),
+    lease_id: "LEASE-E03-approved",
+    capabilities: ["promotion:commit"],
+    resource_scopes: ["passport/e03"],
+  };
+  assert.throws(
+    () =>
+      approvalFixture.authority.issueLease(
+        E03_IDS.AUTHORITY,
+        { ...approvedCommand, run_id: "RUN-E03-other" },
+      ),
+    expectCode("LEASE_RUN_SCOPE_MISMATCH"),
+  );
+  assert.throws(
+    () =>
+      approvalFixture.authority.issueLease(
+        E03_IDS.AUTHORITY,
+        { ...approvedCommand, resource_scopes: ["workspace/e03"] },
       ),
     expectCode("LEASE_SUBJECT_SCOPE_MISMATCH"),
   );
-  assert.equal(stateStore.readRevisionedRecord(CAPABILITY_RECORD_TYPES.FENCING_COUNTER, "global"), null);
 });

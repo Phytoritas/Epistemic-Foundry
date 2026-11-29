@@ -1,6 +1,6 @@
 // GENERATED FILE - DO NOT EDIT.
 //
-// generator: artifacts/work_packages/U01/attempts/0001/generate_client.py
+// generator: packages/ui-api/scripts/generate_client.py
 // generator_version: 1.0.0
 // source_document: openapi/epistemic-foundry-v1.openapi.yaml
 // source_document_sha256: sha256:43429ad9c583b1026bd2445fb77d38b12410d2f6db065cffad45c64297db2cd7

@@ -435,8 +435,7 @@ const APPROVED_REFERENCE_CONTRACT: Readonly<
 
 const APPROVED_AUTHORITY_SOURCE_PATHS = Object.freeze([
   "MASTER_SPEC.md",
-  "artifacts/authority_decisions/HD-EF4-J02-SG001-20260729-001.human-decision.json",
-  "docs/skill_context_contract.md",
+  "contracts/skill-context.md",
 ]);
 
 export const compareUtf8 = (left: string, right: string): number =>

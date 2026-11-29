@@ -1,29 +1,17 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
+from tests.component_retrieval_loader import load_retrieval_contracts
 
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "retrieval" / "o02" / "relation-direction-cases.json"
-CONTRACTS_PATH = ROOT / "python" / "epistemic_foundry" / "retrieval" / "lanes" / "contracts.py"
 
 
-def load_contracts():
-    name = "ef_o02_direction_contracts"
-    spec = importlib.util.spec_from_file_location(name, CONTRACTS_PATH)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-CONTRACTS = load_contracts()
+CONTRACTS, _PLANNING = load_retrieval_contracts()
 CASES = json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"]
 
 

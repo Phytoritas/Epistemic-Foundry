@@ -1,53 +1,64 @@
-# RAH local/private runtime
-.rah/archive/
-.rah/ralph/source_units/
-.rah/ralph/driver/cycles/
-.rah/jobs/*/stdout.log
-.rah/jobs/*/stderr.log
-.rah/jobs/*/wrapper_stdout.log
-.rah/jobs/*/wrapper_stderr.log
-.rah/jobs/*/events.jsonl
-.rah/jobs/*/checkpoints/
-.rah/jobs/*/result/
-.rah/fleet/worktrees/
-.rah/fleet/lock.json
-.rah/fleet/lock.guard
-.rah/fleet/runs/*/supervisor.json
-.rah/fleet/runs/*/mutation.lock
-.rah/fleet/runs/*/journal.jsonl
-.rah/fleet/runs/*/journal.jsonl.append.lock
-.rah/fleet/runs/*/conversation.jsonl
-.rah/fleet/runs/*/conversation.jsonl.append.lock
-.rah/fleet/runs/*/mailbox/
-.rah/fleet/runs/*/tasks/*/prompt_*.md
-.rah/fleet/runs/*/tasks/*/last_message_*.txt
-.rah/fleet/runs/*/tasks/*/stdout_*.log
-.rah/fleet/runs/*/tasks/*/stderr_*.log
-.rah/fleet/runs/*/tasks/*/test_output.log
-.rah/state/*.log
-.rah/state/*.pid
-.rah/state/*.lock
-.rah/logs/*.log
-.rah/tmp/
-.rah/cache/
-.rah/**/__pycache__/
-.rah/**/*.pyc
+# Local research, development records and execution state
+/docs/
+/artifacts/
+/runs/
+/demo-runs/
+/reports/
+/research/
+/.rah/
+/.ai-bridge/
+/.cache/
+/.uv-cache/
+/AGENTS.md
+/CLAUDE.md
+/MASTER_EXECUTION_PROMPT.md
+/*-SG[0-9]*_*.md
+/.codex/config.toml
+/.codex/agents/
+/.codex/skills/epistemic-foundry/
+/.claude/skills/epistemic-foundry/
+/templates/target_repository_tree.txt
+/manifests/144_lens_audit_matrix.yaml
+/manifests/source_bindings/development-manifest.binding.json
+/tools/run_144_lens_audit.py
+/tools/rehash_authority_decision.py
+/tools/rehash_source_binding.mjs
+/scripts/build/update_pin_supersessions.py
+/scripts/build/verify_b04_history.py
+/tools/cleanup_benchmark_stores.py
+/tools/clear_projection_exports.py
+/scripts/benchmark_*literature*.py
+/tests/test_literature_benchmark.py
+/tests/packaging/test_generation_store_integrity.py
+/tests/packaging/test_receipt_invalidation.py
+/tests/packaging/test_sealed_pin_integrity.py
+/tests/security/s04-threat-model-traceability.test.mjs
+/tests/local_documentation/
+/plugins/epistemic-foundry/ui/DESIGN.md
+/plugins/epistemic-foundry/.efoundry-build-*/
+/MANIFEST.sha256
+/PACKAGE_MANIFEST.json
+/evals/scale/load_shedding_results.json
+/evals/scale/scale_qualification_results.json
 
-# Python build/runtime artifacts
+# Publish the marketplace descriptor, keeping local agent state private.
+!/.agents/
+/.agents/*
+!/.agents/plugins/
+/.agents/plugins/*
+!/.agents/plugins/marketplace.json
+
+# Dependency and build outputs
+/.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 *.egg-info/
-# Anchored 2026-08-03: a bare `build/` matches any directory named build at
-# any depth, which silently excluded scripts/build/** -- the canonical
-# projection tool that tests/packaging imports and that five sealed pins
-# reference. Only the top-level build output is meant to be ignored.
+.ruff_cache/
+node_modules/
 /build/
 dist/
 !plugins/epistemic-foundry/dist/
 !plugins/epistemic-foundry/dist/**
-.venv/
-.ruff_cache/
-
-# Node dependencies (external; never committed)
-node_modules/
+!plugin_blueprint/epistemic-foundry/dist/
+!plugin_blueprint/epistemic-foundry/dist/**

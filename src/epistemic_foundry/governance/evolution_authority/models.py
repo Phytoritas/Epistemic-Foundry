@@ -5,14 +5,15 @@ the answer.  They carry canonical IDs and hashes only: an A05 caller never
 restates an ActionIntent, CapabilityLease, PromotionDecision, or Passport body,
 so no canonical artifact is duplicated here (EF4-I22).
 
-The operation binding itself is not yet a canonical schema.  A strict draft is
-staged at ``docs/v4_a05/proposed_contracts/`` and stays unregistered until a
-product-owner decision raises the frozen canonical inventory; C01 owns that
-contract.  Until then these dataclasses are an internal orchestration record,
-not a claimed projection of a schema that does not exist.
+The operation binding is deliberately a narrow provider-neutral transport.
+It seals the request and the exact G00-G13-authorized PromotionDecision bytes;
+the Kernel result echoes that authorization digest so reconciliation cannot
+mistake a result from another verdict for this operation.
 """
 
 from __future__ import annotations
+
+from epistemic_foundry.domain.vocabularies import WireToken
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -80,7 +81,7 @@ class PromotionCommitRequest:
             "capability_lease_hash": self.capability_lease_hash,
             "fencing_token": self.fencing_token,
             "principal_id": self.principal_id,
-            "capability": COMMIT_CAPABILITY,
+            WireToken.LOWER_CAPABILITY.value: COMMIT_CAPABILITY,
             "resource_scopes": list(self.resource_scopes),
             "promotion_pack_artifact_set_id": self.promotion_pack_artifact_set_id,
             "promotion_pack_hash": self.promotion_pack_hash,
@@ -115,11 +116,10 @@ def canonical_authorization_dispatch_hash(
     """Digest the exact bytes A05 would authorize for Kernel dispatch.
 
     ``request_hash`` already seals the invocation.  This second digest also
-    covers the derived PromotionDecision that travels with it, preventing a
-    port result from binding only the request while leaving the actual
-    authorized verdict mutable.  The current canonical port result has no
-    ratified field for this digest, so A05 computes the binding definition but
-    must not dispatch until C01/C03 ratify that result contract.
+    covers the derived G00-G13 PromotionDecision that travels with it,
+    preventing a port result from binding only the request while leaving the
+    actual authorized verdict mutable.  G14 is intentionally absent: it is the
+    post-commit reconciliation proof, not input authority for its own effect.
     """
 
     return sha256_of_payload(
@@ -137,6 +137,7 @@ class PromotionCommitOutcome:
     disposition: str
     operation_id: str
     request_hash: str
+    authorization_dispatch_hash: str
     port_binding_id: str
     port_binding_hash: str
     result: dict[str, Any]

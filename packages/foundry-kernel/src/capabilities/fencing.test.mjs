@@ -237,7 +237,7 @@ test("fencing_test: promotion commit lease fails without approval and passes wit
     () => authority.issueLease(E03_IDS.AUTHORITY, command),
     expectCode("REQUIRED_APPROVAL_MISSING"),
   );
-  const approval = issueCapabilityApproval(authority);
+  const approval = issueCapabilityApproval(authority, { conditions: [] });
   const lease = authority.issueLease(E03_IDS.AUTHORITY, {
     ...command,
     approval_ids: [approval.approval_id],
@@ -252,6 +252,25 @@ test("fencing_test: promotion commit lease fails without approval and passes wit
     () => ({ passport_revision: 8 }),
   );
   assert.equal(committed.status, "COMMITTED");
+});
+
+test("fencing_test: conditional approval cannot authorize a lease without typed assessment results", (t) => {
+  const { authority } = createCapabilityFixture(t);
+  const approval = issueCapabilityApproval(authority);
+
+  assert.throws(
+    () =>
+      authority.issueLease(
+        E03_IDS.AUTHORITY,
+        defaultLeaseCommand({
+          lease_id: "LEASE-E03-approved",
+          capabilities: ["promotion:commit"],
+          resource_scopes: ["passport/e03"],
+          approval_ids: [approval.approval_id],
+        }),
+      ),
+    expectCode("APPROVAL_CONDITIONS_UNASSESSED"),
+  );
 });
 
 test("fencing_test: candidate/model/backend policy cannot grant privileged authority", () => {
@@ -387,7 +406,7 @@ test("fencing_test: approval authority role without approval:issue capability is
 
 test("fencing_test: later REVOKE head invalidates an earlier APPROVE-bound lease", (t) => {
   const { authority, setTime } = createCapabilityFixture(t);
-  const approval = issueCapabilityApproval(authority);
+  const approval = issueCapabilityApproval(authority, { conditions: [] });
   const lease = authority.issueLease(
     E03_IDS.AUTHORITY,
     defaultLeaseCommand({

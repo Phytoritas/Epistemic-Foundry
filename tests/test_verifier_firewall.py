@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import pytest
 
 from epistemic_foundry.verifier_firewall import (
@@ -14,6 +16,29 @@ from epistemic_foundry.verifier_firewall import (
 from epistemic_foundry.verifier_firewall.firewall import FirewallRefusal
 
 HASHES = tuple("sha256:" + digit * 64 for digit in "123456789")
+
+
+def _build_cardinality_holdout(
+    *,
+    hidden_handles: Sequence[str],
+    ood_handles: Sequence[str],
+    adversarial_handles: Sequence[str],
+    content_hashes: Sequence[str],
+) -> dict:
+    return build_holdout_manifest(
+        evaluator_id="EVAL-CARDINALITY-TEST",
+        split_strategy="temporal",
+        public_partition_refs=["ART-HOLDOUT-PUBLIC-CARDINALITY-TEST"],
+        hidden_partition_handles=hidden_handles,
+        ood_partition_handles=ood_handles,
+        adversarial_partition_handles=adversarial_handles,
+        content_hashes=content_hashes,
+        holdout_read_principal_ids=[],
+        log_redaction_policy="redact all concealed handles",
+        cache_isolation_policy="isolated evaluator cache",
+        holdout_id="HO-CARDINALITY-TEST",
+        sealed_at="2026-07-28T00:00:00+00:00",
+    )
 
 
 @pytest.fixture()
@@ -29,7 +54,7 @@ def holdout() -> dict:
         ood_partition_handles=["opaque://holdout/ood/1"],
         adversarial_partition_handles=["opaque://holdout/adversarial/1"],
         content_hashes=HASHES[:4],
-        acl_policy_hash=HASHES[4],
+        holdout_read_principal_ids=["PRIN-validator"],
         log_redaction_policy="redact handles and hidden content from ordinary logs",
         cache_isolation_policy="evaluator-only content-addressed cache",
         holdout_id="HO-1",
@@ -100,7 +125,7 @@ def test_firewall_refuses_a_mismatched_holdout_binding(bundle: dict, holdout: di
         ood_partition_handles=[],
         adversarial_partition_handles=[],
         content_hashes=[HASHES[6]],
-        acl_policy_hash=HASHES[7],
+        holdout_read_principal_ids=[],
         log_redaction_policy="redact all sealed handles",
         cache_isolation_policy="isolated evaluator cache",
         holdout_id="HO-OTHER",
@@ -146,9 +171,23 @@ def test_unlisted_principal_is_denied(firewall: VerifierFirewall) -> None:
 
 def test_candidate_generating_role_is_denied_even_when_allowlisted(holdout: dict, bundle: dict) -> None:
     """A misconfigured allowlist must not become a capability."""
+    allowlisted = build_holdout_manifest(
+        evaluator_id=holdout["evaluator_id"],
+        split_strategy=holdout["split_strategy"],
+        public_partition_refs=holdout["public_partition_refs"],
+        hidden_partition_handles=holdout["hidden_partition_handles"],
+        ood_partition_handles=holdout["ood_partition_handles"],
+        adversarial_partition_handles=holdout["adversarial_partition_handles"],
+        content_hashes=holdout["content_hashes"],
+        holdout_read_principal_ids=["PRIN-mutator"],
+        log_redaction_policy=holdout["log_redaction_policy"],
+        cache_isolation_policy=holdout["cache_isolation_policy"],
+        holdout_id=holdout["holdout_id"],
+        sealed_at=holdout["sealed_at"],
+    )
     firewall = VerifierFirewall(
         bundle,
-        holdout,
+        allowlisted,
         holdout_read_principal_ids=["PRIN-mutator"],
     )
     assert firewall.may_read_holdout("PRIN-mutator", "hypothesis_mutator") is False
@@ -175,7 +214,7 @@ def test_holdout_manifest_requires_explicit_hidden_handle_and_content_hash() -> 
         "public_partition_refs": [],
         "ood_partition_handles": [],
         "adversarial_partition_handles": [],
-        "acl_policy_hash": HASHES[0],
+        "holdout_read_principal_ids": [],
         "log_redaction_policy": "redact all sealed handles",
         "cache_isolation_policy": "isolated evaluator cache",
     }
@@ -191,6 +230,57 @@ def test_holdout_manifest_requires_explicit_hidden_handle_and_content_hash() -> 
             hidden_partition_handles=["opaque://holdout/hidden/1"],
             content_hashes=[],
         )
+
+
+def test_holdout_builder_rejects_cross_lane_duplicate_handles() -> None:
+    repeated = "opaque://holdout/shared/repeated"
+
+    with pytest.raises(FirewallRefusal, match="unique across"):
+        _build_cardinality_holdout(
+            hidden_handles=[repeated],
+            ood_handles=[repeated],
+            adversarial_handles=[],
+            content_hashes=HASHES[:2],
+        )
+
+
+@pytest.mark.parametrize(
+    "content_hashes",
+    ([HASHES[0]], [HASHES[0], HASHES[0]], list(HASHES[:3])),
+    ids=("missing", "duplicate", "extra"),
+)
+def test_holdout_builder_rejects_non_bijective_content_hashes(
+    content_hashes: list[str],
+) -> None:
+    with pytest.raises(FirewallRefusal, match="one-to-one aggregate"):
+        _build_cardinality_holdout(
+            hidden_handles=[
+                "opaque://holdout/hidden/cardinality-1",
+                "opaque://holdout/hidden/cardinality-2",
+            ],
+            ood_handles=[],
+            adversarial_handles=[],
+            content_hashes=content_hashes,
+        )
+
+
+def test_holdout_builder_rejects_str_subclass_before_hashing() -> None:
+    class HashTrap(str):
+        calls = 0
+
+        def __hash__(self) -> int:
+            type(self).calls += 1
+            raise AssertionError("str subclass was hashed")
+
+    with pytest.raises(FirewallRefusal, match="exact strings"):
+        _build_cardinality_holdout(
+            hidden_handles=["opaque://holdout/hidden/cardinality-1"],
+            ood_handles=[],
+            adversarial_handles=[],
+            content_hashes=[HashTrap(HASHES[0])],
+        )
+
+    assert HashTrap.calls == 0
 
 
 def test_fixed_holdout_and_evaluator_inputs_have_stable_hashes() -> None:
@@ -232,7 +322,7 @@ def test_firewall_owns_an_immutable_snapshot_of_holdout_handles(
     firewall = VerifierFirewall(
         bundle,
         holdout,
-        holdout_read_principal_ids=[],
+        holdout_read_principal_ids=["PRIN-validator"],
     )
     injected_handle = "opaque://holdout/hidden/injected-after-seal"
 

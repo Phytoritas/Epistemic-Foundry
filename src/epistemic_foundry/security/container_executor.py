@@ -3,14 +3,21 @@
 The public factory pins host execution authority once.  Per invocation, trusted
 synchronous resolvers provide a detached candidate artifact and the current
 execution authority.  Candidate files are serialized into a deterministic,
-bounded in-memory tar stream and copied into a stopped container; no caller
-path or host candidate mount exists.
+bounded in-memory tar stream, copied through a never-started staging container
+into a resolver-owned Docker volume, read back exactly, and mounted read-only
+for execution.  No caller path or host bind mount exists.
 
 This module returns bounded raw observations only.  It does not create an
 effect receipt, gate result, scientific value, or acceptance claim.
 """
 
 from __future__ import annotations
+
+from epistemic_foundry.domain.vocabularies import (
+    CandidateContainerRole,
+    DockerContainerStatus,
+    WireToken,
+)
 
 import hashlib
 import hmac
@@ -31,15 +38,32 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, BinaryIO
 
+from ..budgets.envelope import LIMIT_DIMENSIONS
+from ..domain.hashing import hash_excluding
 from .sandbox import REQUIRED_QUOTAS, require_execution_permitted
 
-__all__ = ["CandidateContainerRefused", "create_candidate_container_executor"]
+__all__ = [
+    "CandidateContainerRefused",
+    "create_candidate_container_executor",
+    "quiesce_generation_candidate_containers",
+]
 
 _IMAGE_REFERENCE = re.compile(
     r"^(?P<name>[A-Za-z0-9][^\s@]*)@(?P<digest>sha256:[0-9a-f]{64})$"
 )
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$")
+_CONTAINER_NAME = re.compile(r"^ef[cs]-[0-9a-f]{48}$")
+_EXECUTION_CONTAINER_NAME = re.compile(r"^efc-[0-9a-f]{48}$")
+_STAGING_CONTAINER_NAME = re.compile(r"^efs-[0-9a-f]{48}$")
+_CANDIDATE_VOLUME_NAME = re.compile(r"^efv-[0-9a-f]{48}$")
+_CONTAINER_OWNERSHIP_TOKEN = re.compile(r"^[0-9a-f]{64}$")
+_GENERATION_JOURNAL_NAME = re.compile(
+    r"^[0-9a-f]{64}\.containers\.json$"
+)
+_GENERATION_CONTAINER_JOURNAL_ENV = (
+    "EFOUNDRY_EVOLUTION_CONTAINER_JOURNAL"
+)
 _PORTABLE_FORBIDDEN = re.compile(r"[<>:\"\\|?*\x00-\x1f]")
 _WINDOWS_RESERVED = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -54,6 +78,8 @@ _PROFILE_KEYS = frozenset({'profile_id', 'profile_name', 'declared_capabilities'
 _LEASE_KEYS = frozenset({'lease_id', 'principal_id', 'principal_type', 'capabilities', 'resource_scopes', 'issued_at', 'expires_at', 'fencing_token', 'policy_hash', 'approval_ids', 'revoked', 'revocation_reason', 'lease_hash'})
 _EXECUTION_AUTHORITY_KEYS = frozenset({'authority_id', 'profile', 'lease', 'current_fencing_token', 'requested_capabilities', 'now', 'evaluator_bundle_id', 'holdout_manifest_id'})
 _EXECUTION_AUTHORITY_REQUIRED_KEYS = frozenset({'profile', 'lease', 'current_fencing_token', 'requested_capabilities', 'now', 'evaluator_bundle_id', 'holdout_manifest_id'})
+_EXECUTION_QUALIFICATION_KEYS = frozenset({'budget_enforcement', 'budget_hash', 'budget_id', 'candidate_kind', 'capability_requirements', 'effect_receipt_channel_id', 'evaluator_bundle_hash', 'hard_limits', 'network_policy', 'qualification_id', 'safety_class', 'sandbox_profile', 'target_id', 'threats_controlled', 'qualification_hash'})
+_QUALIFICATION_HARD_LIMIT_KEYS = frozenset(LIMIT_DIMENSIONS)
 _QUOTA_KEYS = frozenset(REQUIRED_QUOTAS)
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -61,6 +87,7 @@ _CONTROL_OUTPUT_BYTES = 1024 * 1024
 _CONTROL_TIMEOUT_SECONDS = 10.0
 _STATE_INSPECT_TIMEOUT_SECONDS = 1.0
 _CLEANUP_TIMEOUT_SECONDS = 3.0
+_CLAIM_ABSENCE_STABILITY_SECONDS = 0.5
 _POLL_SECONDS = 0.01
 _TERMINATE_GRACE_SECONDS = 0.5
 _KILL_WAIT_SECONDS = 1.0
@@ -74,10 +101,24 @@ _MAX_PORTABLE_PATH_BYTES = 100
 _TAR_BLOCK_BYTES = 512
 _TAR_RECORD_BLOCKS = 20
 _CANDIDATE_DIRECTORY = "/candidate"
-_CANDIDATE_ARCHIVE_ROOT = "candidate"
+_IMPLEMENTATION_ARCHIVE_PATH = "implementation.py"
+_IMPLEMENTATION_CONTAINER_PATH = "/candidate/implementation.py"
 _INVOCATION_NONCE_BYTES = 16
+_CONTAINER_OWNERSHIP_TOKEN_BYTES = 32
+_CONTAINER_OWNERSHIP_LABEL = (
+    "org.epistemic-foundry.generation-container"
+)
+_VOLUME_OWNERSHIP_LABEL = "org.epistemic-foundry.generation-volume"
 _DOCKER_CONTEXT_ARGUMENTS = ("--context", "default")
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_GENERATION_JOURNAL_VERSION = 3
+_LEGACY_GENERATION_JOURNAL_VERSION = 2
+_VOLUME_STATES = frozenset({"ABSENT", "CLAIMED", "CREATED", "SEALED"})
+_CONTAINER_ROLES = frozenset(role.value for role in CandidateContainerRole)
+_GENERATION_JOURNAL_BYTE_CAP = 64 * 1024
+_GENERATION_JOURNAL_RECORD_CAP = 32
+_GENERATION_JOURNAL_NONCE_BYTES = 16
+_GENERATION_JOURNAL_LOCK = threading.RLock()
 
 
 class CandidateContainerRefused(RuntimeError):
@@ -350,6 +391,20 @@ def _require_text_sequence(value: object, label: str, *, nonempty: bool) -> tupl
         _refuse(f'{label} must not be empty')
     return tuple(result)
 
+def _require_text_list(value: object, label: str, *, nonempty: bool) -> list[str]:
+    result: list[str] = []
+    total_bytes = 0
+    for item in _iter_bounded_sequence(value, label, maximum_items=_MAX_TEXT_BYTES):
+        text = _require_text(item, label)
+        encoded_size = len(str.encode(text, 'utf-8'))
+        if total_bytes > _MAX_TEXT_BYTES - encoded_size:
+            _refuse(f'{label} is too large')
+        total_bytes += encoded_size
+        result.append(text)
+    if nonempty and (not result):
+        _refuse(f'{label} must not be empty')
+    return result
+
 def _require_argv(value: object) -> tuple[str, ...]:
     result: list[str] = []
     total_bytes = 0
@@ -365,6 +420,23 @@ def _require_argv(value: object) -> tuple[str, ...]:
         total_bytes += len(encoded)
         result.append(item)
     return tuple(result)
+
+
+def _require_entrypoint(value: object) -> str:
+    if type(value) is not str or not value.startswith("/") or "\x00" in value:
+        _refuse("container entrypoint must be an absolute POSIX path")
+    try:
+        encoded = value.encode("utf-8", errors=WireToken.LOWER_STRICT.value)
+    except UnicodeEncodeError:
+        _refuse("container entrypoint must be UTF-8 encodable")
+    parts = value.split("/")
+    if (
+        len(encoded) > _MAX_PORTABLE_PATH_BYTES
+        or len(parts) < 2
+        or any(part in {"", ".", ".."} for part in parts[1:])
+    ):
+        _refuse("container entrypoint must be a normalized absolute POSIX path")
+    return value
 
 def _positive_integer(value: object, label: str) -> int:
     if type(value) is not int or value <= 0:
@@ -520,6 +592,65 @@ def _snapshot_candidate_artifact(value: object, *, expected_artifact_id: str, tr
     reachable.add(resolved_id)
     return _CandidateArtifact(artifact_id=resolved_id, files=tuple(files), directories=directories, reachable_resource_ids=tuple(sorted(reachable)))
 
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON value {value!r}")
+
+
+def _validate_candidate_implementation_binding(
+    candidate: _CandidateArtifact,
+    *,
+    expected_candidate_content_hash: str,
+    expected_source_hash: str,
+    expected_target_id: str,
+) -> None:
+    files = dict(candidate.files)
+    candidate_bytes = files.get("candidate.json")
+    source_bytes = files.get(_IMPLEMENTATION_ARCHIVE_PATH)
+    if type(candidate_bytes) is not bytes or type(source_bytes) is not bytes:
+        _refuse("candidate artifact lacks its dossier or implementation source")
+    try:
+        document = json.loads(
+            candidate_bytes.decode("utf-8", errors=WireToken.LOWER_STRICT.value),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+        source_text = source_bytes.decode("utf-8", errors=WireToken.LOWER_STRICT.value)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _refuse("candidate implementation binding is not canonical UTF-8 JSON")
+    if type(document) is not dict:
+        _refuse("candidate implementation dossier must be an object")
+    implementation_binding = document.get("implementation_binding")
+    dossier = document.get("candidate_dossier")
+    if type(dossier) is not dict and type(document.get("genome")) is dict:
+        dossier = document
+    dossier_binding = (
+        dossier.get("implementation_binding") if type(dossier) is dict else None
+    )
+    source_hash = f"sha256:{hashlib.sha256(source_bytes).hexdigest()}"
+    if (
+        f"sha256:{hashlib.sha256(candidate_bytes).hexdigest()}"
+        != expected_candidate_content_hash
+        or source_hash != expected_source_hash
+        or document.get("source_text") != source_text
+        or document.get("source_hash") != source_hash
+        or type(implementation_binding) is not dict
+        or dossier_binding != implementation_binding
+        or implementation_binding.get("implementation_source_hash") != source_hash
+        or implementation_binding.get("target_id") != expected_target_id
+    ):
+        _refuse("candidate implementation bytes do not match the admitted dossier")
+
+
 def _tar_info(name: str, *, directory: bool, size: int = 0) -> tarfile.TarInfo:
     info = tarfile.TarInfo(name=name)
     info.type = tarfile.DIRTYPE if directory else tarfile.REGTYPE
@@ -545,20 +676,17 @@ def _build_candidate_tar(
             mode="w",
             format=tarfile.USTAR_FORMAT,
         ) as archive:
-            archive.addfile(
-                _tar_info(_CANDIDATE_ARCHIVE_ROOT, directory=True)
-            )
             for directory in candidate.directories:
                 archive.addfile(
                     _tar_info(
-                        f"{_CANDIDATE_ARCHIVE_ROOT}/{directory}",
+                        directory,
                         directory=True,
                     )
                 )
             for path, content in candidate.files:
                 archive.addfile(
                     _tar_info(
-                        f"{_CANDIDATE_ARCHIVE_ROOT}/{path}",
+                        path,
                         directory=False,
                         size=len(content),
                     ),
@@ -606,6 +734,40 @@ def _snapshot_execution_authority(value: object, *, authority_id: str) -> _Execu
     if 'compute' not in requested:
         _refuse('requested_capabilities must include compute')
     return _ExecutionAuthority(authority_id=authority_id, profile=profile, lease=lease, current_fencing_token=current_fence, now=_require_text(source['now'], 'authority now'), evaluator_bundle_id=_require_id(source['evaluator_bundle_id'], 'evaluator_bundle_id'), holdout_manifest_id=_require_id(source['holdout_manifest_id'], 'holdout_manifest_id'), requested_capabilities=requested, quotas=quotas)
+
+def _snapshot_execution_qualification(value: object) -> dict[str, Any]:
+    source = _snapshot_mapping(value, 'execution qualification', allowed_keys=_EXECUTION_QUALIFICATION_KEYS)
+    hard_limit_source = _snapshot_mapping(source['hard_limits'], 'execution qualification hard_limits', allowed_keys=_QUALIFICATION_HARD_LIMIT_KEYS)
+    hard_limits: dict[str, int | None] = {}
+    for name in LIMIT_DIMENSIONS:
+        limit = hard_limit_source[name]
+        if limit is not None and (type(limit) is not int or limit < 0):
+            _refuse(f'execution qualification hard limit {name} must be null or a non-negative built-in integer')
+        hard_limits[name] = limit
+    qualification = {
+        'budget_enforcement': _require_text(source['budget_enforcement'], 'execution qualification budget_enforcement', maximum=_MAX_ID_BYTES),
+        'budget_hash': _require_id(source['budget_hash'], 'execution qualification budget_hash'),
+        'budget_id': _require_id(source['budget_id'], 'execution qualification budget_id'),
+        'candidate_kind': _require_text(source['candidate_kind'], 'execution qualification candidate_kind', maximum=_MAX_ID_BYTES),
+        'capability_requirements': _require_text_list(source['capability_requirements'], 'execution qualification capability_requirements', nonempty=False),
+        'effect_receipt_channel_id': _require_id(source['effect_receipt_channel_id'], 'execution qualification effect_receipt_channel_id'),
+        'evaluator_bundle_hash': _require_id(source['evaluator_bundle_hash'], 'execution qualification evaluator_bundle_hash'),
+        'hard_limits': hard_limits,
+        'network_policy': _require_text(source['network_policy'], 'execution qualification network_policy', maximum=_MAX_ID_BYTES),
+        'qualification_id': _require_id(source['qualification_id'], 'execution qualification qualification_id'),
+        'safety_class': _require_text(source['safety_class'], 'execution qualification safety_class', maximum=_MAX_ID_BYTES),
+        'sandbox_profile': _require_text(source['sandbox_profile'], 'execution qualification sandbox_profile', maximum=_MAX_ID_BYTES),
+        'target_id': _require_id(source['target_id'], 'execution qualification target_id'),
+        'threats_controlled': list(_require_text_sequence(source['threats_controlled'], 'execution qualification threats_controlled', nonempty=False)),
+        'qualification_hash': _require_id(source['qualification_hash'], 'execution qualification hash'),
+    }
+    for hash_field in ('budget_hash', 'evaluator_bundle_hash', 'qualification_hash'):
+        if _SHA256.fullmatch(qualification[hash_field]) is None:
+            _refuse(f'execution qualification {hash_field} must use sha256:<64 lowercase hex>')
+    derived_hash = hash_excluding(qualification, 'qualification_hash')
+    if not hmac.compare_digest(qualification['qualification_hash'], derived_hash):
+        _refuse('execution qualification does not re-derive its own hash')
+    return qualification
 
 def _permission_guard(
     authority: _ExecutionAuthority,
@@ -736,6 +898,25 @@ def _file_identity(details: os.stat_result) -> tuple[int, int, int, int, int, in
     )
 
 
+def _cross_api_file_identity(
+    details: os.stat_result,
+) -> tuple[int, int, int, int, int]:
+    """Return fields stable between Windows path and descriptor stat APIs.
+
+    Windows may report different permission bits and ``ctime`` for ``lstat``
+    and ``fstat`` on the same open file.  File type, volume/file identity,
+    size, and modification time remain comparable across those APIs.  Strong
+    full identities are still used before/after within each API below.
+    """
+    return (
+        int(details.st_dev),
+        int(details.st_ino),
+        int(stat.S_IFMT(details.st_mode)),
+        int(details.st_size),
+        int(details.st_mtime_ns),
+    )
+
+
 def _stable_file_digest(path: str) -> str:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
@@ -748,7 +929,12 @@ def _stable_file_digest(path: str) -> str:
     digest = hashlib.sha256()
     try:
         opened = os.fstat(descriptor)
-        if _file_identity(before) != _file_identity(opened):
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(opened.st_mode)
+            or _cross_api_file_identity(before)
+            != _cross_api_file_identity(opened)
+        ):
             _refuse("container runtime changed while it was verified")
         while True:
             chunk = os.read(descriptor, _READ_CHUNK_BYTES)
@@ -764,7 +950,7 @@ def _stable_file_digest(path: str) -> str:
         after_path = os.lstat(path)
     except OSError:
         _refuse("container runtime changed while it was verified")
-    if _file_identity(before) != _file_identity(after_open) or _file_identity(
+    if _file_identity(opened) != _file_identity(after_open) or _file_identity(
         before
     ) != _file_identity(after_path):
         _refuse("container runtime changed while it was verified")
@@ -1110,6 +1296,7 @@ def _force_remove_container(
                 "container",
                 "rm",
                 "-f",
+                "-v",
                 container_id,
             ],
             **kwargs,
@@ -1124,9 +1311,868 @@ def _force_remove_container(
             )
             _stop_process(process, cleanup_observation)
             return False
-        return process.returncode == 0
+        if process.returncode == 0:
+            return True
+        return _container_absence_confirmed(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_id=container_id,
+        )
     except Exception:
         return False
+
+
+def _container_absence_confirmed(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    container_id: str,
+) -> bool:
+    """Prove that the daemon has no container matching the full owned ID."""
+    if _CONTAINER_ID.fullmatch(container_id) is None:
+        return False
+    try:
+        result = _run_control(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=(
+                "container",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                f"id={container_id}",
+                "--format",
+                "{{.ID}}",
+            ),
+            timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+        )
+    except CandidateContainerRefused:
+        return False
+    if not _control_clean(result):
+        return False
+    try:
+        observed = bytes(result.stdout.retained).decode(
+            "ascii", errors=WireToken.LOWER_STRICT.value
+        )
+    except UnicodeDecodeError:
+        return False
+    rows = [row.strip() for row in observed.splitlines() if row.strip()]
+    return rows == []
+
+
+def _container_name_absence_confirmed(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    container_name: str,
+) -> bool:
+    if _CONTAINER_NAME.fullmatch(container_name) is None:
+        return False
+    try:
+        result = _run_control(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=(
+                "container",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                f"name={container_name}",
+                "--format",
+                "{{.ID}}",
+            ),
+            timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+        )
+    except CandidateContainerRefused:
+        return False
+    if not _control_clean(result):
+        return False
+    try:
+        observed = bytes(result.stdout.retained).decode(
+            "ascii", errors=WireToken.LOWER_STRICT.value
+        )
+    except UnicodeDecodeError:
+        return False
+    rows = [row.strip() for row in observed.splitlines() if row.strip()]
+    return rows == []
+
+
+def _volume_absence_confirmed(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    volume_name: str,
+) -> bool:
+    if _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None:
+        return False
+    try:
+        result = _run_control(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=(
+                "volume",
+                "ls",
+                "--filter",
+                f"name=^{volume_name}$",
+                "--format",
+                "{{.Name}}",
+            ),
+            timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+        )
+    except CandidateContainerRefused:
+        return False
+    if not _control_clean(result):
+        return False
+    try:
+        observed = bytes(result.stdout.retained).decode(
+            "ascii", errors=WireToken.LOWER_STRICT.value
+        )
+    except UnicodeDecodeError:
+        return False
+    rows = [row.strip() for row in observed.splitlines() if row.strip()]
+    return rows == []
+
+
+def _inspect_volume(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    volume_name: str,
+    timeout_seconds: float,
+) -> Mapping[str, Any] | None:
+    if _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None:
+        return None
+    try:
+        result = _run_control(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=("volume", "inspect", volume_name),
+            timeout_seconds=timeout_seconds,
+        )
+    except CandidateContainerRefused:
+        return None
+    payload = _decode_control_json(result)
+    if (
+        not isinstance(payload, list)
+        or len(payload) != 1
+        or not isinstance(payload[0], Mapping)
+    ):
+        return None
+    return payload[0]
+
+
+def _validate_owned_volume(
+    record: Mapping[str, Any], *, volume_name: str, ownership_token: str
+) -> bool:
+    labels = record.get("Labels")
+    options = record.get("Options")
+    return (
+        record.get("Name") == volume_name
+        and record.get("Driver") == "local"
+        and (record.get("Scope") is None or record.get("Scope") == "local")
+        and isinstance(labels, Mapping)
+        and dict(labels) == {_VOLUME_OWNERSHIP_LABEL: ownership_token}
+        and (options is None or options == {})
+    )
+
+
+def _force_remove_volume(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    volume_name: str,
+) -> bool:
+    if _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None:
+        return False
+    try:
+        result = _run_control(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=("volume", "rm", "-f", volume_name),
+            timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+        )
+    except CandidateContainerRefused:
+        return False
+    if _control_clean(result):
+        return True
+    return _volume_absence_confirmed(
+        runtime=runtime,
+        runtime_parent=runtime_parent,
+        expected_runtime_digest=expected_runtime_digest,
+        trusted_cwd=trusted_cwd,
+        volume_name=volume_name,
+    )
+
+
+def _force_remove_claimed_volume(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    volume_name: str | None,
+    ownership_token: str,
+) -> bool:
+    """Remove only the exact named volume carrying this ownership token."""
+    if volume_name is None:
+        return True
+    if (
+        _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+    ):
+        return False
+    for observation in range(2):
+        record = _inspect_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+            timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+        )
+        if record is None:
+            if not _volume_absence_confirmed(
+                runtime=runtime,
+                runtime_parent=runtime_parent,
+                expected_runtime_digest=expected_runtime_digest,
+                trusted_cwd=trusted_cwd,
+                volume_name=volume_name,
+            ):
+                return False
+            if observation == 0:
+                time.sleep(_CLAIM_ABSENCE_STABILITY_SECONDS)
+                continue
+            return True
+        if not _validate_owned_volume(
+            record,
+            volume_name=volume_name,
+            ownership_token=ownership_token,
+        ):
+            return False
+        if not _force_remove_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+        ):
+            return False
+        return _volume_absence_confirmed(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+        )
+    return False
+
+
+def _create_owned_volume(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    volume_name: str,
+    ownership_token: str,
+    control_timeout: float,
+) -> None:
+    if (
+        _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+    ):
+        _refuse("candidate volume ownership claim is invalid")
+    for observation in range(2):
+        if not _volume_absence_confirmed(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+        ):
+            _refuse("candidate volume name is not fresh")
+        if observation == 0:
+            time.sleep(_CLAIM_ABSENCE_STABILITY_SECONDS)
+    result = _run_control(
+        runtime=runtime,
+        runtime_parent=runtime_parent,
+        expected_runtime_digest=expected_runtime_digest,
+        trusted_cwd=trusted_cwd,
+        arguments=(
+            "volume",
+            "create",
+            "--driver",
+            "local",
+            "--label",
+            f"{_VOLUME_OWNERSHIP_LABEL}={ownership_token}",
+            volume_name,
+        ),
+        timeout_seconds=control_timeout,
+    )
+    try:
+        observed = bytes(result.stdout.retained).decode(
+            "ascii", errors=WireToken.LOWER_STRICT.value
+        ).strip()
+    except UnicodeDecodeError:
+        observed = ""
+    if not _control_clean(result) or observed != volume_name:
+        _refuse("candidate volume create did not resolve cleanly")
+
+
+def _force_remove_claimed_container(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    container_name: str,
+    ownership_token: str,
+    container_id: str | None,
+) -> bool:
+    """Remove only the daemon object carrying this exact pre-create claim."""
+    if (
+        _CONTAINER_NAME.fullmatch(container_name) is None
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+        or (
+            container_id is not None
+            and _CONTAINER_ID.fullmatch(container_id) is None
+        )
+    ):
+        return False
+    if container_id is not None:
+        return _force_remove_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_id=container_id,
+        )
+    for observation in range(2):
+        try:
+            result = _run_control(
+                runtime=runtime,
+                runtime_parent=runtime_parent,
+                expected_runtime_digest=expected_runtime_digest,
+                trusted_cwd=trusted_cwd,
+                arguments=("container", "inspect", container_name),
+                timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+            )
+        except CandidateContainerRefused:
+            return False
+        payload = _decode_control_json(result)
+        if payload is None:
+            if not _container_name_absence_confirmed(
+                runtime=runtime,
+                runtime_parent=runtime_parent,
+                expected_runtime_digest=expected_runtime_digest,
+                trusted_cwd=trusted_cwd,
+                container_name=container_name,
+            ):
+                return False
+            if observation == 0:
+                time.sleep(_CLAIM_ABSENCE_STABILITY_SECONDS)
+                continue
+            return True
+        if (
+            not isinstance(payload, list)
+            or len(payload) != 1
+            or not isinstance(payload[0], Mapping)
+        ):
+            return False
+        record = payload[0]
+        config = record.get("Config")
+        labels = config.get("Labels") if isinstance(config, Mapping) else None
+        observed_id = record.get("Id")
+        if (
+            record.get("Name") != f"/{container_name}"
+            or not isinstance(labels, Mapping)
+            or labels.get(_CONTAINER_OWNERSHIP_LABEL) != ownership_token
+            or type(observed_id) is not str
+            or _CONTAINER_ID.fullmatch(observed_id) is None
+        ):
+            return False
+        return _force_remove_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_id=observed_id,
+        )
+    return False
+
+
+def _generation_journal_path() -> str | None:
+    raw = os.environ.get(_GENERATION_CONTAINER_JOURNAL_ENV)
+    if raw is None:
+        return None
+    if type(raw) is not str or not raw or "\x00" in raw or not os.path.isabs(raw):
+        _refuse("generation container journal path is invalid")
+    absolute = os.path.abspath(raw)
+    normalized = os.path.normpath(raw)
+    if (
+        raw != normalized
+        or _path_key(normalized) != _path_key(absolute)
+        or _GENERATION_JOURNAL_NAME.fullmatch(os.path.basename(absolute)) is None
+        or _is_network_path(raw, absolute)
+    ):
+        _refuse("generation container journal path is invalid")
+    parent = _pin_existing_path(
+        os.path.dirname(absolute), label="generation journal directory"
+    )
+    if _path_key(parent.path) != _path_key(os.path.dirname(absolute)):
+        _refuse("generation container journal directory is not canonical")
+    return absolute
+
+
+def _journal_pin(value: object, label: str, *, executable: bool) -> _PathPin:
+    if type(value) is not dict or set(value) != {
+        "device",
+        "executable",
+        "inode",
+        "path",
+    }:
+        _refuse(f"{label} pin is malformed")
+    path = value.get("path")
+    device = value.get("device")
+    inode = value.get("inode")
+    if (
+        type(path) is not str
+        or not path
+        or type(device) is not int
+        or device < 0
+        or type(inode) is not int
+        or inode < 0
+        or value.get("executable") is not executable
+    ):
+        _refuse(f"{label} pin is malformed")
+    return _PathPin(
+        path=path,
+        device=device,
+        inode=inode,
+        executable=executable,
+    )
+
+
+def _journal_record(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    container_name: str,
+    container_role: str,
+    ownership_token: str,
+    container_id: str | None,
+    volume_name: str | None,
+    volume_state: str,
+) -> dict[str, Any]:
+    return {
+        "container_id": container_id,
+        "container_name": container_name,
+        "container_role": container_role,
+        "expected_runtime_digest": expected_runtime_digest,
+        "ownership_token": ownership_token,
+        "runtime": {
+            "path": runtime.path,
+            "device": runtime.device,
+            "inode": runtime.inode,
+            "executable": runtime.executable,
+        },
+        "runtime_parent": {
+            "path": runtime_parent.path,
+            "device": runtime_parent.device,
+            "inode": runtime_parent.inode,
+            "executable": runtime_parent.executable,
+        },
+        "trusted_cwd": {
+            "path": trusted_cwd.path,
+            "device": trusted_cwd.device,
+            "inode": trusted_cwd.inode,
+            "executable": trusted_cwd.executable,
+        },
+        "volume_name": volume_name,
+        "volume_state": volume_state,
+    }
+
+
+def _validated_journal_record(
+    value: object,
+) -> tuple[
+    _PathPin,
+    _PathPin,
+    str,
+    _PathPin,
+    str,
+    str,
+    str,
+    str | None,
+    str | None,
+    str,
+]:
+    if type(value) is not dict or set(value) != {
+        "container_id",
+        "container_name",
+        "container_role",
+        "expected_runtime_digest",
+        "ownership_token",
+        "runtime",
+        "runtime_parent",
+        "trusted_cwd",
+        "volume_name",
+        "volume_state",
+    }:
+        _refuse("generation container journal record is malformed")
+    container_id = value.get("container_id")
+    container_name = value.get("container_name")
+    container_role = value.get("container_role")
+    ownership_token = value.get("ownership_token")
+    volume_name = value.get("volume_name")
+    volume_state = value.get("volume_state")
+    digest = value.get("expected_runtime_digest")
+    if (
+        (
+            container_id is not None
+            and (
+                type(container_id) is not str
+                or _CONTAINER_ID.fullmatch(container_id) is None
+            )
+        )
+        or type(container_name) is not str
+        or _CONTAINER_NAME.fullmatch(container_name) is None
+        or type(container_role) is not str
+        or container_role not in _CONTAINER_ROLES
+        or (
+            container_role == "STAGING"
+            and _STAGING_CONTAINER_NAME.fullmatch(container_name) is None
+        )
+        or (
+            container_role == CandidateContainerRole.EXECUTION.value
+            and _EXECUTION_CONTAINER_NAME.fullmatch(container_name) is None
+        )
+        or type(ownership_token) is not str
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+        or type(volume_state) is not str
+        or volume_state not in _VOLUME_STATES
+        or (
+            volume_name is None
+            and volume_state != "ABSENT"
+        )
+        or (
+            volume_name is not None
+            and (
+                type(volume_name) is not str
+                or _CANDIDATE_VOLUME_NAME.fullmatch(volume_name) is None
+                or volume_state == "ABSENT"
+            )
+        )
+        or type(digest) is not str
+        or _SHA256.fullmatch(digest) is None
+    ):
+        _refuse("generation container journal record is malformed")
+    runtime = _journal_pin(value.get("runtime"), "runtime", executable=True)
+    runtime_parent = _journal_pin(
+        value.get("runtime_parent"), "runtime parent", executable=False
+    )
+    trusted_cwd = _journal_pin(
+        value.get("trusted_cwd"), "trusted cwd", executable=False
+    )
+    return (
+        runtime,
+        runtime_parent,
+        digest,
+        trusted_cwd,
+        container_name,
+        container_role,
+        ownership_token,
+        container_id,
+        volume_name,
+        volume_state,
+    )
+
+
+def _normalize_legacy_journal_record(value: object) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != {
+        "container_id",
+        "container_name",
+        "expected_runtime_digest",
+        "ownership_token",
+        "runtime",
+        "runtime_parent",
+        "trusted_cwd",
+    }:
+        _refuse("legacy generation container journal record is malformed")
+    container_id = value.get("container_id")
+    container_name = value.get("container_name")
+    ownership_token = value.get("ownership_token")
+    digest = value.get("expected_runtime_digest")
+    if (
+        (
+            container_id is not None
+            and (
+                type(container_id) is not str
+                or _CONTAINER_ID.fullmatch(container_id) is None
+            )
+        )
+        or type(container_name) is not str
+        or _EXECUTION_CONTAINER_NAME.fullmatch(container_name) is None
+        or type(ownership_token) is not str
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+        or type(digest) is not str
+        or _SHA256.fullmatch(digest) is None
+    ):
+        _refuse("legacy generation container journal record is malformed")
+    runtime = _journal_pin(value.get("runtime"), "runtime", executable=True)
+    runtime_parent = _journal_pin(
+        value.get("runtime_parent"), "runtime parent", executable=False
+    )
+    trusted_cwd = _journal_pin(
+        value.get("trusted_cwd"), "trusted cwd", executable=False
+    )
+    return _journal_record(
+        runtime=runtime,
+        runtime_parent=runtime_parent,
+        expected_runtime_digest=digest,
+        trusted_cwd=trusted_cwd,
+        container_name=container_name,
+        container_role=CandidateContainerRole.EXECUTION.value,
+        ownership_token=ownership_token,
+        container_id=container_id,
+        volume_name=None,
+        volume_state="ABSENT",
+    )
+
+
+def _read_generation_journal(path: str) -> list[dict[str, Any]]:
+    try:
+        details = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        _refuse("generation container journal is unavailable")
+    if (
+        not stat.S_ISREG(details.st_mode)
+        or details.st_size <= 0
+        or details.st_size > _GENERATION_JOURNAL_BYTE_CAP
+        or _is_link_or_junction(path, details)
+    ):
+        _refuse("generation container journal is malformed")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            raw = stream.read(_GENERATION_JOURNAL_BYTE_CAP + 1)
+    except OSError:
+        _refuse("generation container journal is unavailable")
+    try:
+        value = json.loads(raw.decode("utf-8", errors=WireToken.LOWER_STRICT.value))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _refuse("generation container journal is malformed")
+    if (
+        type(value) is not dict
+        or set(value) != {"records", "version"}
+        or type(value.get("version")) is not int
+        or value.get("version")
+        not in {
+            _LEGACY_GENERATION_JOURNAL_VERSION,
+            _GENERATION_JOURNAL_VERSION,
+        }
+        or type(value.get("records")) is not list
+        or len(value["records"]) > _GENERATION_JOURNAL_RECORD_CAP
+    ):
+        _refuse("generation container journal is malformed")
+    records = (
+        [
+            _normalize_legacy_journal_record(record)
+            for record in value["records"]
+        ]
+        if value["version"] == _LEGACY_GENERATION_JOURNAL_VERSION
+        else value["records"]
+    )
+    identities: set[tuple[str, str, str | None]] = set()
+    for record in records:
+        validated = _validated_journal_record(record)
+        container_name = validated[4]
+        ownership_token = validated[6]
+        volume_name = validated[8]
+        identity = (container_name, ownership_token, volume_name)
+        if identity in identities:
+            _refuse("generation container journal contains duplicate resources")
+        identities.add(identity)
+    return records
+
+
+def _write_generation_journal(path: str, records: Sequence[Mapping[str, Any]]) -> None:
+    if not records:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _refuse("generation container journal could not be cleared")
+        return
+    payload = json.dumps(
+        {"records": list(records), "version": _GENERATION_JOURNAL_VERSION},
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    if len(payload) > _GENERATION_JOURNAL_BYTE_CAP:
+        _refuse("generation container journal exceeds its byte cap")
+    try:
+        nonce = os.urandom(_GENERATION_JOURNAL_NONCE_BYTES).hex()
+    except OSError:
+        _refuse("generation container journal nonce is unavailable")
+    temporary = (
+        f"{path}.{os.getpid()}.{threading.get_ident()}.{nonce}.tmp"
+    )
+    descriptor: int | None = None
+    try:
+        flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_BINARY", 0)
+        )
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(
+            temporary,
+            flags,
+            0o600,
+        )
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = None
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except OSError:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        _refuse("generation container journal could not be persisted")
+
+
+def _register_generation_resources(record: Mapping[str, Any]) -> str | None:
+    _validated_journal_record(record)
+    path = _generation_journal_path()
+    if path is None:
+        return None
+    with _GENERATION_JOURNAL_LOCK:
+        if _read_generation_journal(path):
+            _refuse("prior generation resources are not quiescent")
+        _write_generation_journal(path, [record])
+    return path
+
+
+def _replace_generation_resource_record(
+    journal_path: str | None,
+    expected_record: Mapping[str, Any],
+    replacement_record: Mapping[str, Any],
+    *,
+    error_message: str,
+) -> None:
+    if journal_path is None:
+        return
+    _validated_journal_record(expected_record)
+    _validated_journal_record(replacement_record)
+    with _GENERATION_JOURNAL_LOCK:
+        if _read_generation_journal(journal_path) != [dict(expected_record)]:
+            _refuse(error_message)
+        _write_generation_journal(journal_path, [replacement_record])
+
+
+def _unregister_generation_resources(
+    journal_path: str | None,
+    expected_record: Mapping[str, Any],
+) -> bool:
+    if journal_path is None:
+        return True
+    try:
+        _validated_journal_record(expected_record)
+        with _GENERATION_JOURNAL_LOCK:
+            records = _read_generation_journal(journal_path)
+            if records != [dict(expected_record)]:
+                return False
+            _write_generation_journal(journal_path, [])
+        return True
+    except CandidateContainerRefused:
+        return False
+
+
+def quiesce_generation_candidate_containers(journal_path: str) -> None:
+    """Force-remove every owned container and volume for one generation."""
+    expected = _generation_journal_path()
+    if expected is None or _path_key(expected) != _path_key(journal_path):
+        _refuse("generation container journal is not process-bound")
+    with _GENERATION_JOURNAL_LOCK:
+        records = _read_generation_journal(expected)
+        remaining: list[dict[str, Any]] = []
+        for record in records:
+            (
+                runtime,
+                runtime_parent,
+                digest,
+                trusted_cwd,
+                container_name,
+                _container_role,
+                ownership_token,
+                container_id,
+                volume_name,
+                _volume_state,
+            ) = _validated_journal_record(record)
+            container_removed = _force_remove_claimed_container(
+                runtime=runtime,
+                runtime_parent=runtime_parent,
+                expected_runtime_digest=digest,
+                trusted_cwd=trusted_cwd,
+                container_name=container_name,
+                ownership_token=ownership_token,
+                container_id=container_id,
+            )
+            volume_removed = container_removed and _force_remove_claimed_volume(
+                runtime=runtime,
+                runtime_parent=runtime_parent,
+                expected_runtime_digest=digest,
+                trusted_cwd=trusted_cwd,
+                volume_name=volume_name,
+                ownership_token=ownership_token,
+            )
+            if not (container_removed and volume_removed):
+                remaining.append(record)
+        _write_generation_journal(expected, remaining)
+        if remaining:
+            _refuse("generation resource quiescence could not be confirmed")
 
 
 def _decode_control_json(result: _ProcessObservation) -> object | None:
@@ -1190,17 +2236,37 @@ def _writable_mount_budgets(quotas: Mapping[str, int]) -> tuple[int, int]:
 def _container_create_arguments(
     *,
     container_name: str,
+    ownership_token: str,
+    candidate_volume_name: str,
+    candidate_volume_read_only: bool,
     image_reference: str,
+    entrypoint: str,
     argv: Sequence[str],
     quotas: Mapping[str, int],
 ) -> tuple[str, ...]:
+    if (
+        _CONTAINER_NAME.fullmatch(container_name) is None
+        or _CONTAINER_OWNERSHIP_TOKEN.fullmatch(ownership_token) is None
+        or _CANDIDATE_VOLUME_NAME.fullmatch(candidate_volume_name) is None
+        or type(candidate_volume_read_only) is not bool
+    ):
+        _refuse("container ownership claim is invalid")
     cpu_period, cpu_quota = _cpu_controls(quotas)
     tmp_bytes, shm_bytes = _writable_mount_budgets(quotas)
+    candidate_mount = (
+        "type=volume,"
+        f"src={candidate_volume_name},"
+        f"dst={_CANDIDATE_DIRECTORY},"
+        + ("readonly," if candidate_volume_read_only else "")
+        + "volume-nocopy"
+    )
     return (
         "container",
         "create",
         "--name",
         container_name,
+        "--label",
+        f"{_CONTAINER_OWNERSHIP_LABEL}={ownership_token}",
         "--pull",
         "never",
         "--network",
@@ -1230,6 +2296,8 @@ def _container_create_arguments(
         f"cpu={quotas['cpu_seconds']}:{quotas['cpu_seconds']}",
         "--tmpfs",
         f"/tmp:rw,noexec,nosuid,nodev,size={tmp_bytes},mode=1777",
+        "--mount",
+        candidate_mount,
         "--shm-size",
         f"{shm_bytes}b",
         "--ipc",
@@ -1242,6 +2310,8 @@ def _container_create_arguments(
         "--interactive",
         "--log-driver",
         "none",
+        "--entrypoint",
+        entrypoint,
         image_reference,
         *argv,
     )
@@ -1315,12 +2385,51 @@ def _empty_sequence(value: object) -> bool:
     return value is None or value == [] or value == ()
 
 
+def _validate_host_candidate_mount(
+    value: object, *, volume_name: str, read_only: bool
+) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    volume_options = value.get("VolumeOptions")
+    if not isinstance(volume_options, Mapping):
+        return False
+    driver_config = volume_options.get("DriverConfig")
+    driver_config_valid = driver_config in (None, {}) or (
+        isinstance(driver_config, Mapping)
+        and driver_config.get("Name") in (None, "")
+        and driver_config.get("Options") in (None, {})
+    )
+    return (
+        value.get("Type") == "volume"
+        and value.get("Source") == volume_name
+        and value.get("Target") == _CANDIDATE_DIRECTORY
+        and (
+            value.get("ReadOnly") is True
+            if read_only
+            else value.get("ReadOnly") in (None, False)
+        )
+        and value.get("Consistency") in (None, "")
+        and value.get("BindOptions") is None
+        and value.get("TmpfsOptions") is None
+        and value.get("ImageOptions") is None
+        and volume_options.get("NoCopy") is True
+        and volume_options.get("Labels") in (None, {})
+        and volume_options.get("Subpath") in (None, "")
+        and driver_config_valid
+    )
+
+
 def _validate_created_container(
     record: Mapping[str, Any],
     *,
     container_id: str,
     container_name: str,
+    ownership_token: str,
+    candidate_volume_name: str,
+    candidate_volume_read_only: bool,
     image_reference: str,
+    entrypoint: str,
+    argv: Sequence[str],
     quotas: Mapping[str, int],
 ) -> bool:
     host = record.get("HostConfig")
@@ -1330,11 +2439,24 @@ def _validate_created_container(
         return False
     if not isinstance(mounts, list):
         return False
+    if (
+        _CANDIDATE_VOLUME_NAME.fullmatch(candidate_volume_name) is None
+        or type(candidate_volume_read_only) is not bool
+    ):
+        return False
     cpu_period, cpu_quota = _cpu_controls(quotas)
     tmp_bytes, shm_bytes = _writable_mount_budgets(quotas)
     if record.get("Id") != container_id or record.get("Name") != f"/{container_name}":
         return False
     if config.get("Image") != image_reference:
+        return False
+    labels = config.get("Labels")
+    if (
+        not isinstance(labels, Mapping)
+        or labels.get(_CONTAINER_OWNERSHIP_LABEL) != ownership_token
+    ):
+        return False
+    if config.get("Entrypoint") != [entrypoint] or config.get("Cmd") != list(argv):
         return False
     if config.get("User") != "65532:65532" or config.get("WorkingDir") != _CANDIDATE_DIRECTORY:
         return False
@@ -1343,7 +2465,7 @@ def _validate_created_container(
     healthcheck = config.get("Healthcheck")
     if healthcheck is not None and (
         not isinstance(healthcheck, Mapping)
-        or healthcheck.get("Test") != ["NONE"]
+        or healthcheck.get("Test") != [WireToken.NONE.value]
     ):
         return False
     declared_volumes = config.get("Volumes")
@@ -1356,13 +2478,14 @@ def _validate_created_container(
         "PidsLimit": quotas["process_count"],
         "Memory": quotas["memory_bytes"],
         "MemorySwap": quotas["memory_bytes"],
-        "MemorySwappiness": 0,
         "CpuPeriod": cpu_period,
         "CpuQuota": cpu_quota,
         "ShmSize": shm_bytes,
         "AutoRemove": False,
     }
     if any(host.get(key) != expected for key, expected in expected_scalars.items()):
+        return False
+    if host.get("MemorySwappiness") not in (None, 0):
         return False
     if (
         host.get("PidMode") != ""
@@ -1391,6 +2514,17 @@ def _validate_created_container(
         return False
     if not _empty_sequence(host.get("Binds")) or not _empty_sequence(
         host.get("VolumesFrom")
+    ):
+        return False
+    host_mounts = host.get("Mounts")
+    if (
+        not isinstance(host_mounts, list)
+        or len(host_mounts) != 1
+        or not _validate_host_candidate_mount(
+            host_mounts[0],
+            volume_name=candidate_volume_name,
+            read_only=candidate_volume_read_only,
+        )
     ):
         return False
     if host.get("PublishAllPorts") not in (False, None) or host.get("PortBindings") not in (
@@ -1426,19 +2560,57 @@ def _validate_created_container(
         "cpu_seconds"
     ] or cpu_ulimits[0].get("Hard") != quotas["cpu_seconds"]:
         return False
+    candidate_volume_observed = False
     for mount in mounts:
         if not isinstance(mount, Mapping):
             return False
-        if mount.get("Type") in {"bind", "volume"}:
+        if mount.get("Type") == "bind":
             return False
-        if mount.get("Type") != "tmpfs" or mount.get("Destination") not in {
-            "/tmp",
-            "/dev/shm",
-        }:
+        if mount.get("Type") == "volume":
+            if candidate_volume_observed:
+                return False
+            if (
+                mount.get("Name") != candidate_volume_name
+                or mount.get("Driver") != "local"
+                or mount.get("Destination") != _CANDIDATE_DIRECTORY
+                or mount.get("RW") is not (not candidate_volume_read_only)
+                or mount.get("Mode") not in (
+                    "z",
+                    "ro" if candidate_volume_read_only else "rw",
+                    "z,ro" if candidate_volume_read_only else "z,rw",
+                )
+            ):
+                return False
+            candidate_volume_observed = True
+            continue
+        if (
+            mount.get("Type") != "tmpfs"
+            or mount.get("Destination") not in {"/tmp", "/dev/shm"}
+            or mount.get("RW") is not True
+        ):
             return False
-        if mount.get("RW") is not True:
-            return False
-    return True
+    return candidate_volume_observed
+
+
+def _validate_never_started_container(record: Mapping[str, Any]) -> bool:
+    state = record.get("State")
+    zero_times = {
+        "0001-01-01T00:00:00Z",
+        "0001-01-01T00:00:00.000000000Z",
+    }
+    return (
+        isinstance(state, Mapping)
+        and state.get("Status") == DockerContainerStatus.CREATED.value
+        and state.get("Running") is False
+        and state.get("Restarting") is False
+        and state.get("Dead") is False
+        and state.get("Pid") == 0
+        and type(state.get("StartedAt")) is str
+        and state.get("StartedAt") in zero_times
+        and type(state.get("FinishedAt")) is str
+        and state.get("FinishedAt") in zero_times
+        and record.get("RestartCount") == 0
+    )
 
 
 def _populate_container(
@@ -1460,13 +2632,92 @@ def _populate_container(
             "container",
             "cp",
             "-",
-            f"{container_id}:/",
+            f"{container_id}:{_CANDIDATE_DIRECTORY}",
         ),
         timeout_seconds=control_timeout,
         stdin_payload=tar_payload,
     )
     if not _control_clean(result):
-        _refuse("stopped read-only container could not be populated safely")
+        _refuse("stopped staging container could not populate the candidate volume")
+
+
+def _candidate_files_from_copied_tar(
+    payload: bytes, *, byte_cap: int
+) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    seen_paths: set[str] = set()
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as archive:
+            for member in archive:
+                name = member.name
+                while name.startswith("./"):
+                    name = name[2:]
+                if name in {"", "."}:
+                    if not member.isdir():
+                        _refuse("candidate volume readback root is not a directory")
+                    continue
+                normalized = name.rstrip("/") if member.isdir() else name
+                path = _portable_relative_path(normalized)
+                path_key = path.casefold()
+                if path_key in seen_paths:
+                    _refuse("candidate volume readback contains duplicate paths")
+                seen_paths.add(path_key)
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    _refuse("candidate volume readback contains an unsafe tar member")
+                stream = archive.extractfile(member)
+                if stream is None:
+                    _refuse("candidate volume readback file is unavailable")
+                content = stream.read(member.size + 1)
+                if len(content) != member.size:
+                    _refuse("candidate volume readback file length changed")
+                total_bytes += len(content)
+                if total_bytes > byte_cap:
+                    _refuse("candidate volume readback exceeds its trusted byte cap")
+                files[path] = content
+    except CandidateContainerRefused:
+        raise
+    except (OSError, tarfile.TarError, ValueError):
+        _refuse("candidate volume readback is not a safe tar archive")
+    return files
+
+
+def _verify_populated_candidate_volume(
+    *,
+    runtime: _PathPin,
+    runtime_parent: _PathPin,
+    expected_runtime_digest: str,
+    trusted_cwd: _PathPin,
+    container_id: str,
+    expected_files: Sequence[tuple[str, bytes]],
+    tar_payload_size: int,
+    control_timeout: float,
+) -> None:
+    output_cap = max(_CONTROL_OUTPUT_BYTES, tar_payload_size * 4)
+    result = _run_process(
+        runtime=runtime,
+        runtime_parent=runtime_parent,
+        expected_runtime_digest=expected_runtime_digest,
+        trusted_cwd=trusted_cwd,
+        arguments=(
+            "container",
+            "cp",
+            f"{container_id}:{_CANDIDATE_DIRECTORY}/.",
+            "-",
+        ),
+        timeout_seconds=control_timeout,
+        output_byte_cap=output_cap,
+        stdin_payload=None,
+    )
+    if not _control_clean(result) or result.stderr.byte_count != 0:
+        _refuse("candidate volume could not be read back safely")
+    observed_files = _candidate_files_from_copied_tar(
+        bytes(result.stdout.retained), byte_cap=tar_payload_size
+    )
+    if observed_files != dict(expected_files):
+        _refuse("candidate volume bytes differ from the admitted artifact")
 
 
 def _bounded_redacted_text(payload: bytes, host_paths: Sequence[str]) -> str:
@@ -1580,6 +2831,7 @@ def _container_name(
     candidate_tar_digest: str,
     authority: _ExecutionAuthority,
     image_digest: str,
+    entrypoint: str,
     argv: Sequence[str],
     stdin_payload: bytes,
     invocation_nonce: str,
@@ -1588,11 +2840,12 @@ def _container_name(
         {
             "argv": list(argv),
             "authority": authority.authority_id,
-            "candidate": candidate_artifact_id,
+            WireToken.LOWER_CANDIDATE.value: candidate_artifact_id,
             "candidate_tar": candidate_tar_digest,
             "factory": factory_fingerprint,
             "fence": authority.current_fencing_token,
             "image": image_digest,
+            "entrypoint": entrypoint,
             "invocation_nonce": invocation_nonce,
             "lease": authority.lease["lease_id"],
             "profile": authority.profile["profile_id"],
@@ -1605,6 +2858,18 @@ def _container_name(
     return f"efc-{hashlib.sha256(payload).hexdigest()[:48]}"
 
 
+def _staging_container_name(execution_container_name: str) -> str:
+    if _EXECUTION_CONTAINER_NAME.fullmatch(execution_container_name) is None:
+        _refuse("execution container name is invalid")
+    return f"efs-{execution_container_name.removeprefix('efc-')}"
+
+
+def _candidate_volume_name(execution_container_name: str) -> str:
+    if _EXECUTION_CONTAINER_NAME.fullmatch(execution_container_name) is None:
+        _refuse("execution container name is invalid")
+    return f"efv-{execution_container_name.removeprefix('efc-')}"
+
+
 def _execute_container(
     *,
     runtime: _PathPin,
@@ -1613,11 +2878,13 @@ def _execute_container(
     trusted_cwd: _PathPin,
     image_reference: str,
     image_digest: str,
+    entrypoint: str,
     argv: Sequence[str],
     stdin_payload: bytes,
     stdin_byte_cap: int,
     output_byte_cap: int,
     tar_payload: bytes,
+    expected_files: Sequence[tuple[str, bytes]],
     quotas: Mapping[str, int],
     container_name: str,
 ) -> dict[str, Any]:
@@ -1632,22 +2899,148 @@ def _execute_container(
         image_reference=image_reference,
         control_timeout=control_timeout,
     )
-    container_id = _create_container(
+    try:
+        ownership_token = os.urandom(
+            _CONTAINER_OWNERSHIP_TOKEN_BYTES
+        ).hex()
+    except OSError:
+        _refuse("container ownership token is unavailable")
+    if _EXECUTION_CONTAINER_NAME.fullmatch(container_name) is None:
+        _refuse("execution container name is invalid")
+    staging_name = _staging_container_name(container_name)
+    volume_name = _candidate_volume_name(container_name)
+    current_record = _journal_record(
         runtime=runtime,
         runtime_parent=runtime_parent,
         expected_runtime_digest=expected_runtime_digest,
         trusted_cwd=trusted_cwd,
-        arguments=_container_create_arguments(
-            container_name=container_name,
-            image_reference=image_reference,
-            argv=argv,
-            quotas=quotas,
-        ),
-        control_timeout=control_timeout,
+        container_name=staging_name,
+        container_role=CandidateContainerRole.STAGING.value,
+        ownership_token=ownership_token,
+        container_id=None,
+        volume_name=volume_name,
+        volume_state="CLAIMED",
     )
+    generation_journal = _register_generation_resources(current_record)
+    container_id: str | None = None
+
+    def transition_record(
+        *, error_message: str, **updates: Any
+    ) -> None:
+        nonlocal current_record, container_id
+        replacement = dict(current_record)
+        replacement.update(updates)
+        _replace_generation_resource_record(
+            generation_journal,
+            current_record,
+            replacement,
+            error_message=error_message,
+        )
+        current_record = replacement
+        container_id = current_record["container_id"]
+
+    def cleanup_current_container_only() -> bool:
+        if not _force_remove_claimed_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_name=current_record["container_name"],
+            ownership_token=ownership_token,
+            container_id=current_record["container_id"],
+        ):
+            return False
+        try:
+            transition_record(
+                error_message=(
+                    "generation journal changed while removing a staging container"
+                ),
+                container_id=None,
+            )
+        except CandidateContainerRefused:
+            return False
+        return True
+
+    def cleanup_owned_resources() -> bool:
+        container_removed = _force_remove_claimed_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_name=current_record["container_name"],
+            ownership_token=ownership_token,
+            container_id=current_record["container_id"],
+        )
+        if not container_removed:
+            return False
+        volume_removed = _force_remove_claimed_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+            ownership_token=ownership_token,
+        )
+        if not volume_removed:
+            return False
+        return _unregister_generation_resources(
+            generation_journal, current_record
+        )
+
     cleanup_attempted = False
     cleanup_failed = False
     try:
+        _create_owned_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+            ownership_token=ownership_token,
+            control_timeout=control_timeout,
+        )
+        volume_record = _inspect_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+            timeout_seconds=control_timeout,
+        )
+        if volume_record is None or not _validate_owned_volume(
+            volume_record,
+            volume_name=volume_name,
+            ownership_token=ownership_token,
+        ):
+            _refuse("created candidate volume did not preserve its ownership contract")
+        transition_record(
+            error_message="generation journal changed before volume creation resolved",
+            volume_state="CREATED",
+        )
+
+        staging_id = _create_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=_container_create_arguments(
+                container_name=staging_name,
+                ownership_token=ownership_token,
+                candidate_volume_name=volume_name,
+                candidate_volume_read_only=False,
+                image_reference=image_reference,
+                entrypoint=entrypoint,
+                argv=argv,
+                quotas=quotas,
+            ),
+            control_timeout=control_timeout,
+        )
+        transition_record(
+            error_message="generation journal changed before staging ID binding",
+            container_id=staging_id,
+        )
+        if container_id is None:
+            raise AssertionError("staging container creation returned no identity")
         created = _inspect_container(
             runtime=runtime,
             runtime_parent=runtime_parent,
@@ -1659,11 +3052,16 @@ def _execute_container(
         if created is None or not _validate_created_container(
             created,
             container_id=container_id,
-            container_name=container_name,
+            container_name=staging_name,
+            ownership_token=ownership_token,
+            candidate_volume_name=volume_name,
+            candidate_volume_read_only=False,
             image_reference=image_reference,
+            entrypoint=entrypoint,
+            argv=argv,
             quotas=quotas,
-        ):
-            _refuse("created container did not preserve zero-mount isolation")
+        ) or not _validate_never_started_container(created):
+            _refuse("staging container did not preserve its never-started contract")
         _populate_container(
             runtime=runtime,
             runtime_parent=runtime_parent,
@@ -1684,11 +3082,95 @@ def _execute_container(
         if populated is None or not _validate_created_container(
             populated,
             container_id=container_id,
-            container_name=container_name,
+            container_name=staging_name,
+            ownership_token=ownership_token,
+            candidate_volume_name=volume_name,
+            candidate_volume_read_only=False,
             image_reference=image_reference,
+            entrypoint=entrypoint,
+            argv=argv,
             quotas=quotas,
+        ) or not _validate_never_started_container(populated):
+            _refuse("populated staging container was started or changed")
+        _verify_populated_candidate_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_id=container_id,
+            expected_files=expected_files,
+            tar_payload_size=len(tar_payload),
+            control_timeout=control_timeout,
+        )
+        transition_record(
+            error_message="generation journal changed before candidate volume seal",
+            volume_state="SEALED",
+        )
+        if not cleanup_current_container_only():
+            _refuse("staging container cleanup was not confirmed")
+        transition_record(
+            error_message="generation journal changed before execution claim",
+            container_name=container_name,
+            container_role=CandidateContainerRole.EXECUTION.value,
+        )
+        execution_id = _create_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            arguments=_container_create_arguments(
+                container_name=container_name,
+                ownership_token=ownership_token,
+                candidate_volume_name=volume_name,
+                candidate_volume_read_only=True,
+                image_reference=image_reference,
+                entrypoint=entrypoint,
+                argv=argv,
+                quotas=quotas,
+            ),
+            control_timeout=control_timeout,
+        )
+        transition_record(
+            error_message="generation journal changed before execution ID binding",
+            container_id=execution_id,
+        )
+        if container_id is None:
+            raise AssertionError("execution container creation returned no identity")
+        executable = _inspect_container(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            container_id=container_id,
+            timeout_seconds=control_timeout,
+        )
+        if executable is None or not _validate_created_container(
+            executable,
+            container_id=container_id,
+            container_name=container_name,
+            ownership_token=ownership_token,
+            candidate_volume_name=volume_name,
+            candidate_volume_read_only=True,
+            image_reference=image_reference,
+            entrypoint=entrypoint,
+            argv=argv,
+            quotas=quotas,
+        ) or not _validate_never_started_container(executable):
+            _refuse("execution container did not mount the sealed candidate read-only")
+        sealed_volume = _inspect_volume(
+            runtime=runtime,
+            runtime_parent=runtime_parent,
+            expected_runtime_digest=expected_runtime_digest,
+            trusted_cwd=trusted_cwd,
+            volume_name=volume_name,
+            timeout_seconds=control_timeout,
+        )
+        if sealed_volume is None or not _validate_owned_volume(
+            sealed_volume,
+            volume_name=volume_name,
+            ownership_token=ownership_token,
         ):
-            _refuse("populated container did not preserve zero-mount isolation")
+            _refuse("sealed candidate volume changed before execution")
 
         started_at = _utc_now()
         started_monotonic = time.monotonic()
@@ -1705,13 +3187,7 @@ def _execute_container(
             )
         except CandidateContainerRefused:
             cleanup_attempted = True
-            cleanup_failed = not _force_remove_container(
-                runtime=runtime,
-                runtime_parent=runtime_parent,
-                expected_runtime_digest=expected_runtime_digest,
-                trusted_cwd=trusted_cwd,
-                container_id=container_id,
-            )
+            cleanup_failed = not cleanup_owned_resources()
             if cleanup_failed:
                 _refuse("container launch failed and daemon cleanup was not confirmed")
             _refuse("container candidate could not be launched safely")
@@ -1728,13 +3204,7 @@ def _execute_container(
         state_probe_finished_at = time.monotonic()
         exit_code, running, oom_killed, state_error = _container_state(state_record)
         cleanup_attempted = True
-        cleanup_failed = not _force_remove_container(
-            runtime=runtime,
-            runtime_parent=runtime_parent,
-            expected_runtime_digest=expected_runtime_digest,
-            trusted_cwd=trusted_cwd,
-            container_id=container_id,
-        )
+        cleanup_failed = not cleanup_owned_resources()
         cleanup_observed_at = time.monotonic()
         (
             container_live_at_wall_deadline,
@@ -1851,20 +3321,17 @@ def _execute_container(
     except Exception as error:
         if not cleanup_attempted:
             cleanup_attempted = True
-            cleanup_failed = not _force_remove_container(
-                runtime=runtime,
-                runtime_parent=runtime_parent,
-                expected_runtime_digest=expected_runtime_digest,
-                trusted_cwd=trusted_cwd,
-                container_id=container_id,
-            )
+            cleanup_failed = not cleanup_owned_resources()
         if cleanup_failed:
             raise CandidateContainerRefused(
                 "container lifecycle failed and daemon cleanup was not confirmed"
             ) from None
         if isinstance(error, CandidateContainerRefused):
             raise
-        raise CandidateContainerRefused("container lifecycle failed closed") from None
+        raise CandidateContainerRefused(
+            "container lifecycle failed closed "
+            f"({type(error).__name__})"
+        ) from None
 
 
 def create_candidate_container_executor(
@@ -1928,7 +3395,16 @@ def create_candidate_container_executor(
         *,
         candidate_artifact_id: str,
         execution_authority_id: str,
+        execution_qualification: Mapping[str, Any],
+        expected_evaluator_bundle_hash: str,
+        expected_evaluator_bundle_id: str,
+        expected_holdout_manifest_id: str,
+        expected_target_id: str,
+        expected_candidate_content_hash: str,
+        expected_implementation_source: bool,
+        expected_implementation_source_hash: str | None,
         image_reference: str,
+        entrypoint: str,
         argv: Sequence[str],
         stdin_text: str = "",
         network_requested: bool = False,
@@ -1937,7 +3413,40 @@ def create_candidate_container_executor(
         authority_id = _require_id(
             execution_authority_id, "execution_authority_id"
         )
+        qualification = _snapshot_execution_qualification(execution_qualification)
+        evaluator_hash = _require_id(expected_evaluator_bundle_hash, 'expected_evaluator_bundle_hash')
+        evaluator_id = _require_id(expected_evaluator_bundle_id, 'expected_evaluator_bundle_id')
+        holdout_id = _require_id(expected_holdout_manifest_id, 'expected_holdout_manifest_id')
+        target_id = _require_id(expected_target_id, "expected_target_id")
+        candidate_content_hash = _require_id(
+            expected_candidate_content_hash,
+            "expected_candidate_content_hash",
+        )
+        implementation_required = _require_boolean(
+            expected_implementation_source,
+            "expected_implementation_source",
+        )
+        implementation_source_hash = expected_implementation_source_hash
+        if (
+            _SHA256.fullmatch(candidate_content_hash) is None
+            or (
+                implementation_required
+                and (
+                    type(implementation_source_hash) is not str
+                    or _SHA256.fullmatch(implementation_source_hash) is None
+                )
+            )
+            or (not implementation_required and implementation_source_hash is not None)
+        ):
+            _refuse("candidate execution hash binding is invalid")
+        if _SHA256.fullmatch(evaluator_hash) is None:
+            _refuse('expected_evaluator_bundle_hash must use sha256:<64 lowercase hex>')
+        if qualification['evaluator_bundle_hash'] != evaluator_hash:
+            _refuse('execution qualification names a different evaluator bundle hash')
+        if qualification['network_policy'] != WireToken.LOWER_DISABLED.value:
+            _refuse('candidate container execution requires a disabled S05 network policy')
         image, image_digest = _parse_image_reference(image_reference)
+        command_entrypoint = _require_entrypoint(entrypoint)
         command_argv = _require_argv(argv)
         if type(stdin_text) is not str:
             _refuse("stdin_text must be a built-in UTF-8 string")
@@ -1953,6 +3462,12 @@ def create_candidate_container_executor(
             _resolve_sync(authority_resolver, authority_id, "execution authority"),
             authority_id=authority_id,
         )
+        if authority.evaluator_bundle_id != evaluator_id:
+            _refuse('execution authority names a different evaluator bundle')
+        if authority.holdout_manifest_id != holdout_id:
+            _refuse('execution authority names a different holdout manifest')
+        if not set(qualification['capability_requirements']).issubset(authority.requested_capabilities):
+            _refuse('execution authority does not cover the qualified capability requirements')
         if authority.profile["network_policy"] != "DENY_ALL":
             _refuse("candidate container execution requires a DENY_ALL network policy")
         if network_requested or "network" in authority.requested_capabilities:
@@ -1963,6 +3478,31 @@ def create_candidate_container_executor(
             trusted_byte_cap=candidate_cap,
             disk_byte_cap=authority.quotas["disk_write_bytes"],
         )
+        if implementation_required:
+            if (
+                not command_argv
+                or command_argv[0] != _IMPLEMENTATION_CONTAINER_PATH
+                or _IMPLEMENTATION_ARCHIVE_PATH
+                not in {path for path, _content in candidate.files}
+            ):
+                _refuse(
+                    "candidate execution is not bound to the admitted implementation source"
+                )
+            _validate_candidate_implementation_binding(
+                candidate,
+                expected_candidate_content_hash=candidate_content_hash,
+                expected_source_hash=implementation_source_hash,
+                expected_target_id=target_id,
+            )
+        else:
+            candidate_files = dict(candidate.files)
+            candidate_bytes = candidate_files.get("candidate.json")
+            if (
+                type(candidate_bytes) is not bytes
+                or f"sha256:{hashlib.sha256(candidate_bytes).hexdigest()}"
+                != candidate_content_hash
+            ):
+                _refuse("candidate bytes differ from the checkpoint admission")
         _permission_guard(authority, candidate.reachable_resource_ids)
         tar_payload, tar_digest = _build_candidate_tar(
             candidate,
@@ -1977,6 +3517,7 @@ def create_candidate_container_executor(
             candidate_tar_digest=tar_digest,
             authority=authority,
             image_digest=image_digest,
+            entrypoint=command_entrypoint,
             argv=command_argv,
             stdin_payload=stdin_payload,
             invocation_nonce=_invocation_nonce(),
@@ -1988,11 +3529,13 @@ def create_candidate_container_executor(
             trusted_cwd=trusted_cwd,
             image_reference=image,
             image_digest=image_digest,
+            entrypoint=command_entrypoint,
             argv=command_argv,
             stdin_payload=stdin_payload,
             stdin_byte_cap=stdin_cap,
             output_byte_cap=output_cap,
             tar_payload=tar_payload,
+            expected_files=candidate.files,
             quotas=authority.quotas,
             container_name=name,
         )

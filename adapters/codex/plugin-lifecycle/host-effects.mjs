@@ -57,6 +57,7 @@ export function createHostEffects({
   revalidatePrivateRoots,
   inspectTree,
   verifyPackageRecord,
+  packageIdentityMatches,
 }) {
   const readHostEffect = (operationId, kind, args, intent, label) => {
     checkDeadline();
@@ -147,13 +148,13 @@ export function createHostEffects({
     "marketplace list",
   ).payload;
 
-  const exactInstalled = (operationId, selector, expectedHash = null) => {
+  const exactInstalled = (operationId, selector, expectedPackage = null) => {
     const found = exactPluginEntry(listPlugins(operationId), selector, { requireRoot: true });
     if (found === null) return null;
     if (!found.enabled) fail(FAILURE.IDENTITY_MISMATCH, "exact selector is disabled");
     const parsed = parseSelector(selector);
     const identity = inspectTree(found.root, { pluginName: parsed.pluginName });
-    if (expectedHash !== null && identity.tree_hash !== expectedHash) {
+    if (expectedPackage !== null && !packageIdentityMatches(identity, expectedPackage)) {
       fail(FAILURE.IDENTITY_MISMATCH, "exact selector package hash differs");
     }
     return { ...found, identity };
@@ -163,7 +164,7 @@ export function createHostEffects({
     const found = exactPluginEntry(listPlugins(operationId), selector, { requireRoot: true });
     if (found === null) return null;
     const identity = inspectTree(found.root, { pluginName: expectedPackage.plugin_name });
-    if (identity.tree_hash !== expectedPackage.package_hash) {
+    if (!packageIdentityMatches(identity, expectedPackage)) {
       fail(FAILURE.HOST_AMBIGUOUS, "lifecycle selector is occupied by a different package");
     }
     return { ...found, identity };
@@ -175,7 +176,7 @@ export function createHostEffects({
     const payloadRoot = path.join(marketplace.root, "plugins", packageRecord.plugin_name);
     const marketplaceBefore = inspectTree(marketplace.root);
     const payload = inspectTree(payloadRoot, { pluginName: packageRecord.plugin_name });
-    if (payload.tree_hash !== packageRecord.package_hash) fail(FAILURE.IDENTITY_MISMATCH, "marketplace payload drifted");
+    if (!packageIdentityMatches(payload, packageRecord)) fail(FAILURE.IDENTITY_MISMATCH, "marketplace payload drifted");
     const prior = exactMarketplaceEntry(listMarketplaces(operationId), marketplace.registration_name);
     if (prior !== null) {
       if (prior.root === null || !sameAbsolutePath(prior.root, marketplace.root)) {
@@ -214,7 +215,7 @@ export function createHostEffects({
     const payloadAfter = inspectTree(payloadRoot, { pluginName: packageRecord.plugin_name });
     const marketplaceAfter = inspectTree(marketplace.root);
     if (
-      payloadAfter.tree_hash !== packageRecord.package_hash ||
+      !packageIdentityMatches(payloadAfter, packageRecord) ||
       marketplaceAfter.tree_hash !== marketplaceBefore.tree_hash
     ) {
       store.resolveEffect({ effectId: effect.effectId, resolution: { status: "MISMATCH" }, diagnostic: readback.diagnostic });
@@ -238,7 +239,7 @@ export function createHostEffects({
     const payload = inspectTree(path.join(marketplace.root, "plugins", packageRecord.plugin_name), {
       pluginName: packageRecord.plugin_name,
     });
-    if (payload.tree_hash !== packageRecord.package_hash) fail(FAILURE.IDENTITY_MISMATCH, "marketplace payload drifted");
+    if (!packageIdentityMatches(payload, packageRecord)) fail(FAILURE.IDENTITY_MISMATCH, "marketplace payload drifted");
     const marketplaceAtDispatch = inspectTree(marketplace.root);
     if (marketplaceAtDispatch.tree_hash !== marketplaceBefore.tree_hash) {
       fail(FAILURE.IDENTITY_MISMATCH, "marketplace changed before host removal");
@@ -302,7 +303,7 @@ export function createHostEffects({
     if (observed !== null) {
       const identity = inspectTree(observed.root, { pluginName: packageRecord.plugin_name });
       const status =
-        identity.tree_hash === packageRecord.package_hash && sameAbsolutePath(observed.root, prior.root)
+        packageIdentityMatches(identity, packageRecord) && sameAbsolutePath(observed.root, prior.root)
           ? "NOT_APPLIED"
           : "MISMATCH";
       store.resolveEffect({ effectId: effect.effectId, resolution: { status }, diagnostic: readback.diagnostic });
@@ -313,7 +314,7 @@ export function createHostEffects({
 
   const addPlugin = (operationId, selector, expectedPackage) => {
     const preserved = inspectTree(expectedPackage.preserved_root, { pluginName: expectedPackage.plugin_name });
-    if (preserved.tree_hash !== expectedPackage.package_hash) fail(FAILURE.STATE_CORRUPT, "preserved package drifted");
+    if (!packageIdentityMatches(preserved, expectedPackage)) fail(FAILURE.STATE_CORRUPT, "preserved package drifted");
     if (exactPluginEntry(listPlugins(operationId), selector) !== null) {
       fail(FAILURE.HOST_AMBIGUOUS, "candidate selector is already occupied");
     }
@@ -336,7 +337,7 @@ export function createHostEffects({
     }
     const parsed = parseSelector(selector);
     const installed = inspectTree(found.root, { pluginName: parsed.pluginName });
-    if (installed.tree_hash !== expectedPackage.package_hash) {
+    if (!packageIdentityMatches(installed, expectedPackage)) {
       store.resolveEffect({
         effectId: effect.effectId,
         resolution: { status: "MISMATCH", observed_package_hash: installed.tree_hash },
@@ -345,7 +346,7 @@ export function createHostEffects({
       fail(FAILURE.IDENTITY_MISMATCH, "added exact selector package hash differs");
     }
     const preservedAfter = inspectTree(expectedPackage.preserved_root, { pluginName: expectedPackage.plugin_name });
-    if (preservedAfter.tree_hash !== expectedPackage.package_hash) {
+    if (!packageIdentityMatches(preservedAfter, expectedPackage)) {
       store.resolveEffect({ effectId: effect.effectId, resolution: { status: "MISMATCH" }, diagnostic: readback.diagnostic });
       fail(FAILURE.STATE_CORRUPT, "preserved package changed during plugin add");
     }
@@ -380,7 +381,7 @@ export function createHostEffects({
       fail(FAILURE.UNSAFE_PATH, "original marketplace source escaped its root");
     }
     const observed = inspectTree(sourceRoot, { pluginName: parsed.pluginName });
-    if (observed.tree_hash !== expectedPackage.package_hash) {
+    if (!packageIdentityMatches(observed, expectedPackage)) {
       fail(FAILURE.IDENTITY_MISMATCH, "original marketplace source drifted from the captured previous package");
     }
   };

@@ -75,11 +75,14 @@ test("g05_surface: no proposed evolution command is projected by the tool surfac
     loaded.proposedCommands.filter((command) => projected.has(command)),
     [],
   );
-  assert.equal(projected.size, 22);
+  assert.equal(projected.size, 24);
 });
 
-test("g05_surface: every available command is one the tool surface projects", () => {
-  const projected = new Set(loaded.projectedCommands.map((row) => row.command));
+test("g05_surface: every available command is on the MCP or installed CLI surface", () => {
+  const projected = new Set([
+    ...loaded.projectedCommands.map((row) => row.command),
+    ...loaded.runtimeCommands.map((row) => row.command),
+  ]);
 
   for (const skill of loaded.surface.skills) {
     for (const command of skill.available_commands) {
@@ -243,9 +246,22 @@ test("g05_surface: the surface declaration is exactly the fields the loader requ
     "denied_authority",
     "membership",
     "parent_skill_id",
+    "runtime_commands",
     "skills",
     "surface_id",
     "surface_version",
+  ]);
+  assert.deepEqual(loaded.surface.runtime_commands, [
+    {
+      command: "evolve setup",
+      mutating: true,
+      title: "Qualify and persist an immutable EvolutionRunSpec",
+    },
+    {
+      command: "evolve run",
+      mutating: true,
+      title: "Execute one existing qualified evolution run",
+    },
   ]);
   for (const skill of loaded.surface.skills) {
     assert.deepEqual(Object.keys(skill).sort(), [

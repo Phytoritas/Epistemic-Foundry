@@ -1,25 +1,33 @@
 """Single authority for which repository files are release-bundle content.
 
-The builder and the validator previously each carried their own copy of the
-selection rules.  A comment on the builder's copy warned that they had to be
-kept in sync or "every local checkout reports a spurious manifest mismatch" --
-which is exactly what happened: `node_modules/` and `.ruff_cache/` were treated
-as shippable, so a clean checkout failed the release gate for reasons that had
-nothing to do with the bundle.
+The builder and the validator both import this module, so they cannot
+disagree about what the bundle is.
 
-Selection has three kinds of rule:
+Membership starts from the files the repository distributes:
 
-1. Unconditional exclusions: installed dependencies, caches, and local state.
-2. Mixed namespaces (`artifacts/`, `.codex/`): a positive rule decides, because
-   these directories hold both authored bundle content and local working files.
-3. Everything else authored in the repository is bundle content.
+* In a Git checkout (the root carries `.git`) the candidates are the tracked
+  files (`git ls-files`).
+  Ignored and untracked material in the working tree -- local notes, run
+  state, caches, stale manifests -- therefore never becomes bundle content,
+  whatever the working tree holds.  Tracked paths contribute their current
+  working-tree bytes.
+* Any other directory, such as an extracted release archive, contributes the
+  files present, because the archive is the bundle.
 
-This module performs no writes and is safe for the read-only validator to
-import.
+Two rules then narrow the candidates:
+
+1. Unconditional exclusions: version control, local agent state, installed
+   dependencies, caches, and the manifest files that cannot hash themselves.
+2. `artifacts/` content ships only at the exact paths the development
+   manifest declares as evidence.
+
+Only `copy_bundle` writes, and only into a destination the caller owns.
 """
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -28,8 +36,7 @@ import yaml
 SELF_EXCLUDED = frozenset({"PACKAGE_MANIFEST.json", "MANIFEST.sha256"})
 
 #: Trees that are never bundle content: version control, local runtime state,
-#: installed dependencies, tool caches, build output, and the implementation
-#: and test trees that the specification bundle does not ship.
+#: installed dependencies, tool caches and build output.
 NON_BUNDLE_PREFIXES: tuple[str, ...] = (
     ".git/",
     ".ai-bridge/",
@@ -41,22 +48,50 @@ NON_BUNDLE_PREFIXES: tuple[str, ...] = (
     "node_modules/",
     "build/",
     "dist/",
-    "docs/architecture/",
-    "src/",
-    "tests/",
 )
-
-#: `.codex/` holds both authored project-agent definitions and local session
-#: state, so membership is decided by an allowlist rather than by the prefix.
-CODEX_BUNDLE_PREFIXES: tuple[str, ...] = (".codex/agents/",)
-
-NON_BUNDLE_FILES = frozenset({".gitignore", "pyproject.toml"})
 
 NON_BUNDLE_SUFFIXES = (".pyc", ".pyo", ".egg-info")
 
 
 class EvidenceDeclarationError(RuntimeError):
     """A declared evidence path cannot be resolved to exact bundle members."""
+
+
+class RepositoryListingError(RuntimeError):
+    """A Git working tree could not report its tracked files."""
+
+
+def is_git_checkout(root: Path) -> bool:
+    """True when `root` is the top of a Git checkout (`.git` directory or worktree file)."""
+    return (root / ".git").exists()
+
+
+def repository_files(root: Path) -> tuple[str, ...]:
+    """Candidate files as sorted repository-relative POSIX paths.
+
+    A Git checkout must list its tracked files.  If Git cannot do so the
+    listing fails instead of falling back to the working tree, because that
+    fallback would admit every ignored local file.
+    """
+    if not is_git_checkout(root):
+        return tuple(
+            sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+        )
+    try:
+        listing = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as cause:
+        raise RepositoryListingError(f"git is required to list tracked files under {root}: {cause}") from cause
+    if listing.returncode != 0:
+        message = listing.stderr.decode("utf-8", errors="replace").strip()
+        raise RepositoryListingError(f"git ls-files failed under {root}: {message}")
+    tracked = {entry for entry in listing.stdout.decode("utf-8").split("\0") if entry}
+    # A tracked path deleted from the working tree is a pending deletion, not
+    # content; directories (submodules) are not files.
+    return tuple(sorted(rel for rel in tracked if (root / rel).is_file()))
 
 
 def load_declared_evidence_paths(repo_root: Path) -> frozenset[str]:
@@ -98,8 +133,6 @@ def is_bundle_path(relative_path: str, *, declared_evidence_paths: frozenset[str
     """Decide membership for one repository-relative POSIX path."""
     if relative_path in SELF_EXCLUDED:
         return False
-    if relative_path in NON_BUNDLE_FILES:
-        return False
     if relative_path.endswith(NON_BUNDLE_SUFFIXES):
         return False
     if any(f"/{marker}" in f"/{relative_path}" for marker in ("__pycache__/", ".pytest_cache/")):
@@ -107,9 +140,6 @@ def is_bundle_path(relative_path: str, *, declared_evidence_paths: frozenset[str
 
     if relative_path.startswith("artifacts/"):
         return relative_path in declared_evidence_paths
-
-    if relative_path.startswith(".codex/"):
-        return any(relative_path.startswith(prefix) for prefix in CODEX_BUNDLE_PREFIXES)
 
     return not any(
         relative_path == prefix.rstrip("/") or relative_path.startswith(prefix)
@@ -120,13 +150,20 @@ def is_bundle_path(relative_path: str, *, declared_evidence_paths: frozenset[str
 def iter_bundle_files(repo_root: Path) -> tuple[Path, ...]:
     """Every bundle file under `repo_root`, deterministically ordered."""
     declared = load_declared_evidence_paths(repo_root)
-    selected = [
-        path
-        for path in repo_root.rglob("*")
-        if path.is_file()
-        and is_bundle_path(
-            path.relative_to(repo_root).as_posix(),
-            declared_evidence_paths=declared,
-        )
-    ]
-    return tuple(sorted(selected, key=lambda item: item.relative_to(repo_root).as_posix()))
+    return tuple(
+        repo_root / rel
+        for rel in repository_files(repo_root)
+        if is_bundle_path(rel, declared_evidence_paths=declared)
+    )
+
+
+def copy_bundle(repo_root: Path, destination: Path) -> tuple[str, ...]:
+    """Copy every bundle file into `destination` and return the copied paths."""
+    copied: list[str] = []
+    for source in iter_bundle_files(repo_root):
+        rel = source.relative_to(repo_root).as_posix()
+        target = destination / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied.append(rel)
+    return tuple(copied)

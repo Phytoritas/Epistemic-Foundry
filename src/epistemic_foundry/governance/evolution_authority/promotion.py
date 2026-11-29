@@ -14,6 +14,8 @@ is a refusal, not a degraded mode.
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Final
@@ -35,6 +37,7 @@ from .models import (
     OUTCOME_UNKNOWN,
     PromotionCommitOutcome,
     PromotionCommitRequest,
+    canonical_authorization_dispatch_hash,
     canonical_request_hash,
 )
 
@@ -219,7 +222,7 @@ def acquire_promotion_commit_lease(payload: Mapping[str, Any]) -> dict[str, Any]
             "action_intent_hash": intent["intent_hash"],
             "run_id": intent["run_id"],
             "node_id": intent["node_id"],
-            "capability": COMMIT_CAPABILITY,
+            WireToken.LOWER_CAPABILITY.value: COMMIT_CAPABILITY,
             "idempotency_key": intent["idempotency_key"],
         }
     )
@@ -262,7 +265,6 @@ def commit_outcome(
     the invocation so the Kernel commits that exact decision.
     """
 
-    _raise_unratified_commit_split()
     request = build_commit_request(payload)
     port = require_commit_port(request.port_binding_id, request.port_binding_hash)
     invocation = request.as_invocation()
@@ -270,26 +272,17 @@ def commit_outcome(
     authorized = (
         dict(decision) if decision is not None else derive_promotion_decision(payload)
     )
-    dispatch = {**invocation, "authorized_promotion_decision": authorized}
-    return require_commit_outcome(request, port.commit_promotion(dispatch))
-
-
-def _raise_unratified_commit_split() -> None:
-    """Refuse effects until C01/C03 bind authorization and G14 independently.
-
-    The canonical port result can bind ``request_hash`` but has no ratified
-    field for the authorization/dispatch digest that also covers the derived
-    PromotionDecision.  Dispatching now would therefore leave the bytes that
-    actually authorize the effect unbound.  The same unresolved C01/C03 split
-    makes the commit authority part of the G14 completion proof it would be
-    helping to certify.  A05 may acquire a lease, but it cannot call the commit
-    port until both contracts are ratified.
-    """
-
-    raise EvolutionAuthorityError(
-        "SPEC_GAP",
-        "G14 authority circularity and the C01/C03 authorization-dispatch "
-        "result binding are not ratified; A05 refuses commit port dispatch",
+    authorization_hash = canonical_authorization_dispatch_hash(invocation, authorized)
+    dispatch = {
+        **invocation,
+        "authorized_promotion_decision": authorized,
+        "authorization_dispatch_hash": authorization_hash,
+    }
+    return require_commit_outcome(
+        request,
+        port.commit_promotion(dispatch),
+        authorization_dispatch_hash=authorization_hash,
+        authorized_promotion_decision=authorized,
     )
 
 
@@ -335,6 +328,11 @@ def derive_promotion_decision(payload: Mapping[str, Any]) -> dict[str, Any]:
             "commit_action_intent_id",
             request.commit_action_intent_id,
             operation.action_intent_id,
+        ),
+        (
+            "commit_action_intent_hash",
+            request.commit_action_intent_hash,
+            operation.action_intent_hash,
         ),
         ("idempotency_key", request.idempotency_key, operation.idempotency_key),
     ):
@@ -384,9 +382,13 @@ def commit_promotion_atomically(payload: Mapping[str, Any]) -> dict[str, Any]:
     identity instead.
     """
 
-    _raise_unratified_commit_split()
     request = build_commit_request(payload)
     decision = derive_promotion_decision(payload)
+    if decision.get("decision") not in {"PROMOTE", "CONDITIONAL"}:
+        raise EvolutionAuthorityError(
+            "PROMOTION_REFUSED",
+            "the atomic promotion commit only accepts a granting PromotionDecision",
+        )
     if decision.get("candidate_id") != request.candidate_id:
         raise EvolutionAuthorityError(
             "COMMIT_RESULT_UNBOUND",

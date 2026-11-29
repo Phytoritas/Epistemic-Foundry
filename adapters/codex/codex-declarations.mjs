@@ -28,10 +28,9 @@ export const PAYLOAD_ROOT = "plugins/epistemic-foundry";
 export const PLUGIN_MANIFEST_PATH = `${PAYLOAD_ROOT}/.codex-plugin/plugin.json`;
 
 /**
- * The adapter's own binding vocabulary, taken from `adapters/codex/README.md`:
- * "A missing hook selects DEGRADED mode; it does not disable kernel gates."
- * DEGRADED is a report, not a refusal: the payload is bound, and the parts of
- * it that cannot run at this revision are named rather than implied.
+ * BOUND means the payload resolves its declared targets. DEGRADED identifies
+ * a missing runtime target for a declared entrypoint. Coverage of each event
+ * is reported separately.
  */
 export const BINDING_STATUS = Object.freeze({ BOUND: "BOUND", DEGRADED: "DEGRADED" });
 
@@ -60,7 +59,7 @@ export const FINDING_CODES = Object.freeze({
   HOOK_HOST_UNDECLARED:
     "the declared adapter host matches no entry the hook gateway declares, so the adapter would bind events to a host the kernel does not know",
   HOOK_REGISTRATION_UNREADABLE:
-    "a hook registration file is not the object shape this adapter requires, and an unreadable registration must never pass as an absent one",
+    "the manifest and adapter disagree on hook files, or a declared registration has an invalid shape",
   HOOK_VERB_AMBIGUOUS:
     "two registrations pass the same hook verb for different event types, so a raw event carrying that verb could not resolve to one event type",
   HOOK_VERB_UNREGISTERED:

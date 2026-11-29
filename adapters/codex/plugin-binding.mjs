@@ -273,7 +273,25 @@ export const parseDispatcherTarget = (source, dispatcherPath) => {
   );
 };
 
-const readRegistrations = (root, declaration, eventTypes) => {
+const readRegistrations = (root, declaration, manifest, eventTypes) => {
+  const manifestHooks = Object.hasOwn(manifest, "hooks") ? [manifest.hooks].flat() : [];
+  const hookFiles = manifestHooks.map((entry) =>
+    requirePayloadRelativePath(
+      typeof entry === "string" && entry.startsWith("./") ? entry.slice(2) : entry,
+      "manifest.hooks",
+      "HOOK_REGISTRATION_UNREADABLE",
+    ),
+  ).sort();
+  if (
+    hookFiles.length !== declaration.hook_files.length ||
+    hookFiles.some((entry, index) => entry !== declaration.hook_files[index])
+  ) {
+    fail("HOOK_REGISTRATION_UNREADABLE", "manifest and adapter hook files differ", {
+      manifest_hook_files: hookFiles,
+      declared_hook_files: declaration.hook_files,
+    });
+  }
+
   const registrations = [];
   for (const relative of declaration.hook_files) {
     const path = posix.join(PAYLOAD_ROOT, relative);
@@ -434,7 +452,7 @@ export const loadCodexBinding = ({ root = REPOSITORY_ROOT } = {}) => {
   );
   const manifest = readManifest(root, declaration);
   const entrypoints = resolveDeclaredEntrypoints(root, declaration, manifest);
-  const registrations = readRegistrations(root, declaration, HOOK_EVENT_TYPES);
+  const registrations = readRegistrations(root, declaration, manifest, HOOK_EVENT_TYPES);
   const verbIndex = deriveVerbIndex(registrations);
   const coverage = deriveCoverage(declaration, registrations, HOOK_EVENT_TYPES, HOOK_COVERAGE);
 

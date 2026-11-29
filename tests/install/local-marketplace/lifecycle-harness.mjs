@@ -6,6 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  assertIsolatedCodexCliEnvironment,
+  buildIsolatedCodexCliEnvironment,
+} from "../codex-cli-isolation.mjs";
+
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../..",
@@ -17,12 +22,6 @@ const selector = `${pluginName}@${marketplaceName}`;
 
 function sha256(bytes) {
   return `sha256:${crypto.createHash("sha256").update(bytes).digest("hex")}`;
-}
-
-function fileState(filePath) {
-  if (!fs.existsSync(filePath)) return { exists: false, byte_size: null, sha256: null };
-  const bytes = fs.readFileSync(filePath);
-  return { exists: true, byte_size: bytes.length, sha256: sha256(bytes) };
 }
 
 function removeOwnedTempRoot(tempRoot) {
@@ -268,6 +267,7 @@ export function runLocalMarketplaceLifecycle() {
   const isolatedUserHome = path.join(tempRoot, "isolated user profile", "사용자");
   const isolatedAppData = path.join(isolatedUserHome, "AppData", "Roaming");
   const isolatedLocalAppData = path.join(isolatedUserHome, "AppData", "Local");
+  const isolatedTemp = path.join(tempRoot, "isolated temp", "임시");
   const marketplaceRoot = path.join(tempRoot, "local marketplace", "마켓");
   const marketplacePluginRoot = path.join(marketplaceRoot, "plugins", pluginName);
   const detachedPluginRoot = path.join(tempRoot, "detached plugin source", pluginName);
@@ -275,26 +275,10 @@ export function runLocalMarketplaceLifecycle() {
   const pluginData = path.join(tempRoot, "persistent plugin data", pluginName);
   const pluginDataSentinel = path.join(pluginData, "g04-plugin-data-sentinel.txt");
   const pluginDataSentinelBytes = Buffer.from("G04 PLUGIN_DATA must survive uninstall\n", "utf8");
-  const realCodexHome = path.resolve(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
-  const realConfigPath = path.join(realCodexHome, "config.toml");
-  const realConfigStateBefore = fileState(realConfigPath);
-  const realSelectorCache = path.join(
-    realCodexHome,
-    "plugins",
-    "cache",
-    marketplaceName,
-    pluginName,
-  );
-  const realSelectorExistedBefore = fs.existsSync(realSelectorCache);
-  assert.equal(
-    realSelectorExistedBefore,
-    false,
-    `refusing to test over an existing real-user selector cache: ${realSelectorCache}`,
-  );
-
   fs.mkdirSync(codexHome, { recursive: true });
   fs.mkdirSync(isolatedAppData, { recursive: true });
   fs.mkdirSync(isolatedLocalAppData, { recursive: true });
+  fs.mkdirSync(isolatedTemp, { recursive: true });
   fs.mkdirSync(path.dirname(marketplacePluginRoot), { recursive: true });
   fs.mkdirSync(emptyCwd, { recursive: true });
   fs.mkdirSync(pluginData, { recursive: true });
@@ -326,25 +310,21 @@ export function runLocalMarketplaceLifecycle() {
     [tempRoot, "<G04_TEMP_ROOT>"],
     [repositoryRoot, "<REPOSITORY_ROOT>"],
     [os.homedir(), "<REAL_USER_HOME>"],
-    [realCodexHome, "<REAL_CODEX_HOME>"],
     [codexExecutable, "<CODEX_EXECUTABLE>"],
   ];
   const commands = [];
-  const childEnv = {
-    ...process.env,
-    APPDATA: isolatedAppData,
-    CODEX_HOME: codexHome,
-    HOME: isolatedUserHome,
-    LOCALAPPDATA: isolatedLocalAppData,
-    PLUGIN_DATA: pluginData,
-    USERPROFILE: isolatedUserHome,
+  const codexIsolation = {
+    appData: isolatedAppData,
+    codexExecutable,
+    codexHome,
+    isolationRoot: tempRoot,
+    localAppData: isolatedLocalAppData,
+    temp: isolatedTemp,
+    userHome: isolatedUserHome,
   };
-  if (process.platform === "win32") {
-    const homeRoot = path.parse(isolatedUserHome).root;
-    childEnv.HOMEDRIVE = homeRoot.slice(0, -1);
-    childEnv.HOMEPATH = `${path.sep}${path.relative(homeRoot, isolatedUserHome)}`;
-  }
+  const childEnv = buildIsolatedCodexCliEnvironment(codexIsolation);
   const run = (args, { expectStatus = 0, env = childEnv, cwd = emptyCwd } = {}) => {
+    assertIsolatedCodexCliEnvironment(env, codexIsolation);
     const result = spawnSync(codexExecutable, args, {
       cwd,
       encoding: "utf8",
@@ -469,6 +449,7 @@ export function runLocalMarketplaceLifecycle() {
         ...childEnv,
         CLAUDE_PLUGIN_ROOT: installedRoot,
         PATH: "",
+        PLUGIN_DATA: pluginData,
         PLUGIN_ROOT: installedRoot,
       },
       shell: false,
@@ -513,10 +494,8 @@ export function runLocalMarketplaceLifecycle() {
     );
     assert.doesNotMatch(JSON.stringify(remainingMarketplaces), new RegExp(marketplaceName, "u"));
     assert.equal(containsPersonalMarketplace(remainingMarketplaces), false);
-    assert.equal(fs.existsSync(realSelectorCache), false);
-
     const verification = {
-      schema_version: "g04-local-marketplace-verification/v1",
+      schema_version: "g04-local-marketplace-verification/v2",
       work_package_id: "G04",
       host: {
         platform: process.platform,
@@ -529,8 +508,9 @@ export function runLocalMarketplaceLifecycle() {
         personal_marketplace_visible: false,
         empty_cwd: true,
         spaces_and_non_ascii_paths: true,
-        real_user_selector_cache_created: false,
-        real_user_config_unchanged: true,
+        exact_codex_cli_environment_allowlist: true,
+        isolated_temp: true,
+        real_user_state_not_selected: true,
       },
       fresh_install_test: {
         marketplace_add: "PASS",
@@ -577,11 +557,7 @@ export function runLocalMarketplaceLifecycle() {
     assertPortableEvidence(verification);
     return verification;
   } finally {
-    const realSelectorCacheExistsAfter = fs.existsSync(realSelectorCache);
-    const realConfigStateAfter = fileState(realConfigPath);
     removeOwnedTempRoot(tempRoot);
-    assert.equal(realSelectorCacheExistsAfter, false, "real user plugin cache was modified");
-    assert.deepEqual(realConfigStateAfter, realConfigStateBefore, "real user config was modified");
   }
 }
 

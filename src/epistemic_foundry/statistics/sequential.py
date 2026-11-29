@@ -11,7 +11,7 @@ result whose stated significance is arithmetically wrong.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..contracts import validate_artifact
 from ..domain.hashing import hash_excluding
@@ -34,6 +34,28 @@ class SequentialBudgetExhausted(RuntimeError):
 SPEND_FIELD = "spent"
 
 
+def stable_binary64_sum(values: Iterable[float]) -> float:
+    """Return one cross-runtime compensated binary64 sum.
+
+    Python 3.12's built-in ``sum`` uses an accuracy-improved algorithm for
+    floats, whereas JavaScript's ``Array.reduce`` is a left fold.  Evolution
+    checkpoints cross that runtime boundary, so their alpha accounting uses the
+    explicitly specified Neumaier compensation below in both implementations.
+    """
+    total = 0.0
+    compensation = 0.0
+    for raw_value in values:
+        value = float(raw_value)
+        candidate = total + value
+        if abs(total) >= abs(value):
+            compensation += (total - candidate) + value
+        else:
+            compensation += (value - candidate) + total
+        total = candidate
+    result = total + compensation
+    return 0.0 if result == 0.0 else result
+
+
 def remaining_alpha(initial_budget: float, entries: Sequence[Mapping[str, Any]]) -> float:
     """Budget left after the recorded looks.
 
@@ -41,7 +63,9 @@ def remaining_alpha(initial_budget: float, entries: Sequence[Mapping[str, Any]])
     a naive comparison, which is the arithmetic that lets an over-spent run keep
     testing.
     """
-    spent = sum(float(entry.get(SPEND_FIELD, 0.0)) for entry in entries)
+    spent = stable_binary64_sum(
+        float(entry.get(SPEND_FIELD, 0.0)) for entry in entries
+    )
     return max(initial_budget - spent, 0.0)
 
 
@@ -71,8 +95,10 @@ def build_sequential_ledger(
             "for interim analysis, so repeated looks are unaccounted peeking"
         )
 
-    spent = sum(float(entry.get(SPEND_FIELD, 0.0)) for entry in entries)
-    if spent > initial_budget + 1e-12:
+    spent = stable_binary64_sum(
+        float(entry.get(SPEND_FIELD, 0.0)) for entry in entries
+    )
+    if spent > initial_budget:
         raise SequentialBudgetExhausted(
             f"looks spent {spent:.6f} of a {initial_budget:.6f} budget; a result computed past "
             "the budget has an arithmetically wrong significance"

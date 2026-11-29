@@ -57,6 +57,11 @@ CANONICAL_GATE_IDS: tuple[str, ...] = (
     "G13_HUMAN_POLICY_APPROVAL",
     "G14_ATOMIC_PROMOTION_COMMIT",
 )
+# G14 attests the transaction after it has committed.  It therefore cannot be
+# an input to the PromotionDecision that the same transaction records.  The
+# immutable decision binds the complete pre-commit eligibility proof (G00-G13);
+# reconciliation binds that decision and the transaction records into G14.
+PROMOTION_ELIGIBILITY_GATE_IDS: tuple[str, ...] = CANONICAL_GATE_IDS[:-1]
 NON_GRANTING_DECISIONS = frozenset({"REJECT", "UNDERDETERMINED", "BLOCKED"})
 
 # Highest requested level at which A05 permits a substantive gate check to be
@@ -233,7 +238,9 @@ class PromotionRequest:
     artifact_receipt_ids: tuple[str, ...]
     effect_receipt_id: str
     request_action_intent_id: str
+    request_action_intent_hash: str
     commit_action_intent_id: str
+    commit_action_intent_hash: str
     policy_bundle_hash: str
     idempotency_key: str
     parliament_adjudication_id: str | None
@@ -257,7 +264,13 @@ class PromotionRequest:
 
 
 def _replication_ceiling(status: str) -> str:
-    if status in {"NOT_RUN", "PARTIAL", "INCONCLUSIVE", "BLOCKED"}:
+    # A run that never attempted independent replication has not crossed the
+    # empirical boundary.  It may still carry a literature- or
+    # simulation-screened conditional result, but it must not acquire the
+    # EMPIRICALLY_TESTED label merely because replication was out of scope.
+    if status in {"NOT_RUN", "BLOCKED"}:
+        return PromotionLevel.VALIDATION_SCREENED
+    if status in {"PARTIAL", "INCONCLUSIVE"}:
         return PromotionLevel.EMPIRICALLY_TESTED
     if status == "FAILED":
         return PromotionLevel.LITERATURE_GROUNDED
@@ -366,15 +379,18 @@ def _missing_requirements(request: PromotionRequest) -> list[str]:
 
 def _validate_gate_decisions(request: PromotionRequest) -> None:
     decisions = tuple(request.gate_decisions)
-    if len(decisions) != len(CANONICAL_GATE_IDS):
+    if len(decisions) != len(PROMOTION_ELIGIBILITY_GATE_IDS):
         raise PromotionRefused(
-            "gate_decisions must contain exactly one structured decision for G00-G14"
+            "gate_decisions must contain exactly one structured pre-commit "
+            "decision for G00-G13"
         )
 
     policy_versions: set[str] = set()
     artifact_ids: set[str] = set()
     requested_rank = _level_rank(request.requested_level, field_name="requested_level")
-    for expected_gate_id, decision in zip(CANONICAL_GATE_IDS, decisions, strict=True):
+    for expected_gate_id, decision in zip(
+        PROMOTION_ELIGIBILITY_GATE_IDS, decisions, strict=True
+    ):
         try:
             validate_artifact("gate-decision", dict(decision))
         except ContractViolation as exc:
@@ -436,7 +452,7 @@ def _validate_gate_decisions(request: PromotionRequest) -> None:
 
     if len(policy_versions) != 1 or "None" in policy_versions or "" in policy_versions:
         raise PromotionRefused(
-            "all G00-G14 GateDecisions must bind one explicit policy_version"
+            "all G00-G13 GateDecisions must bind one explicit policy_version"
         )
 
 
@@ -453,8 +469,10 @@ def _validate_request(request: PromotionRequest) -> None:
         raise PromotionRefused("candidate_revision must be >= 1")
     if request.hard_gate_status not in {"PASS", "FAIL", "PARTIAL"}:
         raise PromotionRefused(f"unknown hard_gate_status {request.hard_gate_status!r}")
-    if tuple(request.gate_decision_ids) != CANONICAL_GATE_IDS:
-        raise PromotionRefused("gate_decision_ids must be the canonical ordered G00-G14 set")
+    if tuple(request.gate_decision_ids) != PROMOTION_ELIGIBILITY_GATE_IDS:
+        raise PromotionRefused(
+            "gate_decision_ids must be the canonical ordered pre-commit G00-G13 set"
+        )
     _validate_gate_decisions(request)
     if not request.promotion_pack_artifact_ids or not request.artifact_receipt_ids:
         raise PromotionRefused("promotion pack and resolving ArtifactReceipt IDs are required")
@@ -511,9 +529,51 @@ def decide_promotion(request: PromotionRequest) -> dict[str, Any]:
             else "independent replication FAILED; promotion request rejected without demotion"
         ]
     elif missing:
-        decision = "UNDERDETERMINED"
-        granted = None
-        reasons = missing
+        replication_not_run = "independent replication has not run"
+        unresolved_beyond_replication = [
+            item for item in missing if item != replication_not_run
+        ]
+        # v1 research runs intentionally stop before independent empirical
+        # replication.  When every other authority and evidence requirement is
+        # satisfied, represent that truthful boundary as a lower CONDITIONAL
+        # grant.  The caller must name the evidence-backed lower level; absence
+        # of that explicit choice remains UNDERDETERMINED.
+        if (
+            request.replication_status == "NOT_RUN"
+            and not unresolved_beyond_replication
+            and request.conditional_grant_level is not None
+        ):
+            current_rank = _level_rank(
+                request.current_level, field_name="current_level"
+            )
+            requested_rank = _level_rank(
+                request.requested_level, field_name="requested_level"
+            )
+            grant_rank = _level_rank(
+                request.conditional_grant_level,
+                field_name="conditional_grant_level",
+            )
+            ceiling_rank = _level_rank(ceiling, field_name="promotion_ceiling")
+            if not current_rank < grant_rank < requested_rank:
+                raise PromotionRefused(
+                    "NOT_RUN conditional promotion requires "
+                    "current_level < granted_level < requested_level"
+                )
+            if grant_rank > ceiling_rank:
+                raise PromotionRefused(
+                    "NOT_RUN conditional grant exceeds the deterministic "
+                    "replication/policy ceiling"
+                )
+            decision = "CONDITIONAL"
+            granted = request.conditional_grant_level
+            reasons = [
+                f"independent replication is NOT_RUN; the evidence-backed "
+                f"ceiling limits this decision to {granted}"
+            ]
+        else:
+            decision = "UNDERDETERMINED"
+            granted = None
+            reasons = missing
     else:
         requested_rank = _level_rank(request.requested_level, field_name="requested_level")
         ceiling_rank = _level_rank(ceiling, field_name="promotion_ceiling")
@@ -579,7 +639,9 @@ def decide_promotion(request: PromotionRequest) -> dict[str, Any]:
         "artifact_receipt_ids": list(request.artifact_receipt_ids),
         "effect_receipt_id": request.effect_receipt_id,
         "request_action_intent_id": request.request_action_intent_id,
+        "request_action_intent_hash": request.request_action_intent_hash,
         "commit_action_intent_id": request.commit_action_intent_id,
+        "commit_action_intent_hash": request.commit_action_intent_hash,
         "policy_bundle_hash": request.policy_bundle_hash,
         "idempotency_key": request.idempotency_key,
         "parliament_adjudication_id": request.parliament_adjudication_id or ABSENT_REFERENCE,
@@ -648,8 +710,10 @@ def validate_promotion_decision_semantics(
     )
     if decision.get("idempotency_key") != expected_key:
         raise PromotionRefused("PromotionDecision idempotency_key composition mismatch")
-    if tuple(decision.get("gate_decision_ids", ())) != CANONICAL_GATE_IDS:
-        raise PromotionRefused("PromotionDecision does not contain canonical ordered G00-G14")
+    if tuple(decision.get("gate_decision_ids", ())) != PROMOTION_ELIGIBILITY_GATE_IDS:
+        raise PromotionRefused(
+            "PromotionDecision does not contain canonical ordered pre-commit G00-G13"
+        )
     required_authority_fields: list[str] = []
     if requested_rank > _level_rank(PromotionLevel.CANDIDATE, field_name="threshold"):
         required_authority_fields.extend(

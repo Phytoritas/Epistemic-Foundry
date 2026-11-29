@@ -30,6 +30,7 @@ export const putJsonArtifact = (
     actorId = "SVC-F03-fixture",
     actorType = "service",
     createdAt = "2026-07-29T02:00:00.000Z",
+    validationResults = null,
   },
 ) => {
   const bytes = Buffer.from(`${JSON.stringify(document)}\n`, "utf8");
@@ -54,7 +55,7 @@ export const putJsonArtifact = (
       createdBy: { actorId, actorType },
       receiptId,
       schemaRef,
-      validationResults: [
+      validationResults: validationResults ?? [
         { check: "canonical_schema_validation", status: "PASS", details: schemaRef },
       ],
     },
@@ -115,6 +116,17 @@ export const registerClassification = (
     receiptId: `AR-F03-classification-${suffix}`,
     schemaRef: "schemas/epistemic-work-classification.schema.json",
     artifactType: "epistemic_work_classification",
+    // The real F01 committer writes exactly this row
+    // (classification-committer.mjs:383). A fixture that mints a different
+    // check name lets the gate demand something production never produces,
+    // which is how the IDLE gate came to be satisfiable only by fixtures.
+    validationResults: [
+      {
+        check: "epistemic_work_classification_contract",
+        status: "PASS",
+        details: artifact.classification_hash,
+      },
+    ],
   });
   return { artifact, registration };
 };

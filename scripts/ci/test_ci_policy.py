@@ -22,6 +22,7 @@ FIXTURE_FILES = (
     "uv.lock",
     "toolchains/toolchain-lock.json",
     "toolchains/python-build-constraints.txt",
+    "tests/recovery/state/test_postgres_backup_restore.py",
 )
 
 
@@ -133,6 +134,34 @@ class PolicyMutationTests(unittest.TestCase):
             "cross-platform job env keys must match the reviewed allowlist exactly"
         )
 
+    def test_runner_context_in_job_env_is_rejected(self) -> None:
+        # GitHub Actions rejects a run before any job starts when job-level env
+        # references the runner context; both validators must catch it first.
+        self.mutate(
+            '      NPM_CONFIG_FUND: "false"\n',
+            (
+                '      NPM_CONFIG_FUND: "false"\n'
+                "      UV_CACHE_DIR: ${{ runner.temp }}/efoundry-cache/uv\n"
+            ),
+        )
+        self.assert_matrix_rejects(
+            "cross-platform env references context 'runner', "
+            "which GitHub Actions does not provide there"
+        )
+        self.assert_cache_rejects()
+
+    def test_windows_default_shell_is_rejected(self) -> None:
+        self.mutate("        shell: bash\n", "        shell: pwsh\n")
+        self.assert_matrix_rejects(
+            "cross-platform job defaults must set every run step shell to bash"
+        )
+
+    def test_floating_npm_version_is_rejected(self) -> None:
+        self.mutate("npm install --global npm@11.6.2", "npm install --global npm@latest")
+        self.assert_matrix_rejects(
+            "Install pinned npm step must contain exactly the reviewed command sequence"
+        )
+
     def test_reviewed_step_custom_shell_is_rejected(self) -> None:
         self.mutate(
             "      - name: Run Python regression suite\n",
@@ -205,6 +234,42 @@ class PolicyMutationTests(unittest.TestCase):
     def test_missing_lock_input_is_rejected(self) -> None:
         self.mutate("'uv.lock', ", "")
         self.assert_cache_rejects()
+
+    def test_missing_cache_directory_export_is_rejected(self) -> None:
+        self.mutate(
+            '          echo "UV_CACHE_DIR=${{ runner.temp }}/efoundry-cache/uv" >> "$GITHUB_ENV"\n',
+            "",
+        )
+        self.assert_cache_rejects()
+
+    def test_docker_test_deselected_without_linux_coverage_is_rejected(self) -> None:
+        self.mutate(
+            "pytest tests/recovery/state/test_postgres_backup_restore.py -p no:cacheprovider",
+            "pytest tests/recovery -p no:cacheprovider --co",
+        )
+        self.assert_matrix_rejects(
+            "linux-docker-integration Run Linux Docker integration tests step must "
+            "contain exactly the reviewed command sequence"
+        )
+
+    def test_docker_job_removal_is_rejected(self) -> None:
+        text = self.workflow_path.read_text(encoding="utf-8")
+        anchor = "\n  linux-docker-integration:\n"
+        self.assertIn(anchor, text)
+        self.workflow_path.write_text(
+            text.split(anchor, 1)[0] + "\n", encoding="utf-8", newline="\n"
+        )
+        self.assert_matrix_rejects("missing jobs.linux-docker-integration")
+
+    def test_unpinned_postgres_image_is_rejected(self) -> None:
+        self.mutate(
+            "docker pull pgvector/pgvector@sha256:",
+            "docker pull pgvector/pgvector:latest # sha256:",
+        )
+        self.assert_matrix_rejects(
+            "linux-docker-integration Pull pinned PostgreSQL image step must "
+            "contain exactly the reviewed command sequence"
+        )
 
     def test_prefix_restore_is_rejected(self) -> None:
         anchor = "          enableCrossOsArchive: false\n"

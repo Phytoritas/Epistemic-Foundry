@@ -47,12 +47,15 @@ from scripts.build.canonical_registry import materialize as materializer
 #:     snapshot:                    sha256:b662a542b2afe9d8310f3bd9edd895bd1e0eddb6e39c72e43b650a0cc22a6484
 #: [3] document-registration field_sources: sha256:296b248948480b1ff248243cd4265b40b98a12968770a2903c43649f6b3dbe20
 #:     snapshot:                    sha256:2e5b0ff2081eba59b3a7b9dd655ca491c1f3660817ccb62079cf93bac46eed57
-#: [4] retrieval-candidate identity exclusion_policy — current, below.
+#: [4] retrieval-candidate identity exclusion_policy.
+#: [5] evolution/Shinka runtime contracts.
+#: [6] CouncilBrief dependency-auditor role.
+#: [7] PromotionDecision 14+1 G14 split and canonical commit transport — current.
 EXPECTED_SOURCE_BUNDLE_HASH = (
-    "sha256:7cf181912ceed6fdc0df0895b9eb5968f2ce6089577fc0069042229e28d9c7ff"
+    "sha256:e43bdeeeb17446fa344a6b9fbd49c6dae24a4451f6a21e436c086b8d79c0aa13"
 )
 EXPECTED_SNAPSHOT_BUNDLE_HASH = (
-    "sha256:a3075d0adab4e0b9cf485728a9064051879d1a5eb6df6ab759a5e24976a87cdd"
+    "sha256:411d9848689fe82193cdd83f14e699be778d578c09da971c72f80c7e059058eb"
 )
 
 
@@ -99,7 +102,7 @@ def test_source_projection_is_current_and_complete() -> None:
     result = verify_projection(repo_root())
     assert result == {
         "destination": str(repo_root() / "src" / "epistemic_foundry" / "_canonical"),
-        "expected_file_count": 129,
+        "expected_file_count": 130,
         "extra": [],
         "mismatches": [],
         "missing": [],
@@ -109,16 +112,16 @@ def test_source_projection_is_current_and_complete() -> None:
 
 def test_default_registry_uses_verified_package_resources() -> None:
     registry = default_registry()
-    assert len(registry.names()) == 127
-    assert registry.manifest["resource_count"] == 128
-    assert registry.manifest["schema_count"] == 127
+    assert len(registry.names()) == 128
+    assert registry.manifest["resource_count"] == 129
+    assert registry.manifest["schema_count"] == 128
     assert registry.manifest["openapi_document_count"] == 1
     assert registry.openapi_text().startswith("openapi: 3.1.1\n")
 
 
 def test_registry_v2_binds_source_snapshot_paths_and_projection_tool() -> None:
     manifest, resources = build_registry_document(repo_root())
-    assert len(resources) == 128
+    assert len(resources) == 129
     assert manifest["schema_version"] == REGISTRY_SCHEMA_VERSION == 2
     assert manifest["registry_format_version"] == REGISTRY_FORMAT_VERSION
     assert manifest["source_bundle_hash"] == EXPECTED_SOURCE_BUNDLE_HASH
@@ -127,7 +130,7 @@ def test_registry_v2_binds_source_snapshot_paths_and_projection_tool() -> None:
     assert manifest["source_revision"] == EXPECTED_SOURCE_BUNDLE_HASH
     assert manifest["projection_tool_identity"] == PROJECTION_TOOL_IDENTITY
     assert manifest["projection_tool_version"] == PROJECTION_TOOL_VERSION
-    assert manifest["file_count"] == manifest["resource_count"] == 128
+    assert manifest["file_count"] == manifest["resource_count"] == 129
     assert all(
         entry["source_path"] == entry["package_path"] == entry["relative_path"]
         for entry in manifest["resources"]
@@ -143,7 +146,7 @@ def test_runtime_accepts_registry_v2_external_projection(tmp_path: Path) -> None
         registry.manifest["projected_snapshot_bundle_hash"]
         == EXPECTED_SNAPSHOT_BUNDLE_HASH
     )
-    assert len(registry.names()) == 127
+    assert len(registry.names()) == 128
 
 
 def test_returned_document_mutation_cannot_change_later_validation() -> None:
@@ -160,7 +163,7 @@ def test_returned_manifest_nested_mutation_cannot_change_registry_state() -> Non
     manifest = registry.manifest
     manifest["resources"].clear()
     manifest["openapi_document_count"] = 0
-    assert registry.manifest["resource_count"] == 128
+    assert registry.manifest["resource_count"] == 129
     assert registry.manifest["openapi_document_count"] == 1
     assert registry.openapi_text().startswith("openapi: 3.1.1\n")
 

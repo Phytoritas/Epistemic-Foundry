@@ -32,6 +32,7 @@ const STRING_CHAR_CODE_AT = Function.prototype.call.bind(String.prototype.charCo
 const STRING_STARTS_WITH = Function.prototype.call.bind(String.prototype.startsWith);
 const STRING_TO_LOWER_CASE = Function.prototype.call.bind(String.prototype.toLowerCase);
 const IS_PROXY = utilTypes.isProxy;
+const IS_PROMISE = utilTypes.isPromise;
 const BUFFER_IS_BUFFER = Buffer.isBuffer;
 const PLAIN_OBJECT_PROTOTYPE = Object.prototype;
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/u;
@@ -53,7 +54,48 @@ const OBJECT_ENTRIES = OBJECT_FREEZE([ARTIFACTS_DIRECTORY, CONTENT_FILE]);
 const REGISTRATION_ENTRIES = OBJECT_FREEZE([MANIFEST_FILE, RECEIPTS_DIRECTORY]);
 const ROOT_ENTRIES = OBJECT_FREEZE([STAGING_DIRECTORY, HEX_DIRECTORY]);
 const MAX_METADATA_BYTES = 1024 * 1024;
+// The read cache is keyed by file identity, and a file whose timestamps change
+// without its bytes changing produces a new key while the old one stays
+// reachable. Over a long-lived process that is unbounded growth, so the cache
+// keeps a bounded number of most-recently-used entries and evicts the oldest.
+// Eviction only costs a reread; it can never change a verdict.
+//
+// The bound cannot be a single constant. One whole-tree validation touches
+// three entries per artifact - the content facts, the manifest, and at least
+// one receipt - and it touches them in a fixed order. A bound smaller than
+// that pass makes the pass evict its own earlier entries before it can reach
+// them again, so the next pass starts cold and every pass pays full byte
+// reads. The cache does not degrade gradually at that point; it stops working.
+//
+// Measured on one byte-identical tree with only this bound varied:
+//   60 artifacts,  bound 64    -> 224.5 ms per warm validation
+//   60 artifacts,  bound 4096  ->  45.0 ms   (5.0x)
+//  500 artifacts,  bound 1024  -> 1874.1 ms
+//  500 artifacts,  bound 4096  ->  768.2 ms
+//  500 artifacts,  bound 16384 ->  600.0 ms  (3.1x against 1024)
+//
+// So the bound is raised to whatever the most recent full pass actually needed,
+// with headroom for the identity churn described above, and it is still a
+// bound: it only ever tracks observed work, it is clamped by a hard ceiling, and
+// exceeding the ceiling still evicts. A store larger than the ceiling loses the
+// cache exactly as it does today, which is a slow read and never a wrong one.
+const MIN_DOCUMENT_CACHE_ENTRIES = 4096;
+const MAX_DOCUMENT_CACHE_ENTRIES = 1024 * 1024;
+// Entries a single validation pass can touch per artifact, plus slack for a
+// file whose identity changed without its bytes changing.
+const DOCUMENT_CACHE_ENTRIES_PER_ARTIFACT = 8;
 const MUTATION_LOCK_TIMEOUT_MS = 5000;
+// Whole-tree validation is asked two different questions and they need
+// different evidence. An ordinary read asks which artifacts are registered and
+// may reuse facts derived from a file whose identity still looks unchanged.
+// Opening a store, checking its integrity, and admitting a mutation ask
+// whether the bytes on disk are the bytes their content address claims, and
+// that question exists precisely to catch the case where the identity still
+// looks unchanged and only the bytes are wrong. Those callers must go back to
+// the bytes.
+const TREE_VALIDATION_CACHED = "TREE_VALIDATION_CACHED";
+const TREE_VALIDATION_FROM_BYTES = "TREE_VALIDATION_FROM_BYTES";
+const TREE_VALIDATION_ADMISSION = "TREE_VALIDATION_ADMISSION";
 const MUTATION_LOCK_WAIT_MS = 5;
 const STAGING_HANDOFF_RETRY_LIMIT = 8;
 const MUTATION_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
@@ -121,6 +163,31 @@ const deepFreeze = (value) => {
     }
   }
   return OBJECT_FREEZE(value);
+};
+
+// A read snapshot must not silently accept a callback that keeps running
+// after the scope closes, so an awaitable result is refused rather than
+// unwrapped. Proxies are treated as thenable because their `then` trap
+// cannot be inspected without invoking user code.
+const isThenable = (value) => {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function")
+  ) {
+    return false;
+  }
+  if (IS_PROXY(value) || IS_PROMISE(value)) return true;
+  let current = value;
+  while (current !== null) {
+    if (IS_PROXY(current)) return true;
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(current, "then");
+    if (descriptor !== undefined) {
+      if (!OBJECT_HAS_OWN(descriptor, "value")) return true;
+      return typeof descriptor.value === "function";
+    }
+    current = OBJECT_GET_PROTOTYPE_OF(current);
+  }
+  return false;
 };
 
 const hasOnlyCanonicalUnicode = (value) => {
@@ -213,6 +280,67 @@ const cloneStringArray = (value, label) => {
       fail("INVALID_INPUT", `${label} must not be sparse or accessor-backed`);
     }
     result[index] = requireString(descriptor.value, `${label}[${index}]`, { allowEmpty: true });
+  }
+  return result;
+};
+
+const rethrowBatchItemError = (error, details) => {
+  if (!(error instanceof ArtifactStoreError)) throw error;
+  const priorDetails =
+    error.details !== null &&
+    typeof error.details === "object" &&
+    !ARRAY_IS_ARRAY(error.details) &&
+    !IS_PROXY(error.details)
+      ? error.details
+      : {};
+  throw new ArtifactStoreError(error.code, error.message, {
+    ...priorDetails,
+    ...details,
+  });
+};
+
+const diagnosticBatchId = (value) =>
+  typeof value === "string" && value.length <= 512 && hasOnlyCanonicalUnicode(value)
+    ? value
+    : null;
+
+const cloneBoundedIdArray = (value, label, idKey) => {
+  if (!ARRAY_IS_ARRAY(value) || IS_PROXY(value)) {
+    fail("INVALID_INPUT", `${label} must be an array`);
+  }
+  const keys = REFLECT_OWN_KEYS(value);
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(value, String(index));
+    if (
+      descriptor === undefined ||
+      !descriptor.enumerable ||
+      !OBJECT_HAS_OWN(descriptor, "value")
+    ) {
+      fail("INVALID_INPUT", `${label} must be dense and contain only data elements`);
+    }
+  }
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    if (key === "length") continue;
+    if (
+      typeof key !== "string" ||
+      !/^(?:0|[1-9][0-9]*)$/u.test(key) ||
+      Number(key) >= value.length
+    ) {
+      fail("INVALID_INPUT", `${label} cannot contain non-element properties`);
+    }
+  }
+  const result = new Array(value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    const candidate = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(value, String(index)).value;
+    try {
+      result[index] = requireBoundedId(candidate, `${label}[${index}]`);
+    } catch (error) {
+      rethrowBatchItemError(error, {
+        [idKey]: diagnosticBatchId(candidate),
+        requestIndex: index,
+      });
+    }
   }
   return result;
 };
@@ -556,6 +684,55 @@ const buildDocuments = (bytes, metadata) => {
   });
 };
 
+const clonePutEntries = (value) => {
+  if (!ARRAY_IS_ARRAY(value) || IS_PROXY(value)) {
+    fail("INVALID_INPUT", "artifact batch must be an array");
+  }
+  const keys = REFLECT_OWN_KEYS(value);
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(value, String(index));
+    if (
+      descriptor === undefined ||
+      !descriptor.enumerable ||
+      !OBJECT_HAS_OWN(descriptor, "value")
+    ) {
+      fail("INVALID_INPUT", "artifact batch must be dense and contain only data elements");
+    }
+  }
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    if (key === "length") continue;
+    if (
+      typeof key !== "string" ||
+      !/^(?:0|[1-9][0-9]*)$/u.test(key) ||
+      Number(key) >= value.length
+    ) {
+      fail("INVALID_INPUT", "artifact batch cannot contain non-element properties");
+    }
+  }
+  const entries = new Array(value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    try {
+      const entry = requirePlainObject(
+        OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(value, String(index)).value,
+        `artifact batch[${index}]`,
+        ["bytes", "metadata"],
+      );
+      const content = copyBytes(readDataProperty(entry, "bytes"));
+      entries[index] = OBJECT_FREEZE({
+        content,
+        documents: buildDocuments(
+          content,
+          normalizeMetadata(readDataProperty(entry, "metadata")),
+        ),
+      });
+    } catch (error) {
+      rethrowBatchItemError(error, { requestIndex: index });
+    }
+  }
+  return OBJECT_FREEZE(entries);
+};
+
 const normalizeRootPath = (rootPath) => {
   const candidate = requireString(rootPath, "rootPath");
   if (STRING_STARTS_WITH(candidate, "file:")) {
@@ -717,6 +894,186 @@ const parseCanonicalDocument = (bytes, label) => {
     fail(`${label}_NON_CANONICAL`, `${label} bytes are not canonical JSON`);
   }
   return document;
+};
+
+// A published file is never rewritten in place by this store: every mutation
+// stages a new file and commits it by rename. So when a path still resolves to
+// the same inode, at the same length, with the same nanosecond mtime and
+// ctime, and is still a lone regular file, the bytes are *presumed* to be the
+// ones this process already read.
+//
+// Presumed, not proven, and the distinction is load-bearing. On Windows an
+// unprivileged same-account writer can rewrite a file in place and restore
+// every one of those fields with `SetFileInformationByHandle(FileBasicInfo)`.
+// This key is therefore a staleness check, not a tamper check, and nothing in
+// this file should be read as claiming otherwise.
+//
+// That is an honest boundary rather than a gap, because tamper-resistance
+// against the launching account is not a property this store can have. The
+// same account can delete a published record and republish the same artifact
+// and receipt IDs over different bytes using nothing but the public API, after
+// which every validation here — including `checkIntegrity` — correctly reports
+// an intact tree. What the store detects is *incoherence*: bytes that do not
+// match the address they are filed under. What it cannot detect is a writer
+// who rebuilds a coherent tree. See `docs/cache_contract.md`.
+//
+// The key still carries more than (dev, ino, size, mtime). Renaming a file
+// away and hard-linking it back leaves all four identical while changing
+// `nlink` to 2 and advancing `ctime`, and `secureReadFile` must reject that.
+// Including both fields keeps a cache hit strictly narrower than the read it
+// replaces.
+//
+// Only the decoded document is cached. Every binding check — the artifact key,
+// the content hash, the locator, the byte size, the manifest hash, the receipt
+// seal — is recomputed against the caller's digest on each validation, so the
+// cache can never carry a stale verdict about how a document relates to bytes.
+const documentCacheKey = (candidate, label, stats) =>
+  `${label}\u0000${candidate}\u0000${stats.dev}\u0000${stats.ino}\u0000${stats.size}\u0000${stats.mtimeNs}\u0000${stats.ctimeNs}`;
+
+const cacheableDocumentIdentity = (candidate) => {
+  let stats;
+  try {
+    stats = withTransientFsRetry(() => lstatSync(candidate, { bigint: true }));
+  } catch {
+    // A stat failure is not a cache decision. The uncached read path reports
+    // the typed error for an unavailable file.
+    return null;
+  }
+  if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) return null;
+  if (stats.dev === 0n || stats.ino === 0n) return null;
+  if (typeof stats.mtimeNs !== "bigint" || typeof stats.ctimeNs !== "bigint") return null;
+  return stats;
+};
+
+// Each store's cache carries its own bound, sized to the tree that store
+// actually validates. It is kept beside the cache rather than inside it so the
+// cache stays an ordinary Map for every reader, and it is per-instance so two
+// stores over the same root never influence one another's bound.
+//
+// The bound only ever grows within a store's lifetime. A shrinking tree leaves
+// a larger bound behind, which costs nothing but retained identity-keyed
+// entries that can no longer match any file, and the hard ceiling still caps
+// the memory.
+const documentCacheLimits = new WeakMap();
+
+const documentCacheLimit = (cache) =>
+  documentCacheLimits.get(cache) ?? MIN_DOCUMENT_CACHE_ENTRIES;
+
+const raiseDocumentCacheLimit = (cache, observedArtifacts) => {
+  if (!Number.isSafeInteger(observedArtifacts) || observedArtifacts <= 0) return;
+  const wanted = Math.min(
+    MAX_DOCUMENT_CACHE_ENTRIES,
+    Math.max(
+      MIN_DOCUMENT_CACHE_ENTRIES,
+      observedArtifacts * DOCUMENT_CACHE_ENTRIES_PER_ARTIFACT,
+    ),
+  );
+  if (wanted > documentCacheLimit(cache)) documentCacheLimits.set(cache, wanted);
+};
+
+// Reading through the cache also refreshes recency, so the entries that
+// survive eviction are the ones a validation pass keeps touching.
+const cacheLookup = (cache, key) => {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+};
+
+const cacheStore = (cache, key, value) => {
+  cache.delete(key);
+  cache.set(key, value);
+  const limit = documentCacheLimit(cache);
+  while (cache.size > limit) {
+    // Map iterates in insertion order, so the first key is the least recently
+    // used one. Dropping it only forces the next read to go to disk.
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+};
+
+const readCanonicalDocument = (candidate, label, cache) => {
+  if (cache === undefined) {
+    return parseCanonicalDocument(
+      secureReadFile(candidate, { maximumBytes: MAX_METADATA_BYTES }),
+      label,
+    );
+  }
+  const stats = cacheableDocumentIdentity(candidate);
+  if (stats === null) {
+    // No usable identity, so read and validate the file exactly as an uncached
+    // store would. `secureReadFile` still rejects a hard link, a symbolic link,
+    // or a file that changes under the read.
+    return parseCanonicalDocument(
+      secureReadFile(candidate, { maximumBytes: MAX_METADATA_BYTES }),
+      label,
+    );
+  }
+  const key = documentCacheKey(candidate, label, stats);
+  const hit = cacheLookup(cache, key);
+  if (hit !== undefined) return hit;
+  const document = parseCanonicalDocument(
+    secureReadFile(candidate, { maximumBytes: MAX_METADATA_BYTES }),
+    label,
+  );
+  // Re-derive the identity after the read. If the file moved underneath the
+  // read, the second key differs and nothing is stored, so a later validation
+  // cannot inherit a document that was never proven to sit at that identity.
+  const settled = cacheableDocumentIdentity(candidate);
+  if (settled !== null && documentCacheKey(candidate, label, settled) === key) {
+    cacheStore(cache, key, document);
+  }
+  return document;
+};
+
+// A committed content object is write-once for the same reason a manifest is:
+// bytes are staged under a new name and published by rename, never rewritten
+// in place. Whole-tree validation nevertheless re-reads and re-hashes every
+// object on every read API, which is the single largest remaining cost on the
+// read path — measured at 41.2 ms of a 101.7 ms cached 60-object validation,
+// against 0.11 ms for the SHA-256 itself. The expense is the file I/O, not the
+// digest.
+//
+// What integrity actually needs from those bytes is two derived facts: the
+// digest they produce and how many of them there are. Both are cached under
+// the same file-identity key the document cache uses, so a hit means the file
+// is still the same lone inode at the same size with the same nanosecond mtime
+// and ctime. The comparison against the content address the directory claims
+// still runs on every validation, so an object filed under the wrong address
+// is rejected exactly as before; the cache can only skip re-deriving a digest,
+// never the check that the digest matches.
+//
+// Payload bytes are deliberately not retained. A caller that asks for the
+// bytes gets a real read, so this cannot turn the store into a memory image of
+// every artifact it has ever validated.
+const CONTENT_FACTS_LABEL = "ARTIFACT_CONTENT_FACTS";
+
+const readContentFacts = (candidate) => {
+  const bytes = secureReadFile(candidate);
+  return deepFreeze({ byteSize: bytes.length, digestHex: sha256Buffer(bytes) });
+};
+
+const verifiedContentFacts = (candidate, cache) => {
+  if (cache === undefined) return readContentFacts(candidate);
+  const stats = cacheableDocumentIdentity(candidate);
+  // Without a trustworthy identity - a hard link, a symbolic link, a missing
+  // file - fall through to the read so `secureReadFile` reports the typed
+  // rejection it always would.
+  if (stats === null) return readContentFacts(candidate);
+  const key = documentCacheKey(candidate, CONTENT_FACTS_LABEL, stats);
+  const hit = cacheLookup(cache, key);
+  if (hit !== undefined) return hit;
+  const facts = readContentFacts(candidate);
+  // Re-derive the identity after the read. If the file moved underneath it the
+  // second key differs and nothing is stored, so a later validation cannot
+  // inherit facts that were never proven to sit at that identity.
+  const settled = cacheableDocumentIdentity(candidate);
+  if (settled !== null && documentCacheKey(candidate, CONTENT_FACTS_LABEL, settled) === key) {
+    cacheStore(cache, key, facts);
+  }
+  return facts;
 };
 
 const exactObjectKeys = (value, expected, label) => {
@@ -896,26 +1253,31 @@ const sortedDirectoryEntries = (candidate, code, details = undefined) => {
   }
 };
 
-const isTransientWindowsStagingError = (error) =>
-  process.platform === "win32" &&
-  error instanceof Error &&
-  (error.code === "EPERM" || error.code === "EACCES");
-
 const waitForStagingHandoff = () => {
   Atomics.wait(MUTATION_WAIT_ARRAY, 0, 0, MUTATION_LOCK_WAIT_MS);
 };
 
-// Under concurrent multi-worker access on Windows, an idempotent read/stat/open
-// against a committed, write-once record can momentarily fail with a transient
-// sharing violation (EPERM/EACCES/EBUSY) while another worker holds a fleeting
-// handle on the parent directory during a commit rename. These are safe to
-// retry within the same bounded handoff budget already used for staging scans;
-// genuine errors (ENOENT, integrity mismatches) are not in this set and still
-// surface immediately, so no integrity invariant is weakened.
+// Under concurrent multi-worker access on Windows, an idempotent read, stat,
+// open or directory removal against a committed, write-once record can
+// momentarily fail with a transient sharing violation while another worker -
+// or an external scanner - holds a fleeting handle nearby. Windows surfaces
+// that contention as EPERM, EACCES or EBUSY depending on which layer refuses,
+// and which one appears is not under this store's control: a handle opened
+// without FILE_SHARE_DELETE makes a directory removal fail with EBUSY where
+// the same contention elsewhere yields EPERM. All three are safe to retry
+// within the bounded handoff budget. Genuine errors (ENOENT, integrity
+// mismatches) are not in this set and still surface immediately, so no
+// integrity invariant is weakened.
 const isTransientWindowsFsError = (error) =>
   process.platform === "win32" &&
   error instanceof Error &&
   (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY");
+
+// The staging scans once accepted only EPERM and EACCES. An EBUSY handoff then
+// became a hard ARTIFACT_STORE_STRUCTURE_INVALID and pushed a healthy store
+// into SAFE_MODE, which is exactly the intermittent failure observed under
+// concurrent readers. They share one definition so the two cannot drift again.
+const isTransientWindowsStagingError = isTransientWindowsFsError;
 
 const withTransientFsRetry = (operation) => {
   let lastError;
@@ -1107,6 +1469,7 @@ const validateReceiptDocument = ({
 const validateRegistrationDirectory = ({
   artifactKey,
   digestHex,
+  documentCache,
   recordByteSize,
   registrationPath,
 }) => {
@@ -1130,11 +1493,10 @@ const validateRegistrationDirectory = ({
       entries: names,
     });
   }
-  const manifest = parseCanonicalDocument(
-    secureReadFile(path.join(registrationPath, MANIFEST_FILE), {
-      maximumBytes: MAX_METADATA_BYTES,
-    }),
+  const manifest = readCanonicalDocument(
+    path.join(registrationPath, MANIFEST_FILE),
     "ARTIFACT_MANIFEST",
+    documentCache,
   );
   validateManifestShape(manifest);
   if (artifactKeyForId(manifest.artifact_id) !== artifactKey) {
@@ -1175,11 +1537,10 @@ const validateRegistrationDirectory = ({
         entry: receiptNames[index],
       });
     }
-    const receipt = parseCanonicalDocument(
-      secureReadFile(path.join(receiptsPath, receiptNames[index]), {
-        maximumBytes: MAX_METADATA_BYTES,
-      }),
+    const receipt = readCanonicalDocument(
+      path.join(receiptsPath, receiptNames[index]),
       "ARTIFACT_RECEIPT",
+      documentCache,
     );
     receipts.push(
       validateReceiptDocument({
@@ -1216,7 +1577,11 @@ const validateRegistrationDirectory = ({
   });
 };
 
-const validateObjectDirectory = (recordPath, digestHex, { includeBytes = false } = {}) => {
+const validateObjectDirectory = (
+  recordPath,
+  digestHex,
+  { contentFactsCache = undefined, documentCache = undefined, includeBytes = false } = {},
+) => {
   const openedRecord = requireDirectory(recordPath, "ARTIFACT_RECORD_STRUCTURE_INVALID");
   const names = sortedDirectoryEntries(recordPath, "ARTIFACT_RECORD_STRUCTURE_INVALID", {
     digest: digestHex,
@@ -1232,12 +1597,27 @@ const validateObjectDirectory = (recordPath, digestHex, { includeBytes = false }
       entries: names,
     });
   }
-  const content = secureReadFile(path.join(recordPath, CONTENT_FILE));
-  const actualDigest = sha256Buffer(content);
-  if (actualDigest !== digestHex) {
+  // Only a caller that wants the payload pays for reading it. Whole-tree
+  // validation needs the digest and the byte count, and both may come from the
+  // identity-keyed cache when the file still looks like the one already read.
+  //
+  // These two branches must not be collapsed into a single
+  // `verifiedContentFacts` call, however redundant the ternary looks. When the
+  // caller asked for the payload, the digest has to be derived from the bytes
+  // that are about to be handed back, not from a cache. Collapsing them means
+  // `readArtifact` returns bytes whose digest was never checked against them,
+  // and the comparison below degrades into a cached constant matched against
+  // the directory name.
+  const contentPath = path.join(recordPath, CONTENT_FILE);
+  const content = includeBytes ? secureReadFile(contentPath) : null;
+  const facts =
+    content === null
+      ? verifiedContentFacts(contentPath, contentFactsCache)
+      : { byteSize: content.length, digestHex: sha256Buffer(content) };
+  if (facts.digestHex !== digestHex) {
     fail("ARTIFACT_HASH_MISMATCH", "artifact bytes do not match their content address", {
       expected: schemaDigest(digestHex),
-      actual: schemaDigest(actualDigest),
+      actual: schemaDigest(facts.digestHex),
     });
   }
   const artifactsPath = path.join(recordPath, ARTIFACTS_DIRECTORY);
@@ -1264,7 +1644,8 @@ const validateObjectDirectory = (recordPath, digestHex, { includeBytes = false }
       validateRegistrationDirectory({
         artifactKey: artifactKeys[index],
         digestHex,
-        recordByteSize: content.length,
+        documentCache,
+        recordByteSize: facts.byteSize,
         registrationPath: path.join(artifactsPath, artifactKeys[index]),
       }),
     );
@@ -1285,7 +1666,7 @@ const validateObjectDirectory = (recordPath, digestHex, { includeBytes = false }
     });
   }
   return deepFreeze({
-    bytes: includeBytes ? Buffer.from(content) : null,
+    bytes: content === null ? null : Buffer.from(content),
     digestHex,
     registrations: deepFreeze(registrations),
   });
@@ -1377,6 +1758,10 @@ export class ContentAddressedArtifactStore {
   #mode;
   #safeModeReason;
   #closed;
+  #readOnly;
+  #readSnapshot;
+  #readSnapshotDepth;
+  #documentCache;
 
   constructor(token, fields) {
     if (token !== CONSTRUCTOR_TOKEN) {
@@ -1392,6 +1777,12 @@ export class ContentAddressedArtifactStore {
     this.#mode = fields.mode;
     this.#safeModeReason = fields.safeModeReason;
     this.#closed = fields.closed ?? false;
+    this.#readOnly = fields.readOnly ?? false;
+    this.#readSnapshot = null;
+    this.#readSnapshotDepth = 0;
+    // Instance-local, so two stores over the same root never share a decoded
+    // document, and a closed or safe-mode store never hands one back.
+    this.#documentCache = new Map();
   }
 
   static open(rootPath) {
@@ -1421,7 +1812,10 @@ export class ContentAddressedArtifactStore {
         mode: ARTIFACT_STORE_MODE.ACTIVE,
         safeModeReason: null,
       });
-      const result = store.#validateTree();
+      // Opening is the store's first and only unconditional statement about
+      // the tree it found on disk, so it reads and hashes every object rather
+      // than seeding itself from facts it has not verified in this process.
+      const result = store.#validateTree(TREE_VALIDATION_FROM_BYTES);
       if (!result.ok) return store.#safe(result.code, result.details);
       return store;
     } catch (error) {
@@ -1441,6 +1835,75 @@ export class ContentAddressedArtifactStore {
         mode: ARTIFACT_STORE_MODE.SAFE_MODE,
         safeModeReason: deepFreeze({ code, details }),
         closed: true,
+      });
+    }
+  }
+
+  static openReadOnly(rootPath) {
+    const resolvedRoot = normalizeRootPath(rootPath);
+    const objectsRoot = path.join(resolvedRoot, HEX_DIRECTORY);
+    const stagingRoot = path.join(resolvedRoot, STAGING_DIRECTORY);
+    try {
+      const rootStats = requireDirectory(
+        resolvedRoot,
+        "ARTIFACT_STORE_ROOT_LINK_DENIED",
+      );
+      const realRoot = realpathSync.native(resolvedRoot);
+      const comparableResolved =
+        process.platform === "win32" ? STRING_TO_LOWER_CASE(resolvedRoot) : resolvedRoot;
+      const comparableReal =
+        process.platform === "win32" ? STRING_TO_LOWER_CASE(realRoot) : realRoot;
+      if (comparableResolved !== comparableReal) {
+        fail(
+          "ARTIFACT_STORE_ROOT_LINK_DENIED",
+          "artifact store root must not resolve through a link",
+        );
+      }
+      const objectsStats = requireDirectory(
+        objectsRoot,
+        "ARTIFACT_STORE_STRUCTURE_INVALID",
+      );
+      const stagingStats = requireDirectory(
+        stagingRoot,
+        "ARTIFACT_STORE_STRUCTURE_INVALID",
+      );
+      const store = new ContentAddressedArtifactStore(CONSTRUCTOR_TOKEN, {
+        rootPath: resolvedRoot,
+        objectsRoot,
+        stagingRoot,
+        rootIdentity: pathIdentity(rootStats),
+        objectsIdentity: pathIdentity(objectsStats),
+        stagingIdentity: pathIdentity(stagingStats),
+        mode: ARTIFACT_STORE_MODE.ACTIVE,
+        safeModeReason: null,
+        readOnly: true,
+      });
+      // Same reasoning as the writable open: a store's first statement about
+      // the tree is made from the bytes on disk, not from cached facts.
+      const result = store.#validateTree(TREE_VALIDATION_FROM_BYTES);
+      if (!result.ok) return store.#safe(result.code, result.details);
+      return store;
+    } catch (error) {
+      if (error instanceof ArtifactStoreError && error.code === "INVALID_INPUT") {
+        throw error;
+      }
+      const code = error instanceof ArtifactStoreError
+        ? error.code
+        : "ARTIFACT_STORE_OPEN_FAILED";
+      const details = error instanceof ArtifactStoreError
+        ? error.details
+        : { cause: error instanceof Error ? error.code ?? error.name : "unknown" };
+      return new ContentAddressedArtifactStore(CONSTRUCTOR_TOKEN, {
+        rootPath: resolvedRoot,
+        objectsRoot,
+        stagingRoot,
+        rootIdentity: null,
+        objectsIdentity: null,
+        stagingIdentity: null,
+        mode: ARTIFACT_STORE_MODE.SAFE_MODE,
+        safeModeReason: deepFreeze({ code, details }),
+        closed: true,
+        readOnly: true,
       });
     }
   }
@@ -1473,10 +1936,30 @@ export class ContentAddressedArtifactStore {
 
   putArtifact(bytes, metadata) {
     this.#assertReadable();
+    if (this.#readOnly) {
+      fail("ARTIFACT_STORE_READ_ONLY", "artifact store is open read-only");
+    }
     const content = copyBytes(bytes);
     const normalizedMetadata = normalizeMetadata(metadata);
     const documents = buildDocuments(content, normalizedMetadata);
     return this.#withMutationLock(() => this.#putUnderLock(content, documents));
+  }
+
+  /**
+   * Publish a logical artifact set under one mutation lock and admission scan.
+   *
+   * Each member has the same immutable conflict and reconciliation semantics as
+   * `putArtifact`. Publication remains sequential and therefore recoverably
+   * partial on a later member failure, exactly like calling `putArtifact` in a
+   * loop; the difference is that a growing D03 tree is authenticated once.
+   */
+  putArtifacts(entries) {
+    this.#assertReadable();
+    if (this.#readOnly) {
+      fail("ARTIFACT_STORE_READ_ONLY", "artifact store is open read-only");
+    }
+    const requests = clonePutEntries(entries);
+    return this.#withMutationLock(() => this.#putBatchUnderLock(requests));
   }
 
   readObject(reference) {
@@ -1489,27 +1972,72 @@ export class ContentAddressedArtifactStore {
   readArtifact(artifactId) {
     this.#assertReadable();
     const id = requireBoundedId(artifactId, "artifactId");
-    const tree = this.#validatedTreeOrFail();
-    const registration = tree.artifacts.find((entry) => entry.manifest.artifact_id === id);
-    if (registration === undefined) {
-      fail("ARTIFACT_NOT_FOUND", "artifact registration does not exist", { artifactId: id });
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    return this.#readArtifactFromTree(tree, id, new Map());
+  }
+
+  readArtifacts(artifactIds) {
+    this.#assertReadable();
+    const ids = cloneBoundedIdArray(artifactIds, "artifactIds", "artifactId");
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    const registrationsById = new Map(
+      tree.artifacts.map((entry) => [entry.manifest.artifact_id, entry]),
+    );
+    const recordsByDigest = new Map();
+    const bytes = new Array(ids.length);
+    for (let index = 0; index < ids.length; index += 1) {
+      try {
+        bytes[index] = this.#readArtifactFromTree(
+          tree,
+          ids[index],
+          recordsByDigest,
+          registrationsById,
+        );
+      } catch (error) {
+        rethrowBatchItemError(error, {
+          artifactId: ids[index],
+          requestIndex: index,
+        });
+      }
     }
-    const record = this.#readValidatedObject(registration.digestHex, { includeBytes: true });
-    const current = record.registrations.find((entry) => entry.manifest.artifact_id === id);
-    if (current === undefined || !sameDocument(current.manifest, registration.manifest)) {
-      this.#failSafe(
-        "ARTIFACT_BINDING_CHANGED_DURING_READ",
-        "artifact registration changed before its bytes were resolved",
-        { artifactId: id },
-      );
+    return OBJECT_FREEZE(bytes);
+  }
+
+  readArtifactEntries(artifactIds) {
+    this.#assertReadable();
+    const ids = cloneBoundedIdArray(artifactIds, "artifactIds", "artifactId");
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    const registrationsById = new Map(
+      tree.artifacts.map((entry) => [entry.manifest.artifact_id, entry]),
+    );
+    const recordsByDigest = new Map();
+    const entries = new Array(ids.length);
+    for (let index = 0; index < ids.length; index += 1) {
+      try {
+        const bytes = this.#readArtifactFromTree(
+          tree,
+          ids[index],
+          recordsByDigest,
+          registrationsById,
+        );
+        entries[index] = deepFreeze({
+          bytes,
+          manifest: registrationsById.get(ids[index]).manifest,
+        });
+      } catch (error) {
+        rethrowBatchItemError(error, {
+          artifactId: ids[index],
+          requestIndex: index,
+        });
+      }
     }
-    return Buffer.from(record.bytes);
+    return OBJECT_FREEZE(entries);
   }
 
   readManifest(artifactId) {
     this.#assertReadable();
     const id = requireBoundedId(artifactId, "artifactId");
-    const tree = this.#validatedTreeOrFail();
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
     const registration = tree.artifacts.find((entry) => entry.manifest.artifact_id === id);
     if (registration === undefined) {
       fail("ARTIFACT_NOT_FOUND", "artifact registration does not exist", { artifactId: id });
@@ -1520,7 +2048,7 @@ export class ContentAddressedArtifactStore {
   readReceipt(receiptId) {
     this.#assertReadable();
     const id = requireBoundedId(receiptId, "receiptId");
-    const tree = this.#validatedTreeOrFail();
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
     const entry = tree.receipts.find((candidate) => candidate.receipt.receipt_id === id);
     if (entry === undefined) {
       fail("ARTIFACT_RECEIPT_NOT_FOUND", "artifact receipt does not exist", { receiptId: id });
@@ -1531,56 +2059,69 @@ export class ContentAddressedArtifactStore {
   resolveReceipt(receiptId) {
     this.#assertReadable();
     const id = requireBoundedId(receiptId, "receiptId");
-    const tree = this.#validatedTreeOrFail();
-    const entry = tree.receipts.find((candidate) => candidate.receipt.receipt_id === id);
-    if (entry === undefined) {
-      fail("ARTIFACT_RECEIPT_NOT_FOUND", "artifact receipt does not exist", { receiptId: id });
-    }
-    const record = this.#readValidatedObject(entry.digestHex, { includeBytes: true });
-    const currentRegistration = record.registrations.find(
-      (candidate) => candidate.manifest.artifact_id === entry.manifest.artifact_id,
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    return this.#resolveReceiptFromTree(tree, id, new Map());
+  }
+
+  resolveReceipts(receiptIds) {
+    this.#assertReadable();
+    const ids = cloneBoundedIdArray(receiptIds, "receiptIds", "receiptId");
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    const receiptsById = new Map(
+      tree.receipts.map((entry) => [entry.receipt.receipt_id, entry]),
     );
-    const currentReceipt = currentRegistration?.receipts.find(
-      (candidate) => candidate.receipt_id === id,
-    );
-    if (
-      currentRegistration === undefined ||
-      currentReceipt === undefined ||
-      !sameDocument(currentRegistration.manifest, entry.manifest) ||
-      !sameDocument(currentReceipt, entry.receipt)
-    ) {
-      this.#failSafe(
-        "ARTIFACT_BINDING_CHANGED_DURING_READ",
-        "artifact receipt changed before its bytes were resolved",
-        { receiptId: id },
-      );
+    const recordsByDigest = new Map();
+    const resolved = new Array(ids.length);
+    for (let index = 0; index < ids.length; index += 1) {
+      try {
+        resolved[index] = this.#resolveReceiptFromTree(
+          tree,
+          ids[index],
+          recordsByDigest,
+          receiptsById,
+        );
+      } catch (error) {
+        rethrowBatchItemError(error, {
+          receiptId: ids[index],
+          requestIndex: index,
+        });
+      }
     }
-    return deepFreeze({
-      artifactId: entry.manifest.artifact_id,
-      bytes: Buffer.from(record.bytes),
-      contentHash: entry.manifest.content_hash,
-      createdBy: entry.receipt.created_by,
-      manifest: entry.manifest,
-      receipt: entry.receipt,
-      schemaRef: entry.receipt.schema_ref,
-    });
+    return OBJECT_FREEZE(resolved);
   }
 
   enumerateArtifacts() {
     this.#assertReadable();
-    const tree = this.#validatedTreeOrFail();
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
     return deepFreeze(tree.artifacts.map((entry) => entry.manifest));
   }
 
   enumerateReceipts() {
     this.#assertReadable();
-    const tree = this.#validatedTreeOrFail();
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
     return deepFreeze(tree.receipts.map((entry) => entry.receipt));
   }
 
   checkIntegrity() {
     this.#assertAvailable();
-    const result = this.#validateTree();
+    // Asking whether the store is intact is the one question a cache must not
+    // answer. Ordinary reads may reuse facts derived from a file that still
+    // has the same inode, size and timestamps, but an integrity check exists
+    // precisely to catch the case where that premise is false - a same-length
+    // in-place overwrite, storage-level corruption, a careless restore. Those
+    // leave the identity looking unchanged and only the bytes wrong, so this
+    // rereads and rehashes every object.
+    //
+    // What this answers is whether the tree is *coherent*: whether every
+    // object's bytes hash to the address it is filed under and every binding
+    // resolves. It is not an attestation that the tree is the one that was
+    // published. A writer in the launching OS account can delete a record and
+    // republish the same artifact and receipt IDs over different bytes through
+    // the public API, and this will correctly report `ok` afterwards, because
+    // the resulting tree really is coherent. Detecting that would require a
+    // root of trust outside the filesystem, which this store does not have and
+    // does not claim.
+    const result = this.#validateTree(TREE_VALIDATION_FROM_BYTES);
     if (!result.ok) this.#enterSafeMode(result.code, result.details);
     return deepFreeze({
       artifactCount: result.artifacts?.length ?? 0,
@@ -1592,18 +2133,144 @@ export class ContentAddressedArtifactStore {
     });
   }
 
+  /**
+   * Run `callback` against a single validated view of the store.
+   *
+   * Without this scope every read validates the whole tree again, so one
+   * logical operation that resolves N artifacts re-reads and re-hashes the
+   * entire store N times. The snapshot validates once at entry, keeps the
+   * exact same verdict for the duration, and revalidates the store identity
+   * on exit so a concurrent writer cannot be masked by the reuse.
+   *
+   * Mutations are denied inside the scope: a snapshot describes a fixed tree,
+   * and letting a writer publish underneath it would make later reads in the
+   * same scope answer from a stale view.
+   */
+  readSnapshot(callback) {
+    this.#assertReadable();
+    if (typeof callback !== "function" || utilTypes.isProxy(callback)) {
+      fail("INVALID_INPUT", "read snapshot callback must be a function");
+    }
+    if (this.#readSnapshotDepth > 0) {
+      fail(
+        "ARTIFACT_READ_SNAPSHOT_NESTED",
+        "artifact read snapshots cannot be nested",
+      );
+    }
+    const tree = this.#validatedTreeOrFail(TREE_VALIDATION_CACHED);
+    this.#readSnapshot = tree;
+    this.#readSnapshotDepth = 1;
+    let result;
+    try {
+      result = callback();
+      if (isThenable(result)) {
+        fail(
+          "ARTIFACT_READ_SNAPSHOT_ASYNC_DENIED",
+          "read snapshot callbacks must be synchronous",
+        );
+      }
+    } finally {
+      this.#readSnapshot = null;
+      this.#readSnapshotDepth = 0;
+    }
+    // The snapshot only stays trustworthy while the store keeps the identity
+    // it was validated under. Re-assert it so a swapped or relinked root is
+    // reported instead of silently accepted through the reused view.
+    this.#assertReadable();
+    return result;
+  }
+
   close() {
+    if (this.#readSnapshotDepth > 0) {
+      fail(
+        "ARTIFACT_READ_SNAPSHOT_MUTATION_DENIED",
+        "the artifact store cannot be closed inside a read snapshot",
+      );
+    }
     this.#closed = true;
+    this.#documentCache.clear();
   }
 
   #putUnderLock(content, documents) {
-    const tree = this.#validatedTreeOrFail();
+    // Publishing is a write against whatever is really on disk, so admission
+    // is answered from the bytes rather than from cached facts. The scan
+    // decides whether an ID is already bound to different bytes and whether
+    // the object already exists; if a committed object is corrupt, the correct
+    // outcome is to refuse and enter safe mode, not to lay a new record on top
+    // of a tree whose integrity was assumed rather than checked.
+    //
+    // Documents may still come from the cache: this is not an integrity
+    // statement handed to a caller, and every reused document is re-checked
+    // against the digest of the bytes just read. See `#validateTree`.
+    const tree = this.#mutableAdmissionTree(
+      this.#validatedTreeOrFail(TREE_VALIDATION_ADMISSION),
+    );
+    return this.#putOneUnderLock(content, documents, tree).result;
+  }
+
+  #putBatchUnderLock(requests) {
+    const tree = this.#mutableAdmissionTree(
+      this.#validatedTreeOrFail(TREE_VALIDATION_ADMISSION),
+    );
+    const results = new Array(requests.length);
+    for (let index = 0; index < requests.length; index += 1) {
+      const request = requests[index];
+      try {
+        const outcome = this.#putOneUnderLock(
+          request.content,
+          request.documents,
+          tree,
+        );
+        results[index] = outcome.result;
+        this.#replaceAdmissionObject(tree, outcome.object);
+      } catch (error) {
+        rethrowBatchItemError(error, {
+          artifactId: request.documents.manifest.artifact_id,
+          receiptId: request.documents.receipt.receipt_id,
+          requestIndex: index,
+        });
+      }
+    }
+    return OBJECT_FREEZE(results);
+  }
+
+  #mutableAdmissionTree(tree) {
+    return {
+      artifacts: [...tree.artifacts],
+      objects: [...tree.objects],
+      receipts: [...tree.receipts],
+    };
+  }
+
+  #replaceAdmissionObject(tree, object) {
+    tree.objects = tree.objects.filter((entry) => entry.digestHex !== object.digestHex);
+    tree.artifacts = tree.artifacts.filter((entry) => entry.digestHex !== object.digestHex);
+    tree.receipts = tree.receipts.filter((entry) => entry.digestHex !== object.digestHex);
+    tree.objects.push(object);
+    for (const registration of object.registrations) {
+      tree.artifacts.push({
+        artifactKey: registration.artifactKey,
+        digestHex: object.digestHex,
+        manifest: registration.manifest,
+      });
+      for (const receipt of registration.receipts) {
+        tree.receipts.push({
+          digestHex: object.digestHex,
+          manifest: registration.manifest,
+          receipt,
+        });
+      }
+    }
+  }
+
+  #putOneUnderLock(content, documents, tree) {
     const artifactEntry = tree.artifacts.find(
       (entry) => entry.manifest.artifact_id === documents.manifest.artifact_id,
     );
     const receiptEntry = tree.receipts.find(
       (entry) => entry.receipt.receipt_id === documents.receipt.receipt_id,
     );
+    const objectEntry = tree.objects.find((entry) => entry.digestHex === documents.digestHex);
     if (artifactEntry !== undefined && artifactEntry.digestHex !== documents.digestHex) {
       fail("ARTIFACT_ID_CONFLICT", "artifact ID is already bound to different bytes", {
         artifactId: documents.manifest.artifact_id,
@@ -1621,40 +2288,67 @@ export class ContentAddressedArtifactStore {
           receiptId: documents.receipt.receipt_id,
         });
       }
-      return this.#resultForDocuments(documents, {
-        artifactStatus: "EXISTING",
-        objectStatus: "EXISTING",
-        receiptStatus: "EXISTING",
-      });
+      return {
+        object: objectEntry,
+        result: this.#resultForDocuments(
+          documents,
+          {
+            artifactStatus: "EXISTING",
+            objectStatus: "EXISTING",
+            receiptStatus: "EXISTING",
+          },
+          objectEntry,
+        ),
+      };
     }
     if (artifactEntry !== undefined && !sameDocument(artifactEntry.manifest, documents.manifest)) {
       fail("ARTIFACT_IMMUTABLE_CONFLICT", "artifact ID already has different immutable metadata", {
         artifactId: documents.manifest.artifact_id,
       });
     }
-    const objectEntry = tree.objects.find((entry) => entry.digestHex === documents.digestHex);
     if (objectEntry === undefined) {
-      this.#publishObject(content, documents);
-      return this.#resultForDocuments(documents, {
-        artifactStatus: "CREATED",
-        objectStatus: "CREATED",
-        receiptStatus: "CREATED",
-      });
+      const object = this.#publishObject(content, documents);
+      return {
+        object,
+        result: this.#resultForDocuments(
+          documents,
+          {
+            artifactStatus: "CREATED",
+            objectStatus: "CREATED",
+            receiptStatus: "CREATED",
+          },
+          object,
+        ),
+      };
     }
     if (artifactEntry === undefined) {
-      this.#publishRegistration(documents);
-      return this.#resultForDocuments(documents, {
-        artifactStatus: "CREATED",
-        objectStatus: "EXISTING",
-        receiptStatus: "CREATED",
-      });
+      const object = this.#publishRegistration(documents);
+      return {
+        object,
+        result: this.#resultForDocuments(
+          documents,
+          {
+            artifactStatus: "CREATED",
+            objectStatus: "EXISTING",
+            receiptStatus: "CREATED",
+          },
+          object,
+        ),
+      };
     }
-    this.#publishReceipt(documents, artifactEntry.manifest);
-    return this.#resultForDocuments(documents, {
-      artifactStatus: "EXISTING",
-      objectStatus: "EXISTING",
-      receiptStatus: "CREATED",
-    });
+    const object = this.#publishReceipt(documents, artifactEntry.manifest);
+    return {
+      object,
+      result: this.#resultForDocuments(
+        documents,
+        {
+          artifactStatus: "EXISTING",
+          objectStatus: "EXISTING",
+          receiptStatus: "CREATED",
+        },
+        object,
+      ),
+    };
   }
 
   #publishObject(content, documents) {
@@ -1693,7 +2387,7 @@ export class ContentAddressedArtifactStore {
       committed = true;
       fsyncDirectory(this.#stagingRoot);
       fsyncDirectory(prefixPath);
-      validateObjectDirectory(finalPath, documents.digestHex);
+      return validateObjectDirectory(finalPath, documents.digestHex);
     } catch (error) {
       this.#cleanupStageAfterFailure(stagePath, error, { committed });
     }
@@ -1733,7 +2427,7 @@ export class ContentAddressedArtifactStore {
       rmdirSync(stagePath);
       fsyncDirectory(this.#stagingRoot);
       fsyncDirectory(artifactsPath);
-      validateObjectDirectory(recordPath, documents.digestHex);
+      return validateObjectDirectory(recordPath, documents.digestHex);
     } catch (error) {
       this.#cleanupStageAfterFailure(stagePath, error, { committed });
     }
@@ -1775,7 +2469,7 @@ export class ContentAddressedArtifactStore {
       rmdirSync(stagePath);
       fsyncDirectory(this.#stagingRoot);
       fsyncDirectory(receiptsPath);
-      validateObjectDirectory(recordPath, documents.digestHex);
+      return validateObjectDirectory(recordPath, documents.digestHex);
     } catch (error) {
       this.#cleanupStageAfterFailure(stagePath, error, { committed });
     }
@@ -1835,24 +2529,121 @@ export class ContentAddressedArtifactStore {
     throw failure;
   }
 
-  #resultForDocuments(documents, statuses) {
-    const tree = this.#validatedTreeOrFail();
-    const artifact = tree.artifacts.find(
+  #resultForDocuments(documents, statuses, object) {
+    // #putUnderLock holds the mutation lock from the whole-tree admission scan
+    // through this reconciliation. That scan establishes global ID uniqueness;
+    // afterward only this writer can publish, and each publish helper returns a
+    // fresh validation of the one object it changed.
+    if (object === undefined) {
+      fail("ARTIFACT_COMMIT_RECONCILIATION_FAILED", "published artifact could not be reconciled");
+    }
+    const artifact = object.registrations.find(
       (entry) => entry.manifest.artifact_id === documents.manifest.artifact_id,
     );
-    const receipt = tree.receipts.find(
-      (entry) => entry.receipt.receipt_id === documents.receipt.receipt_id,
+    const receipt = artifact?.receipts.find(
+      (entry) => entry.receipt_id === documents.receipt.receipt_id,
     );
-    if (artifact === undefined || receipt === undefined) {
+    if (
+      artifact === undefined ||
+      receipt === undefined ||
+      !sameDocument(artifact.manifest, documents.manifest) ||
+      !sameDocument(receipt, documents.receipt)
+    ) {
       fail("ARTIFACT_COMMIT_RECONCILIATION_FAILED", "published artifact could not be reconciled");
     }
     return deepFreeze({
       artifactStatus: statuses.artifactStatus,
       manifest: artifact.manifest,
       objectStatus: statuses.objectStatus,
-      receipt: receipt.receipt,
+      receipt,
       receiptStatus: statuses.receiptStatus,
       status: statuses.receiptStatus === "EXISTING" ? "EXISTING" : "CREATED",
+    });
+  }
+
+  #readArtifactFromTree(
+    tree,
+    artifactId,
+    recordsByDigest,
+    registrationsById = null,
+  ) {
+    const registration = registrationsById === null
+      ? tree.artifacts.find(
+          (entry) => entry.manifest.artifact_id === artifactId,
+        )
+      : registrationsById.get(artifactId);
+    if (registration === undefined) {
+      fail("ARTIFACT_NOT_FOUND", "artifact registration does not exist", {
+        artifactId,
+      });
+    }
+    let record = recordsByDigest.get(registration.digestHex);
+    if (record === undefined) {
+      record = this.#readValidatedObject(registration.digestHex, {
+        includeBytes: true,
+      });
+      recordsByDigest.set(registration.digestHex, record);
+    }
+    const current = record.registrations.find(
+      (entry) => entry.manifest.artifact_id === artifactId,
+    );
+    if (current === undefined || !sameDocument(current.manifest, registration.manifest)) {
+      this.#failSafe(
+        "ARTIFACT_BINDING_CHANGED_DURING_READ",
+        "artifact registration changed before its bytes were resolved",
+        { artifactId },
+      );
+    }
+    return Buffer.from(record.bytes);
+  }
+
+  #resolveReceiptFromTree(
+    tree,
+    receiptId,
+    recordsByDigest,
+    receiptsById = null,
+  ) {
+    const entry = receiptsById === null
+      ? tree.receipts.find(
+          (candidate) => candidate.receipt.receipt_id === receiptId,
+        )
+      : receiptsById.get(receiptId);
+    if (entry === undefined) {
+      fail("ARTIFACT_RECEIPT_NOT_FOUND", "artifact receipt does not exist", {
+        receiptId,
+      });
+    }
+    let record = recordsByDigest.get(entry.digestHex);
+    if (record === undefined) {
+      record = this.#readValidatedObject(entry.digestHex, { includeBytes: true });
+      recordsByDigest.set(entry.digestHex, record);
+    }
+    const currentRegistration = record.registrations.find(
+      (candidate) => candidate.manifest.artifact_id === entry.manifest.artifact_id,
+    );
+    const currentReceipt = currentRegistration?.receipts.find(
+      (candidate) => candidate.receipt_id === receiptId,
+    );
+    if (
+      currentRegistration === undefined ||
+      currentReceipt === undefined ||
+      !sameDocument(currentRegistration.manifest, entry.manifest) ||
+      !sameDocument(currentReceipt, entry.receipt)
+    ) {
+      this.#failSafe(
+        "ARTIFACT_BINDING_CHANGED_DURING_READ",
+        "artifact receipt changed before its bytes were resolved",
+        { receiptId },
+      );
+    }
+    return deepFreeze({
+      artifactId: entry.manifest.artifact_id,
+      bytes: Buffer.from(record.bytes),
+      contentHash: entry.manifest.content_hash,
+      createdBy: entry.receipt.created_by,
+      manifest: entry.manifest,
+      receipt: entry.receipt,
+      schemaRef: entry.receipt.schema_ref,
     });
   }
 
@@ -1863,8 +2654,27 @@ export class ContentAddressedArtifactStore {
         contentHash: schemaDigest(digestHex),
       });
     }
+    // Every caller that reaches here returns the payload, and that is what
+    // makes passing the content-facts cache below harmless: with
+    // `includeBytes` set, `validateObjectDirectory` hashes the buffer it is
+    // about to hand back and never consults that cache. A future caller that
+    // omitted the flag would silently start accepting a cached digest for a
+    // record it re-validated on its own, so the precondition is asserted
+    // rather than left to the comment.
+    if (options?.includeBytes !== true) {
+      fail("INVALID_INPUT", "validated object reads must request the payload bytes");
+    }
     try {
-      return validateObjectDirectory(recordPath, digestHex, options);
+      // The cache is keyed by file identity, so a re-validation that follows a
+      // whole-tree validation only reuses a document when the file underneath
+      // is provably the same one. A registration that was replaced between the
+      // two validations lands on a different inode and is read afresh, which is
+      // what keeps ARTIFACT_BINDING_CHANGED_DURING_READ detectable.
+      return validateObjectDirectory(recordPath, digestHex, {
+        ...options,
+        contentFactsCache: this.#documentCache,
+        documentCache: this.#documentCache,
+      });
     } catch (error) {
       const failure =
         error instanceof ArtifactStoreError
@@ -1879,8 +2689,24 @@ export class ContentAddressedArtifactStore {
     }
   }
 
-  #validatedTreeOrFail() {
-    const result = this.#validateTree();
+  // No default: the wrapper would otherwise reintroduce the exact trap the
+  // enum was added to remove, since a future integrity-bearing caller could
+  // omit the argument and silently get the cached answer.
+  #validatedTreeOrFail(cacheUse) {
+    // Inside an explicit read snapshot the tree was already validated at
+    // entry under the same store identity, and every mutation path
+    // (#withMutationLock) refuses to run while a snapshot is open. Reusing it
+    // preserves the exact verdict the first validation produced instead of
+    // re-reading and re-hashing every object for each individual read.
+    //
+    // A caller that asked to be answered from the bytes is never given the
+    // snapshot. Mutation already cannot run inside one, but stating it here
+    // keeps the guarantee a property of this method rather than of a caller's
+    // knowledge of an unrelated lock.
+    if (this.#readSnapshot !== null && cacheUse === TREE_VALIDATION_CACHED) {
+      return this.#readSnapshot;
+    }
+    const result = this.#validateTree(cacheUse);
     if (!result.ok) {
       this.#enterSafeMode(result.code, result.details);
       fail(result.code, "artifact store integrity validation failed", result.details);
@@ -1888,7 +2714,54 @@ export class ContentAddressedArtifactStore {
     return result;
   }
 
-  #validateTree() {
+  // The cache a validation pass may consult is named by the caller, never
+  // defaulted. An earlier revision spelled this `{ documentCache =
+  // this.#documentCache } = {}` and let integrity-critical callers opt out by
+  // passing `documentCache: undefined` — which silently did nothing, because a
+  // destructuring default fires for an explicitly passed `undefined` just as
+  // it does for an absent property. Every opt-out was a no-op and the forged
+  // bytes stayed accepted. A required enum argument cannot fail that way: the
+  // two intents are separate values and neither can be reached by omission.
+  #validateTree(cacheUse) {
+    if (
+      cacheUse !== TREE_VALIDATION_CACHED &&
+      cacheUse !== TREE_VALIDATION_FROM_BYTES &&
+      cacheUse !== TREE_VALIDATION_ADMISSION
+    ) {
+      fail("INVALID_INPUT", "tree validation requires an explicit cache decision");
+    }
+    // Both caches here are keyed on file identity and skip the read on a hit,
+    // so both can answer from a premise rather than from the file. Windows
+    // lets an unprivileged writer restore every identity field after an
+    // in-place overwrite (`SetFileInformationByHandle(FileBasicInfo)` needs no
+    // elevation), which means a matching identity is not evidence of matching
+    // bytes. The three intents differ in how much of that premise they accept.
+    //
+    // FROM_BYTES accepts none of it. `open` and `checkIntegrity` exist to
+    // state what is on disk right now, so they reread and rederive everything.
+    // Withholding the document cache matters as much as withholding the
+    // content facts: a receipt seals its manifest by hash and seals itself by
+    // `receipt_hash`, but both sides of those comparisons are recomputed from
+    // the decoded document. Served from a warm cache the seals compare a
+    // cached decode against a cached decode and hold no matter what the file
+    // says. Measured: with the document cache left on, a manifest and receipt
+    // rewritten in place as a mutually consistent forged pair left
+    // `checkIntegrity()` returning ok and the store ACTIVE.
+    //
+    // ADMISSION is the publish path. It has to answer from the real bytes
+    // whether an ID is already bound elsewhere, so it withholds the content
+    // facts for the same reason FROM_BYTES does. It keeps the document cache
+    // because it is not making a statement about the tree's integrity to a
+    // caller; the tree was already read from bytes at open, every document it
+    // reuses is re-checked against the caller's digest, and withholding it
+    // cost 120 extra manifest and receipt reads per publish on a 120-object
+    // store (3 opens to 123) for a premise the publish path does not rest on.
+    //
+    // CACHED is the ordinary read path, which may reuse both.
+    const documentCache =
+      cacheUse === TREE_VALIDATION_FROM_BYTES ? undefined : this.#documentCache;
+    const contentFactsCache =
+      cacheUse === TREE_VALIDATION_CACHED ? this.#documentCache : undefined;
     try {
       this.#assertPathIdentities();
       const rootEntries = sortedDirectoryEntries(
@@ -1954,6 +2827,7 @@ export class ContentAddressedArtifactStore {
           const object = validateObjectDirectory(
             path.join(prefixPath, suffix),
             digestHex,
+            { contentFactsCache, documentCache },
           );
           objects.push(object);
           for (let artifactIndex = 0; artifactIndex < object.registrations.length; artifactIndex += 1) {
@@ -1995,6 +2869,12 @@ export class ContentAddressedArtifactStore {
             ? 1
             : 0,
       );
+      // This pass just proved how many artifacts one full validation reaches.
+      // Size the cache to that observation so the next pass is not forced to
+      // evict entries it is about to need. Doing it here, after the walk, means
+      // the bound follows measured work rather than a guess, and the very first
+      // pass over a large tree is the only one that pays for the old bound.
+      raiseDocumentCacheLimit(this.#documentCache, artifacts.length);
       receipts.sort((left, right) =>
         left.receipt.receipt_id < right.receipt.receipt_id
           ? -1
@@ -2022,6 +2902,15 @@ export class ContentAddressedArtifactStore {
 
   #withMutationLock(operation) {
     this.#assertReadable();
+    if (this.#readSnapshotDepth > 0) {
+      // A snapshot promises a fixed tree to its reader. Publishing new bytes
+      // underneath it would let later reads in the same scope answer from a
+      // view that no longer describes the store.
+      fail(
+        "ARTIFACT_READ_SNAPSHOT_MUTATION_DENIED",
+        "artifact mutations are denied inside a read snapshot",
+      );
+    }
     const deadline = Date.now() + MUTATION_LOCK_TIMEOUT_MS;
     while (true) {
       try {
@@ -2075,7 +2964,7 @@ export class ContentAddressedArtifactStore {
       operationError = error;
     }
     try {
-      rmdirSync(this.#mutationLockPath);
+      this.#releaseMutationLock();
       fsyncDirectory(this.#stagingRoot);
     } catch (error) {
       const failure = new ArtifactStoreError(
@@ -2096,6 +2985,37 @@ export class ContentAddressedArtifactStore {
     }
     if (operationError !== undefined) throw operationError;
     return result;
+  }
+
+  // Releasing the lock is a removal, and on Windows a removal is exactly the
+  // operation an external handle opened without FILE_SHARE_DELETE refuses with
+  // a transient EBUSY. A virus scanner, an indexer or a concurrent reader can
+  // hold such a handle briefly, and without a retry that momentary refusal
+  // became ARTIFACT_MUTATION_LOCK_RELEASE_FAILED: a healthy store dropped into
+  // SAFE_MODE and a completed operation's result was discarded.
+  //
+  // The wait budget matches lock *acquisition* rather than the short staging
+  // handoff. The asymmetry was the bug: a writer is willing to wait seconds to
+  // take the lock but gave up releasing it after tens of milliseconds, so a
+  // scanner holding the directory for a quarter second was enough to fail a
+  // store that was otherwise perfectly consistent. Waiting here delays only
+  // the releasing writer; the lock directory is still present, so other
+  // writers keep queueing on it exactly as they already do.
+  //
+  // The removal is idempotent, so a lock that is already gone is the intended
+  // end state, not an error.
+  #releaseMutationLock() {
+    const deadline = Date.now() + MUTATION_LOCK_TIMEOUT_MS;
+    for (;;) {
+      try {
+        rmdirSync(this.#mutationLockPath);
+        return;
+      } catch (error) {
+        if (error instanceof Error && error.code === "ENOENT") return;
+        if (!isTransientWindowsFsError(error) || Date.now() >= deadline) throw error;
+        waitForMutationLock();
+      }
+    }
   }
 
   #assertPathIdentities() {
@@ -2142,6 +3062,9 @@ export class ContentAddressedArtifactStore {
     this.#mode = ARTIFACT_STORE_MODE.SAFE_MODE;
     this.#safeModeReason = deepFreeze({ code, details: details ?? null });
     this.#closed = true;
+    // A store that failed integrity must not answer from anything it decoded
+    // before the failure, even if a caller somehow reaches a read path again.
+    this.#documentCache.clear();
   }
 
   #failSafe(code, message, details) {
@@ -2159,3 +3082,6 @@ const CONSTRUCTOR_TOKEN = Symbol("ContentAddressedArtifactStore");
 
 export const openContentAddressedArtifactStore = (rootPath) =>
   ContentAddressedArtifactStore.open(rootPath);
+
+export const openContentAddressedArtifactStoreReadOnly = (rootPath) =>
+  ContentAddressedArtifactStore.openReadOnly(rootPath);

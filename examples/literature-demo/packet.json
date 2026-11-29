@@ -1,0 +1,39 @@
+{
+  "research_id": "spacing-demo",
+  "research_question": "Why would spaced retrieval practice improve delayed recall more than rereading for the same study time?",
+  "searched_scope": "Two synthetic demonstration notes only. Corpus completeness is unknown.",
+  "lanes": {
+    "codex": {
+      "provider": "openai_codex_cli",
+      "model_id": "<codex-model-id>",
+      "effort": "high"
+    },
+    "claude": {
+      "provider": "anthropic_claude_cli",
+      "model_id": "<claude-model-id>",
+      "effort": "high"
+    }
+  },
+  "claims": [
+    {
+      "claim_id": "C1",
+      "statement": "Spaced retrieval practice gave higher 14-day delayed recall than rereading.",
+      "source": {
+        "path": "spacing-note.md",
+        "char_start": 11,
+        "char_end": 129,
+        "quote": "Under matched total study time, spaced retrieval practice produced higher 14-day delayed-recall scores than rereading."
+      }
+    },
+    {
+      "claim_id": "C2",
+      "statement": "Delayed recall was measured 14 days after the last session.",
+      "source": {
+        "path": "rereading-note.md",
+        "char_start": 95,
+        "char_end": 159,
+        "quote": "Delayed recall was tested 14 days after the final study session."
+      }
+    }
+  ]
+}

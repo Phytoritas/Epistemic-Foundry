@@ -9,8 +9,9 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   HOOK_COVERAGE,
@@ -33,7 +34,13 @@ import {
   toHookRequest,
   verifyBridgedEnvelope,
 } from "./index.mjs";
-import { rawEventFor, refusal, RUNTIME_TEMPLATE } from "./codex-fixtures.mjs";
+import {
+  loadHookFixtureBinding,
+  rawEventFor,
+  readStaged,
+  refusal,
+  RUNTIME_TEMPLATE,
+} from "./codex-fixtures.mjs";
 
 /** Adapter product code; a launcher or a payload write in any of it is a failure. */
 const PRODUCT_MODULES = Object.freeze([
@@ -47,31 +54,37 @@ const PRODUCT_MODULES = Object.freeze([
 const binding = loadCodexBinding();
 const readRepo = (relative) => readFileSync(join(REPOSITORY_ROOT, relative), "utf8");
 
-test("x01_contract: the shipped payload binds, and what cannot run is named", () => {
-  assert.equal(binding.status, BINDING_STATUS.DEGRADED);
-  assert.deepEqual(
-    binding.findings.map((row) => row.code),
-    ["DISPATCHER_PAYLOAD_MISSING", "HOOK_COMMAND_TARGET_MISSING"],
-  );
-  assert.deepEqual(
-    binding.findings.map((row) => row.path),
-    ["dist/cli.mjs", "dist/hook-runner.mjs"],
-  );
-  assert.deepEqual(
-    binding.findings.find((row) => row.code === "HOOK_COMMAND_TARGET_MISSING").event_types,
-    [...binding.registeredEventTypes],
-  );
+test("x01_contract: the shipped payload binds to its built runtime", () => {
+  assert.equal(binding.status, BINDING_STATUS.BOUND);
+  assert.deepEqual(binding.findings, []);
+  assert.equal(Object.hasOwn(binding.manifest, "hooks"), false);
+  assert.deepEqual(binding.registrations, []);
+  assert.equal(binding.eventTypeByVerb.size, 0);
+  for (const coverage of binding.coverageByEventType.values()) {
+    assert.equal(coverage, binding.declaration.coverage_unregistered);
+  }
 });
 
-test("x01_contract: every registration names a file the payload ships", () => {
-  for (const relative of binding.declaration.hook_files) {
-    assert.ok(binding.registrations.some((row) => row.hook_file === relative), relative);
-    assert.doesNotThrow(() => readRepo(`${PAYLOAD_ROOT}/${relative}`));
+test("x01_contract: an explicit hook registration resolves and observes its payload", async (t) => {
+  const hooked = loadHookFixtureBinding(t);
+  const pluginRoot = join(hooked.root, PAYLOAD_ROOT);
+  assert.equal(hooked.status, BINDING_STATUS.BOUND);
+  for (const relative of hooked.declaration.hook_files) {
+    assert.ok(hooked.registrations.some((row) => row.hook_file === relative), relative);
+    assert.doesNotThrow(() => readStaged(hooked.root, `${PAYLOAD_ROOT}/${relative}`));
   }
-  assert.equal(binding.registrations.length, 8);
-  for (const row of binding.registrations) {
+  assert.equal(hooked.registrations.length, hooked.declaration.hook_files.length);
+  for (const row of hooked.registrations) {
     assert.match(row.verb, /^[a-z][a-z0-9-]*$/u);
     assert.equal(row.target, "dist/hook-runner.mjs");
+    const runner = await import(pathToFileURL(join(pluginRoot, row.target)).href);
+    const result = runner.handleHookEvent(
+      row.verb,
+      { hook_event_name: row.event_type, source: "startup" },
+      pathToFileURL(pluginRoot + sep),
+    );
+    assert.equal(result.hookSpecificOutput.hookEventName, "SessionStart");
+    assert.ok(result.hookSpecificOutput.additionalContext.includes(hooked.manifest.version));
   }
 });
 
@@ -113,28 +126,26 @@ test("x01_contract: the dispatcher payload target is read from the dispatcher", 
   );
 });
 
-test("x01_contract: coverage follows the matchers the registrations declare", () => {
+test("x01_contract: coverage follows the matchers the registrations declare", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const coverage = binding.coverageByEventType;
 
-  assert.equal(coverage.get("UserPromptSubmit"), binding.declaration.coverage_unrestricted);
-  assert.equal(coverage.get("SubagentStart"), binding.declaration.coverage_unrestricted);
-  assert.equal(coverage.get("PreToolUse"), binding.declaration.coverage_restricted);
   assert.equal(coverage.get("SessionStart"), binding.declaration.coverage_restricted);
   for (const eventType of binding.unregisteredEventTypes) {
     assert.equal(coverage.get(eventType), binding.declaration.coverage_unregistered);
   }
 });
 
-test("x01_contract: a widened matcher list widens coverage, so the rule is data", () => {
+test("x01_contract: a widened matcher list widens coverage, so the rule is data", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const widened = deriveCoverage(
-    { ...binding.declaration, unrestricted_matchers: ["Bash|apply_patch|Edit|Write|mcp__.*|Agent"] },
-    binding.registrations,
+    binding.declaration,
+    binding.registrations.map((row) => ({ ...row, matcher: ".*" })),
     [...binding.coverageByEventType.keys()],
     HOOK_COVERAGE,
   );
 
-  assert.equal(widened.get("PreToolUse"), binding.declaration.coverage_unrestricted);
-  assert.equal(widened.get("SessionStart"), binding.declaration.coverage_restricted);
+  assert.equal(widened.get("SessionStart"), binding.declaration.coverage_unrestricted);
 });
 
 test("x01_contract: two event types cannot share one hook verb", () => {
@@ -149,7 +160,8 @@ test("x01_contract: two event types cannot share one hook verb", () => {
   assert.deepEqual(error.context.event_types, ["PostToolUse", "PreToolUse"]);
 });
 
-test("x01_contract: translation copies the raw event and adds only what it read", () => {
+test("x01_contract: translation copies the raw event and adds only what it read", (t) => {
+  const binding = loadHookFixtureBinding(t);
   const raw = rawEventFor(binding);
   const request = toHookRequest(binding, raw);
 
@@ -163,12 +175,13 @@ test("x01_contract: translation copies the raw event and adds only what it read"
   assert.equal(request.coverage, binding.coverageByEventType.get(request.event_type));
 });
 
-test("x01_contract: the bridged envelope is the gateway's, and it re-validates", async () => {
+test("x01_contract: the bridged envelope is the gateway's, and it re-validates", async (t) => {
+  const binding = loadHookFixtureBinding(t);
   const raw = rawEventFor(binding);
   const envelope = await dispatchRawCodexEvent(binding, raw, RUNTIME_TEMPLATE);
 
   assert.equal(envelope.host, binding.adapterHost);
-  assert.equal(envelope.event_type, "PreToolUse");
+  assert.equal(envelope.event_type, "SessionStart");
   assert.equal(envelope.event_id, raw.event_id);
   assert.equal(envelope.received_at, raw.received_at);
   assert.equal(envelope.raw_payload_hash, sha256HookJson(raw.payload));
@@ -177,7 +190,8 @@ test("x01_contract: the bridged envelope is the gateway's, and it re-validates",
   assert.deepEqual(verifyBridgedEnvelope(envelope), envelope);
 });
 
-test("x01_contract: the same raw event always bridges to the same envelope", async () => {
+test("x01_contract: the same raw event always bridges to the same envelope", async (t) => {
+  const binding = loadHookFixtureBinding(t);
   const raw = rawEventFor(binding);
   const first = await dispatchRawCodexEvent(binding, raw, RUNTIME_TEMPLATE);
   const second = await dispatchRawCodexEvent(binding, raw, RUNTIME_TEMPLATE);

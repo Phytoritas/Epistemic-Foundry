@@ -45,6 +45,9 @@ const ENV_PATH_KEYS = new Set([
   "WINDIR",
 ]);
 
+const CONDITIONAL_MUTATION_CAPABILITY_ID = "codex.plugin-lifecycle.conditional-mutation.v1";
+const CONDITIONAL_MUTATION_TREE_ALGORITHM = "PLUGIN_LIFECYCLE_V3_TREE";
+
 function pathKey(value) {
   const resolved = path.resolve(value).normalize("NFC");
   return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
@@ -93,6 +96,17 @@ function projectedRoot(value, label) {
   }
   ordinaryExisting(cursor, `${label} parent`, "directory");
   return resolved;
+}
+
+function existingDirectoryOrMissingLeaf(value, label) {
+  const resolved = absolute(value, label);
+  if (fs.existsSync(resolved)) return ordinaryExisting(resolved, label, "directory");
+  const parentPath = path.dirname(resolved);
+  const parent = ordinaryExisting(parentPath, `${label} parent`, "directory");
+  if (pathKey(parent.path) !== pathKey(parentPath)) {
+    fail(FAILURE.UNSAFE_PATH, `${label} parent identity changed`);
+  }
+  return { path: resolved, stat: null };
 }
 
 function executableIdentity(value) {
@@ -167,11 +181,13 @@ function controlledEnv(value, pluginDataRoot) {
   const pathRoots = {};
   for (const key of ENV_PATH_KEYS) {
     if (!seen.has(key)) continue;
-    const ordinary = ordinaryExisting(env[key], `env.${key}`, "directory");
+    const ordinary = key === "PLUGIN_DATA"
+      ? existingDirectoryOrMissingLeaf(env[key], `env.${key}`)
+      : ordinaryExisting(env[key], `env.${key}`, "directory");
     env[key] = ordinary.path;
     pathRoots[key] = {
       path: ordinary.path,
-      filesystem_id: directoryIdentity(ordinary.stat),
+      filesystem_id: ordinary.stat === null ? null : directoryIdentity(ordinary.stat),
     };
   }
   const codexHome = pathRoots.CODEX_HOME.path;
@@ -219,7 +235,10 @@ export function resolveConfiguration(options) {
     if (!(key in options)) fail(FAILURE.INVALID_INPUT, `lifecycle options.${key} is required`);
   }
   const executable = executableIdentity(options.codexExecutable);
-  const pluginData = ordinaryExisting(options.pluginDataRoot, "pluginDataRoot", "directory");
+  const pluginData = existingDirectoryOrMissingLeaf(
+    options.pluginDataRoot,
+    "pluginDataRoot",
+  );
   const pluginDataRoot = pluginData.path;
   const cwdRecord = ordinaryExisting(options.cwd, "cwd", "directory");
   const cwd = cwdRecord.path;
@@ -257,6 +276,16 @@ export function resolveConfiguration(options) {
   if (!Number.isSafeInteger(maxOperationMs) || maxOperationMs < timeoutMs || maxOperationMs > LIMITS.maxOperationMs) {
     fail(FAILURE.INVALID_INPUT, "maxOperationMs is outside the supported range");
   }
+  const commandPortInjected = options.commandPort !== undefined && options.commandPort !== null;
+  const commandPort = commandPortInjected
+    ? options.commandPort
+    : createCodexCliCommandPort({
+        executable: executable.path,
+        cwd,
+        env: environment.env,
+        timeoutMs,
+        maxOutputBytes,
+      });
   return {
     executable,
     lifecycleRoot,
@@ -267,8 +296,8 @@ export function resolveConfiguration(options) {
     envRoots: environment.pathRoots,
     codexHome: environment.codexHome,
     codexHomeIdentity: environment.codexHomeIdentity,
-    commandPort: options.commandPort ?? defaultCommandPort,
-    commandPortInjected: options.commandPort !== undefined && options.commandPort !== null,
+    commandPort,
+    commandPortInjected,
     probePort: options.probePort ?? null,
     quiescencePort: options.quiescencePort ?? null,
     migrationPort: options.migrationPort ?? null,
@@ -282,8 +311,8 @@ export function resolveConfiguration(options) {
   };
 }
 
-function defaultCommandPort({ executable, args, cwd, env, timeoutMs, maxOutputBytes }) {
-  return spawnSync(executable, args, {
+function spawnCodex({ executable, args, cwd, env, timeoutMs, maxOutputBytes }, spawn = spawnSync) {
+  return spawn(executable, args, {
     cwd,
     env,
     encoding: "utf8",
@@ -292,6 +321,190 @@ function defaultCommandPort({ executable, args, cwd, env, timeoutMs, maxOutputBy
     timeout: timeoutMs,
     maxBuffer: maxOutputBytes,
   });
+}
+
+function removeCommandBinding(args) {
+  if (!Array.isArray(args)) return null;
+  if (
+    args.length === 4 &&
+    args[0] === "plugin" &&
+    args[1] === "remove" &&
+    args[3] === "--json"
+  ) {
+    parseSelector(args[2]);
+    return { kind: "PLUGIN_REMOVE", identity: args[2] };
+  }
+  if (
+    args.length === 5 &&
+    args[0] === "plugin" &&
+    args[1] === "marketplace" &&
+    args[2] === "remove" &&
+    typeof args[3] === "string" &&
+    /^[a-z0-9][a-z0-9._-]{0,127}$/u.test(args[3]) &&
+    args[4] === "--json"
+  ) {
+    return { kind: "MARKETPLACE_REMOVE", identity: args[3] };
+  }
+  return null;
+}
+
+function bindRemoveCommand(args, guard) {
+  const binding = removeCommandBinding(args);
+  if (binding === null) {
+    if (guard !== undefined && guard !== null) {
+      fail(FAILURE.INVALID_INPUT, "conditional mutation guard does not bind a Codex remove command");
+    }
+    return null;
+  }
+  if (guard === undefined || guard === null) {
+    fail(
+      FAILURE.HOST_UNSUPPORTED,
+      "Codex remove commands require an exact conditional mutation guard",
+      STATUS.UNSUPPORTED,
+    );
+  }
+  if (guard.kind !== binding.kind || guard.identity !== binding.identity) {
+    fail(FAILURE.INVALID_INPUT, "conditional mutation guard does not bind the Codex remove command");
+  }
+  return binding;
+}
+
+function conditionalMutationArgs(args, guard, capabilityIdForMutation) {
+  if (guard === undefined || guard === null) {
+    bindRemoveCommand(args, guard);
+    return [...args];
+  }
+  if (
+    !isPlainObject(guard) ||
+    canonicalJson(Object.keys(guard).sort()) !== canonicalJson([
+      "capability_id",
+      "expected_root",
+      "expected_tree_hash",
+      "identity",
+      "kind",
+    ]) ||
+    guard.capability_id !== CONDITIONAL_MUTATION_CAPABILITY_ID
+  ) {
+    fail(FAILURE.HOST_UNSUPPORTED, "conditional mutation command binding is unavailable", STATUS.UNSUPPORTED);
+  }
+  if (
+    typeof guard.expected_root !== "string" ||
+    !path.isAbsolute(guard.expected_root) ||
+    typeof guard.expected_tree_hash !== "string" ||
+    !/^sha256:[0-9a-f]{64}$/u.test(guard.expected_tree_hash)
+  ) {
+    fail(FAILURE.INVALID_INPUT, "conditional mutation command identity is invalid");
+  }
+  bindRemoveCommand(args, guard);
+  const capabilityId = capabilityIdForMutation();
+  if (capabilityId !== guard.capability_id) {
+    fail(FAILURE.HOST_UNSUPPORTED, "conditional mutation command binding is unavailable", STATUS.UNSUPPORTED);
+  }
+  return [
+    ...args.slice(0, -1),
+    "--expected-root",
+    guard.expected_root,
+    "--expected-tree-hash",
+    guard.expected_tree_hash,
+    "--json",
+  ];
+}
+
+function probeConditionalMutationCapability(input, spawn) {
+  let raw;
+  try {
+    raw = spawnCodex(
+      {
+        ...input,
+        args: ["plugin", "lifecycle-capabilities", "--json"],
+      },
+      spawn,
+    );
+  } catch {
+    return null;
+  }
+  const stdout = Buffer.isBuffer(raw?.stdout) ? raw.stdout.toString("utf8") : String(raw?.stdout ?? "");
+  const stderr = Buffer.isBuffer(raw?.stderr) ? raw.stderr.toString("utf8") : String(raw?.stderr ?? "");
+  if (
+    raw === null ||
+    typeof raw !== "object" ||
+    raw.error != null ||
+    raw.status !== 0 ||
+    raw.signal != null ||
+    stderr !== "" ||
+    Buffer.byteLength(stdout, "utf8") > input.maxOutputBytes
+  ) return null;
+  const expectedStdout = `${JSON.stringify(
+    {
+      schemaVersion: 1,
+      conditionalMutationCapabilityId: CONDITIONAL_MUTATION_CAPABILITY_ID,
+      treeHashAlgorithm: CONDITIONAL_MUTATION_TREE_ALGORITHM,
+    },
+    null,
+    2,
+  )}\n`;
+  return stdout === expectedStdout
+    ? CONDITIONAL_MUTATION_CAPABILITY_ID
+    : null;
+}
+
+export function createCodexCliCommandPort(input, spawn = spawnSync) {
+  let capabilityProbed = false;
+  let capabilityId = null;
+  const conditionalMutationCapabilityId = () => {
+    if (!capabilityProbed) {
+      capabilityId = probeConditionalMutationCapability(input, spawn);
+      capabilityProbed = true;
+    }
+    return capabilityId;
+  };
+  const command = (request) => {
+    if (!isPlainObject(request)) {
+      fail(FAILURE.INVALID_INPUT, "command request must be a closed object");
+    }
+    allowedFields(
+      request,
+      [
+        "executable",
+        "args",
+        "cwd",
+        "env",
+        "timeoutMs",
+        "maxOutputBytes",
+        "conditionalMutation",
+      ],
+      "command request",
+    );
+    if (
+      !Array.isArray(request.args) ||
+      !request.args.every((item) => typeof item === "string") ||
+      !allowedArgs(request.args) ||
+      request.executable !== input.executable ||
+      request.cwd !== input.cwd ||
+      request.env !== input.env ||
+      request.timeoutMs !== input.timeoutMs ||
+      request.maxOutputBytes !== input.maxOutputBytes
+    ) {
+      fail(FAILURE.HOST_UNSUPPORTED, "command is outside the host allowlist", STATUS.UNSUPPORTED);
+    }
+    return spawnCodex(
+      {
+        ...input,
+        args: conditionalMutationArgs(
+          request.args,
+          request.conditionalMutation,
+          conditionalMutationCapabilityId,
+        ),
+      },
+      spawn,
+    );
+  };
+  Object.defineProperty(command, "conditional_mutation_capability_id", {
+    get: conditionalMutationCapabilityId,
+    enumerable: true,
+    configurable: false,
+  });
+  return Object.freeze(command);
 }
 
 export function parseSelector(value) {
@@ -329,18 +542,11 @@ function allowedArgs(args) {
     path.isAbsolute(args[3]) &&
     args[4] === "--json"
   ) return true;
-  if (
-    args.length === 5 &&
-    args[0] === "plugin" &&
-    args[1] === "marketplace" &&
-    args[2] === "remove" &&
-    /^[a-z0-9][a-z0-9._-]{0,127}$/u.test(args[3]) &&
-    args[4] === "--json"
-  ) return true;
+  if (removeCommandBinding(args) !== null) return true;
   if (
     args.length === 4 &&
     args[0] === "plugin" &&
-    ["add", "remove"].includes(args[1]) &&
+    args[1] === "add" &&
     args[3] === "--json"
   ) {
     parseSelector(args[2]);
@@ -489,6 +695,7 @@ export function createHostClient(config, capabilityIds) {
     if (!Array.isArray(args) || !args.every((item) => typeof item === "string") || !allowedArgs(args)) {
       fail(FAILURE.HOST_UNSUPPORTED, "command is outside the host allowlist", STATUS.UNSUPPORTED);
     }
+    if (mutationGuard === null) bindRemoveCommand(args, null);
     const current = executableIdentity(config.executable.path);
     if (
       current.signature !== config.executable.signature ||
@@ -526,16 +733,7 @@ export function createHostClient(config, capabilityIds) {
     let conditionalMutation = null;
     if (mutationGuard !== null) {
       conditionalMutation = requireConditionalMutation(mutationGuard);
-      const removesPlugin = args[0] === "plugin" && args[1] === "remove" && args[2] === conditionalMutation.identity;
-      const removesMarketplace =
-        args[0] === "plugin" &&
-        args[1] === "marketplace" &&
-        args[2] === "remove" &&
-        args[3] === conditionalMutation.identity;
-      if (
-        (conditionalMutation.kind === "PLUGIN_REMOVE" && !removesPlugin) ||
-        (conditionalMutation.kind === "MARKETPLACE_REMOVE" && !removesMarketplace)
-      ) fail(FAILURE.INVALID_INPUT, "conditional mutation guard does not bind the command");
+      bindRemoveCommand(args, conditionalMutation);
     }
     let raw;
     try {

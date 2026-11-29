@@ -24,8 +24,16 @@ SURVIVING_OUTCOMES = frozenset({"SURVIVED"})
 #: Outcomes that defeat or bound the candidate.
 ADVERSE_OUTCOMES = frozenset({"REFUTED", "SCOPE_RESTRICTED"})
 
+#: Red Queen schema tokens consumed by coordinators.  These stay local to the
+#: challenge contracts instead of coupling identically spelled vocabularies
+#: from unrelated schemas.
+CHALLENGE_CLASS_COUNTEREXAMPLE = "counterexample"
+OUTCOME_INCONCLUSIVE = "INCONCLUSIVE"
+
 #: Outcomes that resolve nothing. They must never read as survival.
-UNRESOLVED_OUTCOMES = frozenset({"INCONCLUSIVE", "ERROR", "METHOD_FAILURE"})
+UNRESOLVED_OUTCOMES = frozenset(
+    {OUTCOME_INCONCLUSIVE, "ERROR", "METHOD_FAILURE"}
+)
 
 #: How many independent runs an apparent refutation needs before it counts
 #: (EF4-I52). One adverse result can be a flake in the challenge itself, and

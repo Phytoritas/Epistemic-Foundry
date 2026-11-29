@@ -39,6 +39,9 @@ WORKSPACE = "ws-t02"
 PRINCIPAL = "principal-maker"
 APPROVER = "principal-approver"
 TARGET = "target-alpha"
+#: The transition route binds target_ref to arguments.session_id, so the
+#: sampled session identifier is the target these tests act on.
+TRANSITION_TARGET = "session_id-1"
 FIXED_HASH = "sha256:" + "0" * 64
 #: Approvals a policy demands for each catalog approval class.
 APPROVALS_BY_CLASS = {
@@ -88,7 +91,19 @@ def _sample_value(declared: Mapping[str, Any], *, key: str) -> Any:
         return float(declared.get("minimum", 1))
     if declared_type == "null":
         return None
-    return f"{key}-1"
+    # Honour the declared string bound instead of assuming every identifier
+    # accepts a short sample. The transition tool binds session_id, target_ref
+    # and workspace_id to the canonical 3..128 range and idempotency_key to at
+    # least 8 characters, so a fixed short literal would fail schema validation
+    # for reasons unrelated to the behaviour under test.
+    sample = f"{key}-1"
+    minimum = int(declared.get("minLength", 0))
+    if len(sample) < minimum:
+        sample = sample + "x" * (minimum - len(sample))
+    maximum = declared.get("maxLength")
+    if maximum is not None and len(sample) > int(maximum):
+        sample = sample[: int(maximum)]
+    return sample
 
 
 def sample_arguments(schema: Mapping[str, Any]) -> dict[str, Any]:
@@ -109,21 +124,25 @@ def call_arguments(
     tool: str,
     *,
     dry_run: bool = False,
-    idempotency_key: str = "key-0001",
+    idempotency_key: str = "key-0001-canonical",
     approval_record_ids: Sequence[str] = (),
-    expected_revision: str | None = "rev-1",
+    expected_revision: str | None = "1",
     target_ref: str | None = None,
     workspace_id: str = WORKSPACE,
+    arguments_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A complete, schema-valid call payload for one mutating tool."""
 
     schema = catalog.input_schema(tool)
     spec = catalog.spec(tool)
     business_arguments = sample_arguments(schema)
+    if arguments_overrides:
+        business_arguments.update(arguments_overrides)
     if target_ref is None:
         canonical_target_field = {
             "mutate_work_classify": "request_id",
             "mutate_session_open": "session_id",
+            "mutate_session_transition": "session_id",
         }.get(spec.handler_operation)
         target_ref = (
             str(business_arguments[canonical_target_field])
@@ -461,7 +480,7 @@ class FakeRevisionStore:
         self.revisions = dict(revisions or {})
 
     def current(self, *, workspace_id: str, target_ref: str) -> str | None:
-        return self.revisions.get((workspace_id, target_ref), "rev-1")
+        return self.revisions.get((workspace_id, target_ref), "1")
 
 
 class FakeIntentStore:
@@ -504,7 +523,7 @@ class FakeExecutor:
         self.executions.append(operation)
         return self.outcome or EffectOutcome(
             external_operation_id=f"op-{len(self.executions)}",
-            new_revision="rev-2",
+            new_revision="2",
             observed_state_hash=FIXED_HASH,
             status="SUCCEEDED",
         )

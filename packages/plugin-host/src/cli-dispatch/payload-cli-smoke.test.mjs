@@ -21,21 +21,22 @@ const dispatcherSource = path.join(
 const fixtureCli = `
 import fs from "node:fs";
 
-const args = process.argv.slice(2);
-const exitFlag = args.indexOf("--fixture-exit-code");
-const exitCode = exitFlag === -1 ? 0 : Number(args[exitFlag + 1]);
-const stdin = fs.readFileSync(0, "utf8");
+export async function main(args) {
+  const exitFlag = args.indexOf("--fixture-exit-code");
+  const exitCode = exitFlag === -1 ? 0 : Number(args[exitFlag + 1]);
+  const stdin = fs.readFileSync(0, "utf8");
 
-process.stdout.write(JSON.stringify({
-  args,
-  cwd: process.cwd(),
-  fixture_url: import.meta.url,
-  marker: process.env.EFOUNDRY_G02_MARKER,
-  path_value: process.env.PATH,
-  stdin,
-}) + "\\n");
-process.stderr.write("fixture-stderr\\n");
-process.exitCode = exitCode;
+  process.stdout.write(JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    fixture_url: import.meta.url,
+    marker: process.env.EFOUNDRY_G02_MARKER,
+    path_value: process.env.PATH,
+    stdin,
+  }) + "\\n");
+  process.stderr.write("fixture-stderr\\n");
+  return exitCode;
+}
 `;
 
 function makePayload(t, { includeTarget = true } = {}) {

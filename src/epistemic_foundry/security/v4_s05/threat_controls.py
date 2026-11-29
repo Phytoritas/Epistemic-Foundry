@@ -17,11 +17,12 @@ The leakage audit turns the firewall's holdout intersection into the
 canonical leakage-audit record with the incident actions the threat model
 prescribes (EF4-I44).
 
-The sandbox-class vocabulary and the threat register are parsed from
-`docs/evolution_security_threat_model.md`, the invariant's own evidence
-artifact; the network, safety and status vocabularies are read from their
-canonical schemas positionally, because holding those enum values as
-literals is exactly what EF4-I22 forbids.  Nothing here scores, promotes or
+The executable sandbox-class vocabulary is sealed in this runtime module and
+drift-checked against the machine-readable threat model
+`manifests/evolution_threat_model.yaml`; network, safety, status, and
+executable candidate vocabularies are resolved from the installed canonical
+registry.  Development-only threat-coverage helpers read the full threat
+register from that source-checkout contract.  Nothing here scores, promotes or
 executes anything.
 """
 
@@ -43,6 +44,7 @@ from ...contracts import (
 )
 from ...domain.hashing import hash_excluding
 from ...domain.ids import new_id
+from ...domain.vocabularies import EvolutionSandboxClass
 from ...governance.quarantine import (
     QuarantineViolation,
     may_influence_run,
@@ -53,7 +55,20 @@ from ...verifier_firewall.firewall import (
     VerifierFirewall,
 )
 
-THREAT_MODEL_PATH = "docs/evolution_security_threat_model.md"
+THREAT_MODEL_PATH = "manifests/evolution_threat_model.yaml"
+_MUTABLE_CANDIDATE_SCHEMA_NAMES = (
+    "challenge-genome",
+    "experiment-genome",
+    "hypothesis-genome",
+    "prompt-genome",
+)
+_SANDBOX_CLASSES = tuple(member.value for member in EvolutionSandboxClass)
+_EXECUTION_CONTROLLED_THREATS = (
+    "candidate mutates evaluator",
+    "candidate reads holdout",
+    "shell/network abuse",
+    "unsafe challenge",
+)
 
 #: Every way this module refuses, and why that refusal exists.
 FINDING_CODES: dict[str, str] = {
@@ -123,9 +138,10 @@ FINDING_CODES: dict[str, str] = {
 INVARIANTS_PATH = "manifests/product_invariants.yaml"
 LEAKAGE_INVARIANT_ID = "EF4-I44"
 
-#: Incident actions the threat model prescribes on a failed audit.  Their
-#: agreement with the document's incident-handling section is asserted by the
-#: schema-and-type suite rather than assumed.
+#: Incident actions the threat model prescribes on a failed audit.  The S05
+#: vocabulary tests assert that they follow the threat model's incident-action
+#: order; credential rotation applies only where a credential is involved, so a
+#: leakage audit does not prescribe it unconditionally.
 INCIDENT_ACTIONS: tuple[str, ...] = (
     "immediate typed stop",
     "checkpoint quarantine",
@@ -153,46 +169,59 @@ def _fail(code: str, message: str, context: Mapping[str, Any] | None = None) -> 
     raise ThreatControlError(code, message, context)
 
 
-def _threat_model_text() -> str:
+def _threat_model() -> Mapping[str, Any]:
+    import yaml
+
     path = repo_root() / THREAT_MODEL_PATH
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError as error:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as error:
         _fail(
             "THREAT_MODEL_UNREADABLE",
             f"cannot read {THREAT_MODEL_PATH}: {error}",
             {"path": THREAT_MODEL_PATH},
         )
-        return ""
+    if not isinstance(document, Mapping):
+        _fail(
+            "THREAT_MODEL_UNREADABLE",
+            f"{THREAT_MODEL_PATH} is not a mapping",
+            {"path": THREAT_MODEL_PATH},
+        )
+    return document
 
 
 def sandbox_classes() -> tuple[str, ...]:
-    """The declared sandbox classes, parsed from the threat model itself."""
-    text = _threat_model_text()
-    section = re.search(r"## Sandbox classes\n(.*?)(?:\n## |\Z)", text, re.DOTALL)
-    if section is None:
-        _fail("THREAT_MODEL_UNREADABLE", "the sandbox-classes section is absent")
-    names = re.findall(r"^- `([a-z_]+)`:", section.group(1), re.MULTILINE)
-    if not names:
-        _fail("THREAT_MODEL_UNREADABLE", "the sandbox-classes section names no class")
-    return tuple(names)
+    """Return the runtime-sealed execution profiles.
+
+    Candidate execution cannot depend on a source-checkout file.  A source
+    test keeps this tuple aligned, in order, with the sandbox classes of the
+    machine-readable threat model.
+    """
+    return _SANDBOX_CLASSES
 
 
 def threat_register() -> dict[str, str]:
     """The high-priority threat table: threat -> prescribed control."""
-    text = _threat_model_text()
-    section = re.search(r"## High-priority threats\n(.*?)(?:\n## |\Z)", text, re.DOTALL)
-    if section is None:
+    table = _threat_model().get("high_priority_threats")
+    if not isinstance(table, list):
         _fail("THREAT_MODEL_UNREADABLE", "the threat table is absent")
     rows: dict[str, str] = {}
-    for line in section.group(1).splitlines():
-        match = re.fullmatch(r"\| ([^|]+) \| ([^|]+) \|", line.strip())
-        if match is None:
-            continue
-        threat, control = match.group(1).strip(), match.group(2).strip()
-        if threat in {"Threat", "---"} or set(threat) == {"-"}:
-            continue
-        rows[threat] = control
+    for position, row in enumerate(table):
+        threat = row.get("threat") if isinstance(row, Mapping) else None
+        control = row.get("control") if isinstance(row, Mapping) else None
+        if not isinstance(threat, str) or not isinstance(control, str):
+            _fail(
+                "THREAT_MODEL_UNREADABLE",
+                f"threat table row {position} needs threat and control text",
+                {"position": position},
+            )
+        if threat.strip() in rows:
+            _fail(
+                "THREAT_MODEL_UNREADABLE",
+                f"threat table declares {threat.strip()!r} twice",
+                {"threat": threat.strip()},
+            )
+        rows[threat.strip()] = control.strip()
     if not rows:
         _fail("THREAT_MODEL_UNREADABLE", "the threat table declares no row")
     return rows
@@ -299,6 +328,20 @@ def _manifest_vocabulary(field: str) -> list[str]:
     return list(document["properties"][field]["enum"])
 
 
+def _mutable_candidate_vocabulary() -> list[str]:
+    """Resolve the sealed candidate kinds from installed schema resources.
+
+    The source-only C05 family index is a build and drift-check artifact.  An
+    installed runtime must not reconstruct a checkout path to read it.  Each
+    admitted kind is instead required to resolve in the integrity-checked
+    canonical registry carried by the package.
+    """
+    registry = default_registry()
+    for schema_name in _MUTABLE_CANDIDATE_SCHEMA_NAMES:
+        registry.document(schema_name)
+    return list(_MUTABLE_CANDIDATE_SCHEMA_NAMES)
+
+
 def qualify_candidate_execution(
     *,
     candidate_kind: str,
@@ -318,15 +361,7 @@ def qualify_candidate_execution(
     candidate-generating role is denied holdout access, so the isolation
     claim is exercised rather than assumed.
     """
-    import json
-
-    index_path = repo_root() / "schemas/v4_c05/family-index.json"
-    search_space = [
-        entry.rsplit("/", 1)[-1].removesuffix(".schema.json")
-        for entry in json.loads(index_path.read_text(encoding="utf-8"))[
-            "mutable_search_space"
-        ]
-    ]
+    search_space = _mutable_candidate_vocabulary()
     if candidate_kind not in search_space:
         _fail(
             "CANDIDATE_KIND_UNQUALIFIED",
@@ -448,7 +483,6 @@ def qualify_candidate_execution(
             {"roles": reachable},
         )
 
-    register = threat_register()
     qualification: dict[str, Any] = {
         "budget_enforcement": str(envelope["enforcement"]),
         "budget_hash": str(envelope["budget_hash"]),
@@ -463,20 +497,10 @@ def qualify_candidate_execution(
         "safety_class": str(manifest["safety_class"]),
         "sandbox_profile": profile,
         "target_id": str(manifest["target_id"]),
-        # The threats this qualification actually exercised, named from the
-        # register so the record cannot claim coverage the model never asked
-        # for.
-        "threats_controlled": sorted(
-            threat
-            for threat in register
-            if threat
-            in {
-                "candidate mutates evaluator",
-                "candidate reads holdout",
-                "shell/network abuse",
-                "unsafe challenge",
-            }
-        ),
+        # This runtime-safe subset is drift-checked against the source threat
+        # register; candidate execution must not reopen a source-checkout file
+        # merely to name controls it has already exercised.
+        "threats_controlled": sorted(_EXECUTION_CONTROLLED_THREATS),
     }
     qualification["qualification_hash"] = hash_excluding(
         qualification, "qualification_hash"

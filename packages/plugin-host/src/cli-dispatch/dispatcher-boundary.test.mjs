@@ -27,7 +27,8 @@ test("dispatcher_boundary_test: dispatcher is a fixed module adapter without dom
     source,
     /new URL\(["']\.\.\/dist\/cli\.mjs["'], import\.meta\.url\)/u,
   );
-  assert.match(source, /await import\(payloadCli\.href\)/u);
+  assert.match(source, /const \{ main \} = await import\(payloadCli\.href\)/u);
+  assert.match(source, /await main\(process\.argv\.slice\(2\)\)/u);
 
   for (const forbidden of [
     "PLUGIN_ROOT",

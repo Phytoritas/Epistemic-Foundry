@@ -22,6 +22,7 @@ execution_policy:
   default_read_concurrency: 8
   hard_agent_cap: 16
   hidden_edge_rule: shared writes, mutable contracts, quotas, approvals, credentials, privacy boundaries, migrations, and exclusive resources are dependencies
+  write_scope_resolution_rule: A narrower literal or subtree scope owns a path over a broad scaffold glob; when exact scopes overlap, the dependency-latest package owns only after its predecessors are frozen. Incomparable exact owners remain a serialized SPEC_GAP until the parent assigns one owner before dispatch.
   checkpoint_rule: v3 foundation uses x04 checkpoints; v4 evolution integration uses x06 checkpoints. Only independently reviewed integration packages are safe resume points.
   budget_rule: budget enforcement must be labeled HARD_METERED, HARD_PREALLOCATED, SOFT_ESTIMATE, or UNMETERED
   plugin_rule: host hooks and chat state are adapters; Foundry Kernel and Noetic Ledger own authority
@@ -37,6 +38,7 @@ work_packages:
   depends_on: []
   write_scope:
   - MASTER_SPEC.md
+  - manifests/development_manifest.yaml
   - AGENTS.md
   - CLAUDE.md
   - docs/status_taxonomy.md
@@ -288,7 +290,8 @@ work_packages:
   - a matching projection receipt proves the package snapshot matches the current root canonical bundle
   - the 124-to-126 migration uses a pre-C04 attempt-level reconciliation without adding a static C04-B04 cycle
   - the 126-to-127 RetrievalCandidate migration uses a pre-O02 attempt-level reconciliation without adding a static O02-B04 cycle
-  - the current package snapshot contains exactly 127 canonical schemas and one OpenAPI resource, 128 resources total
+  - the 127-to-128 promotion-commit operation migration records the product-owner-ratified G00-G13 plus post-commit G14 split
+  - the current package snapshot contains exactly 128 canonical schemas and one OpenAPI resource, 129 resources total
   - the pre-C04 projection correction and post-C04 final packaging gate have distinct attempt evidence
   - the skill-context dependency group is reproducible and is not exposed as a runtime dependency
   - dependency revalidation does not edit pyproject.toml or uv.lock
@@ -298,7 +301,7 @@ work_packages:
   - dependency_group_revalidation
   - package_metadata_dependency_audit
   - canonical_projection_integrity
-  - canonical_schema_127_projection
+  - canonical_schema_128_projection
   - pre_o02_projection_receipt
   - pre_c04_projection_receipt
   - final_packaging_gate
@@ -340,6 +343,7 @@ work_packages:
   - schemas/evaluator-qualification-report.schema.json
   - schemas/gate-decision.schema.json
   - schemas/promotion-decision.schema.json
+  - schemas/promotion-commit-operation.schema.json
   - schemas/attestation.schema.json
   - schemas/approval-record.schema.json
   - schemas/capability-lease.schema.json
@@ -385,9 +389,9 @@ work_packages:
   exit_criteria:
   - all canonical artifacts are schema-defined
   - breaking changes are versioned
-  - the canonical schema and matching-example count is exactly 127 after the RetrievalCandidate shared correction
+  - the canonical schema and matching-example count is exactly 128 after the promotion-commit operation ratification
   - DocumentRegistrationRequest, immutable DocumentRegistration, and final DocumentManifest are distinct and lineage-bound
-  - the two exact OpenAPI contract-test oracles consume the 127-contract inventory before targeted validation
+  - the two exact OpenAPI contract-test oracles consume the 128-contract inventory before targeted validation
   - RetrievalCandidate identity, provenance, direction, channel, query-family, hash and nullability constraints are canonical and fail-closed
   - evaluator, holdout, G00-G14, attestation, approval, lease, CAS, and receipt constraints are fail-closed
   required_checks:
@@ -397,7 +401,7 @@ work_packages:
   - document_registration_contract_validation
   - retrieval_candidate_contract_validation
   - evolution_authority_schema_validation
-  - openapi_127_contract_oracle
+  - openapi_128_contract_oracle
   initial_status: NOT_STARTED
   risk_class: critical
   owner_role: bounded_maker
@@ -427,13 +431,13 @@ work_packages:
   exit_criteria:
   - generated models derive from one source
   - manual duplicate enums are forbidden
-  - all 127 canonical schemas project deterministically to Python, TypeScript and UI models
+  - all 128 canonical schemas project deterministically to Python, TypeScript and UI models
   - DocumentRegistration and evolution-authority generated projections remain cross-language equivalent
   - RetrievalCandidate generated projections remain cross-language equivalent
   required_checks:
   - codegen_clean_diff
   - cross_language_fixture_check
-  - generated_contract_127_parity
+  - generated_contract_128_parity
   initial_status: NOT_STARTED
   risk_class: medium
   owner_role: bounded_maker
@@ -462,6 +466,7 @@ work_packages:
   - src/epistemic_foundry/governance/promotion.py
   - src/epistemic_foundry/foundry_kernel/gates.py
   - src/epistemic_foundry/verifier_firewall/firewall.py
+  - src/epistemic_foundry/verifier_firewall/__init__.py
   - tests/test_evolution_chamber.py
   - tests/test_evidence_parliament.py
   - tests/test_foundry_kernel.py
@@ -479,6 +484,7 @@ work_packages:
   - unresolved legacy registration or constitutional artifacts fail closed
   - runtime GateDecision records satisfy the canonical required fields and deterministic decision-hash contract without fabricated defaults
   - runtime HoldoutManifest records satisfy the canonical sealed-access contract and fail closed on missing immutable inputs
+  - VerifierFirewall recomputes HoldoutManifest.acl_policy_hash from its effective principal allowlist and the exact candidate-generating-role denylist, rejecting any caller/policy mismatch
   - C03 resolves the B04-SG002 GateDecision and HoldoutManifest Python migration fingerprints without changing canonical schemas
   required_checks:
   - compatibility_matrix_test
@@ -748,6 +754,11 @@ work_packages:
   exit_criteria:
   - leases are scoped and expiring
   - stale fencing tokens rejected
+  - LOCAL_INSTALLED_SERVICE_PROFILE_V1 exposes only the fixed local service principal and principal_type service with the two evolution grants, all four canonical mcp.plan grants, and every capability named by the eleven canonical T02 descriptors
+  - only descriptor-matching mcp.write capabilities can admit T02 routes; human- and consent-required effects still require separate resolving artifacts, while both evolution capabilities remain non-route caller grants and no outer-service grant includes holdout:read
+  - evolution.run.qualify is bound solely to installed evolve setup and evolution.run.execute is bound solely to installed evolve run; consumers select these grants by exact name rather than array position
+  - Kernel capability composition creates the fixed run-scoped verifier principal and its non-exportable holdout:read grant only inside an admitted run; T05 and installed callers cannot self-assert that principal or grant
+  - grants are never derived from request or descriptor values and the profile never satisfies human authority
   required_checks:
   - lease_expiry_test
   - fencing_test
@@ -928,6 +939,7 @@ work_packages:
   - F03
   write_scope:
   - packages/foundry-kernel/src/forge/session/**
+  - tests/node/installed-forge-mutation-dispatch.test.mjs
   - tests/golden/forge/**
   - artifacts/work_packages/F04/**
   model_tier: frontier
@@ -2824,6 +2836,8 @@ work_packages:
   - no mutation without lease
   - effects reconcile
   - the canonical T02 v1.1 catalog contains eleven tools and composes with the unchanged T01 thirteen-tool catalog to exactly twenty-four tools
+  - every T02 input is schema-admitted before caller authentication, workspace, capability, or runtime-availability projection
+  - authentication normalization admits the exact evolution.run.qualify and evolution.run.execute caller grants as non-route capabilities; neither can authorize a T02 mutation route
   - foundry.work.classify and foundry.session.open remain separate receipt-bound mutations over the existing F01 and F04 ports
   - session OPEN derives its F01 request, run, and policy bindings plus the current E01 head inside the trusted worker rather than accepting caller relabeling
   required_checks:
@@ -3304,18 +3318,29 @@ work_packages:
   - G04
   - N04
   - T04
+  - T05
   - W04
   write_scope:
   - adapters/codex/**
   - plugins/epistemic-foundry/src/**
   - plugins/epistemic-foundry/scripts/**
   - plugins/epistemic-foundry/runtime/**
+  - tests/node/installed-evolution-setup.test.mjs
+  - tests/node/installed-service-authority.test.mjs
+  - tests/governance/test_a_to_z_development_pipeline.py
   model_tier: frontier
   independent_review: required
   exit_criteria:
   - host capability probe used
   - hosted-tool gap explicit
   - provider-neutral plugin lifecycle port preserves exact package identity, PLUGIN_DATA, rollback history, and typed host limitations
+  - installed write authority is constructed only for the verified dist entry, binds one workspace selector to a G03 root identity, and otherwise remains UNAUTHENTICATED
+  - installed evolve setup and evolve run are bound by exact capability name to evolution.run.qualify and evolution.run.execute respectively, invoke the E05 qualification worker and T05 provider-neutral coordinator, and never give the outer service holdout:read or hidden handles/bytes
+  - the exact installed Windows CLI and MCP entrypoints inject the internal paper-curation workspace identity and C:\dev\insight\paper-curation root independently of cwd; public tool inputs cannot select or rebind a workspace, and neither the internal label nor LOCAL_STDIO_READ_V1 creates authority
+  - the Codex host exclusively owns quiescence and fencing of the installed CLI, MCP, hook and tracked child workers, owner-only complete package and PLUGIN_DATA snapshots, and expected-root atomic package-tree activation without affecting unrelated Codex processes or installations
+  - the snapshot port enumerates applicable, captured and unrepresented metadata classes for package and PLUGIN_DATA roots; captured must equal applicable and unrepresented must be empty or upgrade is UNSUPPORTED
+  - Foundry exclusively owns provider-neutral migration apply/rollback, health, integrity, replay and reconciliation semantics, while a management launcher outside the replaced package tree remains available to restore and execute the prior version
+  - every package-byte change requires explicit human trust approval bound to previous and proposed package hashes; trust is never inherited or inferred from build, signature, migration or health success
   required_checks:
   - codex_adapter_test
   - codex_hook_coverage_test
@@ -3653,6 +3678,7 @@ work_packages:
   - hook re-trust tested
   - failed migration rolls back
   - two-version lifecycle executes prepare, activate, forced failure, exact rollback, restored execution and uninstall without cache mutation
+  - failure restores the exact prior package and complete PLUGIN_DATA snapshot through a stable external management launcher, then executes the prior version and requires health, replay and integrity results before reporting rollback success; a missing verification port or unproven restored execution is ROLLBACK_FAILED
   required_checks:
   - upgrade_matrix_test
   - rollback_test
@@ -3679,6 +3705,7 @@ work_packages:
   - Z02
   - Z03
   write_scope:
+  - manifests/acceptance_matrix.yaml
   - artifacts/work_packages/Z04/**
   - reports/**
   model_tier: frontier
@@ -3687,6 +3714,8 @@ work_packages:
   - all A-Z packages reconciled
   - release label matches evidence
   - remaining conditionals have owners
+  - independent integration review is bound to exact source and payload hashes; the eligible human or separate policy-pinned service principal is fixed before the run, but accepts only after the run result and independent review exist; this software-release acceptance never promotes a Claim, Passport or scientific conclusion and never substitutes for explicit human trust approval of changed package bytes
+  - Z04 alone may change acceptance_matrix.status_of_this_bundle from SPEC_BUNDLE to PLUGIN_ALPHA in the release commit after every PLUGIN_ALPHA gate resolves for the same source and payload hashes and the eligible release actor explicitly accepts; T02, F04 and A05 transitions are never reused for this software-release state
   required_checks:
   - final_release_gate
   - independent_attestation
@@ -3741,6 +3770,9 @@ work_packages:
   - all governing v4 schemas, authority boundaries and failure states are implemented exactly
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
+  - D03 content_hash binds exact stored bytes while EvaluatorBundle.bundle_hash and HoldoutManifest.manifest_hash remain distinct canonical self-hashes; all applicable hashes and logical identifiers are verified
+  - build_holdout_manifest derives HoldoutManifest.acl_policy_hash from the effective principal allowlist and exact candidate-generating-role denylist, VerifierFirewall recomputes it, and neither accepts an opaque caller ACL digest
+  - hidden partition bytes remain outside ordinary D03 storage and only Q05 resolves opaque handles inside the verifier boundary
   - all completion and external effects resolve to immutable receipts
   - G00-G14 are exact, ordered, non-waivable where specified and receipt-bound
   - evolution_promotion has the exact 23-node fail-closed sequence
@@ -4055,6 +4087,7 @@ work_packages:
   write_scope:
   - src/epistemic_foundry/effects/v4_e05/**
   - packages/foundry-kernel/src/integrations/evolution-promotion/**
+  - tests/node/evolution-run-qualification-worker.test.mjs
   - artifacts/work_packages/E05/**
   model_tier: balanced
   independent_review: required
@@ -4063,6 +4096,11 @@ work_packages:
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
   - all completion and external effects resolve to immutable receipts
+  - the Kernel-side qualify_evolution_run worker admits only a complete EvolutionRunSpec
+    re-derived through the canonical C03 builder, then binds the run ID, spec hash, evaluator
+    bundle and holdout manifest through the existing D01/D03/E01 and E02/E03 authorities
+  - run qualification and promotion-effect composition cannot accept or release their own result;
+    Z04 review and its separate release authority remain outside E05
   - the promotion commit adapter implements the A05 port by composing E02 intents/attempts/receipts,
     E03 leases and fencing, and the Kernel lease-protected transaction
   - the Kernel-side handler builds its synchronous transaction callback in-process and never
@@ -4517,6 +4555,7 @@ work_packages:
   - all governing v4 schemas, authority boundaries and failure states are implemented exactly
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
+  - seal_holdout_boundary supplies the effective holdout-read principal list to the canonical builder and never accepts or forwards an opaque ACL policy digest
   - all completion and external effects resolve to immutable receipts
   required_checks:
   - schema_and_type_check
@@ -4964,6 +5003,7 @@ work_packages:
   - all governing v4 schemas, authority boundaries and failure states are implemented exactly
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
+  - one atomic VerifierFirewall operation authenticates the exact verifier principal, validates the sealed ACL and logical identity, requires content_hashes to equal the unordered exact set of one distinct concealed blob hash per unique hidden, OOD and adversarial handle, verifies each handle echo and byte hash without positional binding, consumes the resolved bytes in the verifier, and returns neither bytes nor reusable admission authority
   - all completion and external effects resolve to immutable receipts
   required_checks:
   - schema_and_type_check
@@ -5106,6 +5146,8 @@ work_packages:
   - C05
   write_scope:
   - src/epistemic_foundry/security/v4_s05/**
+  - src/epistemic_foundry/security/container_executor.py
+  - src/epistemic_foundry/security/concealed_material.py
   - artifacts/work_packages/S05/**
   model_tier: frontier
   independent_review: required
@@ -5113,6 +5155,7 @@ work_packages:
   - all governing v4 schemas, authority boundaries and failure states are implemented exactly
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
+  - the bounded container executor refuses any execution authority containing hidden-partition handles, hidden bytes or holdout:read
   - all completion and external effects resolve to immutable receipts
   required_checks:
   - schema_and_type_check
@@ -5174,13 +5217,17 @@ work_packages:
 - id: T05
   phase: P20-T
   phase_title: Tools, MCP, CLI and sandbox
-  title: Evolution CLI/MCP tools, sandbox executors and Shinka backend adapter
+  title: Evolution CLI/MCP tools, provider-neutral run coordinator and Shinka backend adapter
   depends_on:
   - T04
   - S05
   - G05
+  - E05
+  - Q05
   write_scope:
   - src/epistemic_foundry/adapters/v4_t05/**
+  - src/epistemic_foundry/cli/main.py
+  - src/epistemic_foundry/plugin_shell/alpha_evolve.py
   - artifacts/work_packages/T05/**
   model_tier: balanced
   independent_review: required
@@ -5189,6 +5236,20 @@ work_packages:
   - happy path, negative path, crash/resume and adversarial tests cover the package scope
   - no candidate, model, prompt, backend or hook acquires evaluator, holdout or promotion authority
   - all completion and external effects resolve to immutable receipts
+  - the provider-neutral run coordinator consumes only the immutable EvolutionRunSpec identity
+    qualified by E05 through the canonical C03 builder and independently compares the complete
+    document and spec hash before candidate execution
+  - E05 alone persists the QUALIFIED immutable run identity; any private T05 bridge may only
+    re-derive and validate the complete C03 bytes and E05-qualified identity before coordination,
+    and cannot emit or persist qualification state
+  - the provider-neutral run coordinator verifies each D03 exact-byte hash and parsed inner
+    self-hash, invokes S05 candidate execution, and delegates opaque handle resolution to Q05
+    through a Kernel-composed run-scoped AG-PLUGIN-ALPHA-LOCAL-VERIFIER grant that T05 cannot mint,
+    export or pass to candidate, evaluator, backend or outer installed-service code
+  - T05 owns only provider-neutral run-coordinator entry points inside the shared cli/main.py and
+    plugin_shell/alpha_evolve.py files; X01 alone binds installed evolve setup to E05 and evolve run
+    to T05, and unrelated CLI and plugin-shell behavior stays outside T05
+  - run completion remains an execution result rather than acceptance, release or promotion
   required_checks:
   - schema_and_type_check
   - unit_and_contract_tests

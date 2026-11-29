@@ -2557,11 +2557,20 @@ if (pythonPolicy?.duplicateImplementationPolicy !== "forbidden") {
       for (const path of await walk(absolute)) {
         if (extname(path) !== ".py") continue;
         const modulePath = relative(absolute, path).split(sep).join("/");
-        modules.set(
-          pythonModuleIdentity(modulePath),
-          relative(repoRoot, path).split(sep).join("/"),
-        );
         const text = await readFile(path, "utf8");
+        // An empty __init__.py is a compatibility marker, not a second
+        // implementation of the package owned by the other Python root.  It
+        // is ignored only while it remains semantically empty; adding imports,
+        // exports, constants, or executable code makes the duplicate visible
+        // again and fails this boundary check.
+        const emptyPackageMarker = modulePath.endsWith("/__init__.py")
+          && text.trim() === "";
+        if (!emptyPackageMarker) {
+          modules.set(
+            pythonModuleIdentity(modulePath),
+            relative(repoRoot, path).split(sep).join("/"),
+          );
+        }
         if (/sys\.path\.(?:append|insert)\s*\(/.test(text)) {
           fail(`${relative(repoRoot, path)}: sys.path mutation can bypass component boundaries`);
         }

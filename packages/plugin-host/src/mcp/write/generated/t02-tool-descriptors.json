@@ -39,18 +39,21 @@
         "properties": {
           "workspace_id": {
             "type": "string",
-            "minLength": 1
+            "minLength": 3,
+            "maxLength": 128
           },
           "dry_run": {
             "type": "boolean"
           },
           "expected_revision": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 16,
+            "pattern": "^(?:0|[1-9][0-9]*)(?![\\s\\S])"
           },
           "idempotency_key": {
             "type": "string",
-            "minLength": 1,
+            "minLength": 8,
             "maxLength": 200
           },
           "approval_record_ids": {
@@ -63,7 +66,8 @@
           },
           "target_ref": {
             "type": "string",
-            "minLength": 1
+            "minLength": 3,
+            "maxLength": 128
           },
           "arguments": {
             "type": "object",
@@ -71,7 +75,8 @@
             "properties": {
               "session_id": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 3,
+                "maxLength": 128
               },
               "to_phase": {
                 "enum": [
@@ -85,7 +90,8 @@
               },
               "transition_request_artifact_id": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 3,
+                "maxLength": 128
               }
             },
             "required": [
@@ -663,10 +669,10 @@
               "memory_class": {
                 "enum": [
                   "USER",
-                  "PROJECT",
+                  "WORKSPACE",
                   "SESSION",
-                  "SKILL",
-                  "SYSTEM",
+                  "EVIDENCE",
+                  "REGULATED",
                   "EPHEMERAL"
                 ]
               },
@@ -833,11 +839,13 @@
             "properties": {
               "run_id": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 3,
+                "maxLength": 128
               },
               "request_id": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 3,
+                "maxLength": 128
               },
               "request_text": {
                 "type": "string"

@@ -10,6 +10,7 @@ import {
   SQLITE_STORE_MODE,
   SQLiteStateStoreError,
   openSQLiteStateStore,
+  openSQLiteStateStoreReadOnly,
 } from "./sqlite-state-store.mjs";
 
 const withStorePath = (callback) => {
@@ -66,6 +67,97 @@ test("SQLite store uses WAL and committed state survives reopen", () =>
         value: { state: "PAUSED" },
       });
       assert.equal(readJournalMode(databasePath), "wal");
+    } finally {
+      store.close();
+    }
+  }));
+
+test("read transaction holds one WAL snapshot and revokes its read-only view", () =>
+  withStorePath((databasePath) => {
+    const writer = openSQLiteStateStore(databasePath);
+    writer.createRevisionedRecord({
+      recordType: "session",
+      recordId: "snapshot",
+      value: { state: "BEFORE" },
+    });
+    const reader = openSQLiteStateStoreReadOnly(databasePath);
+    let escapedView;
+    try {
+      const observed = reader.readTransaction((view) => {
+        escapedView = view;
+        const before = view.readRevisionedRecord("session", "snapshot");
+        const update = writer.compareAndSwapRevision({
+          recordType: "session",
+          recordId: "snapshot",
+          expectedRevision: 0,
+          value: { state: "AFTER" },
+        });
+        assert.equal(update.ok, true);
+        const afterConcurrentCommit = view.readRevisionedRecord("session", "snapshot");
+        assert.throws(
+          () => reader.readRevisionedRecord("session", "snapshot"),
+          (error) =>
+            error instanceof SQLiteStateStoreError &&
+            error.code === "READ_TRANSACTION_VIEW_REQUIRED",
+        );
+        assert.throws(
+          () => reader.readTransaction(() => null),
+          (error) =>
+            error instanceof SQLiteStateStoreError &&
+            error.code === "NESTED_TRANSACTION_DENIED",
+        );
+        assert.throws(
+          () => reader.checkIntegrity(),
+          (error) =>
+            error instanceof SQLiteStateStoreError &&
+            error.code === "READ_TRANSACTION_MUTATION_DENIED",
+        );
+        assert.throws(
+          () => reader.close(),
+          (error) =>
+            error instanceof SQLiteStateStoreError &&
+            error.code === "READ_TRANSACTION_MUTATION_DENIED",
+        );
+        return { afterConcurrentCommit, before };
+      });
+
+      assert.deepEqual(observed.before.value, { state: "BEFORE" });
+      assert.deepEqual(observed.afterConcurrentCommit.value, { state: "BEFORE" });
+      assert.throws(
+        () => escapedView.readRevisionedRecord("session", "snapshot"),
+        (error) =>
+          error instanceof SQLiteStateStoreError &&
+          error.code === "READ_TRANSACTION_VIEW_EXPIRED",
+      );
+      assert.deepEqual(reader.readRevisionedRecord("session", "snapshot").value, {
+        state: "AFTER",
+      });
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  }));
+
+test("read transaction denies mutation through the original writable store", () =>
+  withStorePath((databasePath) => {
+    const store = openSQLiteStateStore(databasePath);
+    try {
+      store.readTransaction((view) => {
+        assert.equal(view.readRevisionedRecord("session", "missing"), null);
+        assert.throws(
+          () =>
+            store.createRevisionedRecord({
+              recordType: "session",
+              recordId: "must-not-write",
+              value: { state: "DENIED" },
+            }),
+          (error) =>
+            error instanceof SQLiteStateStoreError &&
+            error.code === "READ_TRANSACTION_MUTATION_DENIED",
+        );
+      });
+      assert.equal(store.mode, SQLITE_STORE_MODE.ACTIVE);
+      assert.equal(store.readRevisionedRecord("session", "must-not-write"), null);
     } finally {
       store.close();
     }
@@ -254,6 +346,61 @@ test("rejected async transaction is observed while its continuation remains revo
     const observer = openSQLiteStateStore(databasePath);
     try {
       assert.equal(observer.readRevisionedRecord("session", "before-rejected-await"), null);
+    } finally {
+      observer.close();
+    }
+  } finally {
+    store.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("async read transaction revokes its view and seals the original store", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "foundry-d01-async-read-"));
+  const databasePath = path.join(directory, "foundry.db");
+  const store = openSQLiteStateStore(databasePath);
+  let viewError;
+  let mutationError;
+  let completeContinuation;
+  const continuationComplete = new Promise((resolve) => {
+    completeContinuation = resolve;
+  });
+
+  try {
+    assert.throws(
+      () =>
+        store.readTransaction(async (view) => {
+          await Promise.resolve();
+          try {
+            view.readRevisionedRecord("session", "after-await");
+          } catch (error) {
+            viewError = error;
+          }
+          try {
+            store.createRevisionedRecord({
+              recordType: "session",
+              recordId: "after-await",
+              value: { state: "MUST_BE_DENIED" },
+            });
+          } catch (error) {
+            mutationError = error;
+          } finally {
+            completeContinuation();
+          }
+        }),
+      (error) =>
+        error instanceof SQLiteStateStoreError && error.code === "ASYNC_TRANSACTION_DENIED",
+    );
+
+    await continuationComplete;
+    assert.equal(viewError?.code, "READ_TRANSACTION_VIEW_EXPIRED");
+    assert.equal(mutationError?.code, "STORE_SAFE_MODE");
+    assert.equal(store.mode, SQLITE_STORE_MODE.SAFE_MODE);
+    assert.equal(store.safeModeReason.code, "ASYNC_TRANSACTION_DENIED");
+
+    const observer = openSQLiteStateStore(databasePath);
+    try {
+      assert.equal(observer.readRevisionedRecord("session", "after-await"), null);
     } finally {
       observer.close();
     }

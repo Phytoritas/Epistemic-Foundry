@@ -17,7 +17,7 @@ import math
 import jsonschema
 import pytest
 
-from evaluator import (
+from evals.retrieval_verdict.evaluator import (
     CALIBRATION_SCHEMA_PATH,
     MINIMUM_CALIBRATION_SAMPLE,
     RELIABILITY_BIN_COUNT,

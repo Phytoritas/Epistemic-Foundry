@@ -108,9 +108,11 @@ const SURFACE_FIELDS = Object.freeze([
   "membership",
   "authority_objects",
   "denied_authority",
+  "runtime_commands",
   "skills",
 ]);
 const MEMBERSHIP_FIELDS = Object.freeze(["reference_id_prefixes", "reference_ids"]);
+const RUNTIME_COMMAND_FIELDS = Object.freeze(["command", "mutating", "title"]);
 /** The authorities the exit criteria forbid a routing layer from acquiring. */
 const DENIED_AUTHORITY = Object.freeze(["evaluator_mutation", "holdout_read", "promotion"]);
 /** The effect class of a command that performs an effect rather than planning one. */
@@ -161,6 +163,37 @@ const requireCanonicalStrings = (value, label) => {
   const sorted = [...value].sort();
   if (value.some((entry, index) => entry !== sorted[index])) {
     fail("DECLARATION_NONCANONICAL", `${label} must be sorted`, { label, value });
+  }
+  if (new Set(value).size !== value.length) {
+    fail("DECLARATION_NONCANONICAL", `${label} must not repeat an entry`, { label, value });
+  }
+  return Object.freeze([...value]);
+};
+
+const RUNTIME_VERB_ORDER = Object.freeze(new Map([
+  ["setup", 0],
+  ["run", 1],
+]));
+
+const runtimeCommandOrder = (left, right) => {
+  const leftVerb = left.split(" ").at(-1);
+  const rightVerb = right.split(" ").at(-1);
+  const leftRank = RUNTIME_VERB_ORDER.get(leftVerb) ?? 2;
+  const rightRank = RUNTIME_VERB_ORDER.get(rightVerb) ?? 2;
+  return leftRank - rightRank || (left < right ? -1 : left > right ? 1 : 0);
+};
+
+const requireCanonicalRuntimeCommands = (value, label) => {
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+    fail("DECLARATION_NONCANONICAL", `${label} must be an array of strings`, { label });
+  }
+  const sorted = [...value].sort(runtimeCommandOrder);
+  if (value.some((entry, index) => entry !== sorted[index])) {
+    fail(
+      "DECLARATION_NONCANONICAL",
+      `${label} must follow setup-before-run lifecycle order`,
+      { label, value },
+    );
   }
   if (new Set(value).size !== value.length) {
     fail("DECLARATION_NONCANONICAL", `${label} must not repeat an entry`, { label, value });
@@ -244,14 +277,37 @@ export const parseProposedCommands = (specText) => {
  * let an unreadable policy pass as an absent one, which is exactly the case
  * that must not silently succeed.
  */
+const INTERNAL_AGENT_POLICY_MARKER = "# foundry-routing-v1";
+const AGENT_POLICY_FIELDS = Object.freeze([
+  "allow_implicit_invocation",
+  "invocation_disposition",
+  "sensitive",
+  "side_effecting",
+]);
+
 export const parseAgentCard = (yamlText, label) => {
   const policy = {};
   const phrases = { should_not_trigger: [], should_trigger: [] };
   let block = null;
+  let internalProjection = false;
   let listKey = null;
   for (const rawLine of yamlText.split("\n")) {
-    const line = rawLine.replace(/\r$/u, "");
+    let line = rawLine.replace(/\r$/u, "");
+    if (line === INTERNAL_AGENT_POLICY_MARKER) {
+      internalProjection = true;
+      block = null;
+      listKey = null;
+      continue;
+    }
+    if (internalProjection) {
+      if (line.startsWith("#")) {
+        line = line.slice(1);
+      } else {
+        internalProjection = false;
+      }
+    }
     if (line.trim().length === 0) continue;
+    if (line.trimStart().startsWith("#")) continue;
     if (!line.startsWith(" ")) {
       block = line.trim().replace(/:$/u, "");
       listKey = null;
@@ -263,6 +319,9 @@ export const parseAgentCard = (yamlText, label) => {
         fail("POLICY_DRIFT", `${label} holds an unreadable policy line: ${line.trim()}`, { label });
       }
       const [, key, raw] = match;
+      if (!AGENT_POLICY_FIELDS.includes(key)) {
+        fail("POLICY_DRIFT", `${label} declares an unknown policy field ${key}`, { label });
+      }
       policy[key] = raw === "true" ? true : raw === "false" ? false : raw.replace(/^"(.*)"$/u, "$1");
       continue;
     }
@@ -284,8 +343,12 @@ export const parseAgentCard = (yamlText, label) => {
       phrases[listKey].push(item[1]);
     }
   }
-  if (Object.keys(policy).length === 0) {
-    fail("POLICY_DRIFT", `${label} declares no invocation policy`, { label });
+  const missingPolicy = AGENT_POLICY_FIELDS.filter((field) => !Object.hasOwn(policy, field));
+  if (missingPolicy.length > 0) {
+    fail("POLICY_DRIFT", `${label} omits internal routing policy`, {
+      label,
+      missing_policy: missingPolicy,
+    });
   }
   return Object.freeze({
     exclusionPhrases: Object.freeze([...phrases.should_not_trigger]),
@@ -475,7 +538,17 @@ export const deriveAuthorityBearingCommands = (projected, authorityObjects) =>
 const verifyCommands = (loaded) => {
   const proposed = new Set(loaded.proposedCommands);
   const projected = new Map(loaded.projectedCommands.map((row) => [row.command, row]));
+  const runtime = new Map(loaded.runtimeCommands.map((row) => [row.command, row]));
   const claimed = new Map();
+  const claim = (command, skillId) => {
+    if (claimed.has(command)) {
+      fail("COMMAND_CLAIMED_TWICE", `"${command}" is claimed by two skills`, {
+        command,
+        skill_ids: [claimed.get(command), skillId],
+      });
+    }
+    claimed.set(command, skillId);
+  };
   for (const skill of loaded.surface.skills) {
     for (const command of skill.proposed_commands) {
       if (!proposed.has(command)) {
@@ -484,22 +557,16 @@ const verifyCommands = (loaded) => {
           skill_id: skill.skill_id,
         });
       }
-      if (projected.has(command)) {
-        fail("COMMAND_MISDECLARED", `"${command}" is already projected by the tool surface`, {
+      if (projected.has(command) || runtime.has(command)) {
+        fail("COMMAND_MISDECLARED", `"${command}" is already available on a runtime surface`, {
           command,
           skill_id: skill.skill_id,
         });
       }
-      if (claimed.has(command)) {
-        fail("COMMAND_CLAIMED_TWICE", `"${command}" is claimed by two skills`, {
-          command,
-          skill_ids: [claimed.get(command), skill.skill_id],
-        });
-      }
-      claimed.set(command, skill.skill_id);
+      claim(command, skill.skill_id);
     }
     for (const command of skill.available_commands) {
-      if (!projected.has(command)) {
+      if (!projected.has(command) && !runtime.has(command)) {
         fail("COMMAND_UNPROJECTED", `${skill.skill_id} names unprojected command "${command}"`, {
           command,
           skill_id: skill.skill_id,
@@ -511,6 +578,13 @@ const verifyCommands = (loaded) => {
           skill_id: skill.skill_id,
         });
       }
+      if (runtime.has(command) && !proposed.has(command)) {
+        fail("COMMAND_UNPROPOSED", `${skill.skill_id} names unproposed local command "${command}"`, {
+          command,
+          skill_id: skill.skill_id,
+        });
+      }
+      if (proposed.has(command)) claim(command, skill.skill_id);
     }
   }
   const unrouted = [...proposed].filter((command) => !claimed.has(command)).sort();
@@ -545,6 +619,29 @@ export const loadSurface = ({ root = REPOSITORY_ROOT } = {}) => {
     });
   }
   const authorityObjects = requireCanonicalStrings(surface.authority_objects, "authority_objects");
+  if (!Array.isArray(surface.runtime_commands)) {
+    fail("SURFACE_UNREADABLE", "runtime_commands must be an array");
+  }
+  const runtimeCommands = surface.runtime_commands.map((row, index) => {
+    requireFields(row, RUNTIME_COMMAND_FIELDS, `runtime_commands[${index}]`);
+    if (
+      typeof row.command !== "string" ||
+      row.command.length === 0 ||
+      typeof row.title !== "string" ||
+      row.title.length === 0 ||
+      typeof row.mutating !== "boolean"
+    ) {
+      fail("SURFACE_UNREADABLE", `runtime_commands[${index}] is invalid`);
+    }
+    if (row.command.startsWith("promote ")) {
+      fail("AUTHORITY_CLAIMED", `runtime command "${row.command}" carries promotion authority`);
+    }
+    return Object.freeze({ ...row });
+  });
+  requireCanonicalRuntimeCommands(
+    runtimeCommands.map((row) => row.command),
+    "runtime_commands[].command",
+  );
 
   const inventory = sourceJson(INVENTORY_PATH);
   verifyInventoryIntegrity(root, inventory);
@@ -590,6 +687,16 @@ export const loadSurface = ({ root = REPOSITORY_ROOT } = {}) => {
   for (const path of agentCardPaths.values()) sourceBytes.set(path, readBytes(root, path));
 
   const projectedCommands = commandSurface();
+  const projectedCommandNames = new Set(projectedCommands.map((row) => row.command));
+  for (const row of runtimeCommands) {
+    if (projectedCommandNames.has(row.command)) {
+      fail(
+        "COMMAND_CLAIMED_TWICE",
+        `"${row.command}" exists on both MCP and local surfaces`,
+        { command: row.command },
+      );
+    }
+  }
   const authorityBearingCommands = deriveAuthorityBearingCommands(
     projectedCommands,
     authorityObjects,
@@ -614,6 +721,7 @@ export const loadSurface = ({ root = REPOSITORY_ROOT } = {}) => {
     mutableSearchSpace: Object.freeze([...mutableSearchSpace]),
     projectedCommands: Object.freeze(projectedCommands),
     proposedCommands: parseProposedCommands(sourceText(SPEC_PATH)),
+    runtimeCommands: Object.freeze(runtimeCommands),
     referencesById: new Map(inventory.references.map((row) => [row.reference_id, row])),
     root,
     sourceDigests: [...sourceBytes.entries()]
@@ -674,7 +782,12 @@ const skillCandidate = (loaded, skillId) => {
  */
 export const surfaceReceipt = (loaded) => {
   const sources = loaded.sourceDigests.map((row) => ({ ...row }));
-  const byCommand = new Map(loaded.projectedCommands.map((row) => [row.command, row]));
+  const availableByCommand = new Map(
+    [...loaded.projectedCommands, ...loaded.runtimeCommands].map((row) => [
+      row.command,
+      row,
+    ]),
+  );
   const availableCommands = [
     ...new Set(loaded.surface.skills.flatMap((row) => row.available_commands)),
   ].sort();
@@ -682,7 +795,7 @@ export const surfaceReceipt = (loaded) => {
     authority_bearing_commands: [...loaded.authorityBearingCommands],
     available_commands: availableCommands.map((command) => ({
       command,
-      side_effect_class: byCommand.get(command).mutating ? MUTATING : "NON_MUTATING",
+      side_effect_class: availableByCommand.get(command).mutating ? MUTATING : "NON_MUTATING",
     })),
     denied_authority: [...loaded.surface.denied_authority],
     implicitly_reachable_skill_ids: loaded.surface.skills
@@ -705,9 +818,10 @@ export const surfaceReceipt = (loaded) => {
       title: row.title,
       tool: row.tool,
     })),
+    runtime_commands: loaded.runtimeCommands.map((row) => ({ ...row })),
     proposed_command_count: loaded.proposedCommands.length,
     proposed_commands_projected: loaded.proposedCommands.filter((command) =>
-      byCommand.has(command),
+      loaded.projectedCommands.some((row) => row.command === command),
     ),
     skill_count: loaded.surface.skills.length,
     sources,

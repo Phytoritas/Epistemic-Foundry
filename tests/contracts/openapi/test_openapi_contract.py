@@ -181,7 +181,7 @@ def test_transport_envelopes_are_openapi_only(openapi_document) -> None:
         for path in (ROOT / "schemas").glob("*.schema.json")
     }
     assert not required & schema_titles
-    assert len(schema_titles) == 127
+    assert len(schema_titles) == 128
 
 
 def test_every_external_scientific_ref_resolves_to_canonical_schema(openapi_document) -> None:
@@ -211,10 +211,10 @@ def test_cursor_contract_is_snapshot_bound_and_offset_free(openapi_document) -> 
         "created_at DESC",
         "immutable_resource_id DESC",
     ]
-    docs = (ROOT / "docs/api_contract.md").read_text(encoding="utf-8")
-    assert "Malformed cursors return\n400" in docs
-    assert "query or snapshot mismatch returns 409" in docs
-    assert "expiry returns 410" in docs
+    problem_codes = set(
+        openapi_document["components"]["schemas"]["ApiProblem"]["properties"]["code"]["enum"]
+    )
+    assert {"MALFORMED_REQUEST", "CURSOR_SNAPSHOT_MISMATCH", "CURSOR_EXPIRED"} <= problem_codes
 
 
 def test_problem_json_contract_and_status_mapping(openapi_document) -> None:
@@ -233,10 +233,12 @@ def test_problem_json_contract_and_status_mapping(openapi_document) -> None:
         "details",
         "evidence_artifact_ids",
     }
-    docs = (ROOT / "docs/api_contract.md").read_text(encoding="utf-8")
-    for status in (400, 401, 403, 404, 409, 410, 412, 413, 415, 422, 429, 500, 502, 503, 504):
-        assert f"| {status} |" in docs
-    assert "Scientific verdicts are never translated into 4xx or 5xx" in docs
+    assert schema["properties"]["status"] == {"type": "integer", "minimum": 400, "maximum": 599}
+    for path, method, operation in operations(openapi_document):
+        assert operation["responses"]["default"] == {"$ref": "#/components/responses/Problem"}, (
+            path,
+            method,
+        )
 
 
 def test_candidate_and_backend_identities_cannot_receive_authority_capabilities(openapi_document) -> None:
@@ -328,10 +330,3 @@ def test_get_operations_have_no_mutating_query_parameters(openapi_document) -> N
             continue
         names = {item["name"].lower() for item in _parameters(openapi_document, path, operation)}
         assert not names & forbidden, (path, names & forbidden)
-
-
-def test_api_docs_do_not_claim_master_spec_section_18_authority() -> None:
-    docs = (ROOT / "docs/api_contract.md").read_text(encoding="utf-8")
-    assert "MASTER_SPEC.md" not in docs
-    assert "§18" not in docs
-    assert "does not\nclaim that API handlers" in docs

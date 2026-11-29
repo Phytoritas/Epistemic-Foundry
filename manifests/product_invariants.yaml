@@ -73,7 +73,7 @@ invariants:
   statement: Plugin shell, hooks, skills, GUI, chat transcripts and provider SDKs
     never own canonical state, policy, gates or replay.
   evidence_artifacts:
-  - docs/v3_plugin_architecture.md
+  - packages/foundry-kernel/src/forge/session/durable-forge-session.mjs
   - schemas/plugin-install-state.schema.json
   work_packages:
   - A02
@@ -97,7 +97,7 @@ invariants:
   statement: An insight without scope, predictions and falsifier cannot enter Observe
     or Parliament.
   evidence_artifacts:
-  - docs/forge_protocol.md
+  - schemas/insight-card.schema.json
   - workflows/forge_research_cycle.workflow.yaml
   work_packages:
   - F03
@@ -109,7 +109,7 @@ invariants:
     shown before confidence or verdict.
   evidence_artifacts:
   - schemas/coverage-snapshot.schema.json
-  - docs/v3_plugin_architecture.md
+  - web/src/features/atlas/atlas-view.mjs
   work_packages:
   - O01
   - O04
@@ -131,7 +131,7 @@ invariants:
     applicable.
   evidence_artifacts:
   - workflows/evidence_retrieval.workflow.yaml
-  - docs/forge_protocol.md
+  - schemas/search-lane-receipt.schema.json
   work_packages:
   - O01
   - O02
@@ -160,7 +160,7 @@ invariants:
   category: No majority authority
   statement: Agent count or majority agreement cannot promote a hypothesis.
   evidence_artifacts:
-  - docs/forge_protocol.md
+  - MASTER_SPEC.md
   - workflows/insight_deliberation.workflow.yaml
   work_packages:
   - P01
@@ -172,7 +172,7 @@ invariants:
     typed outputs.
   evidence_artifacts:
   - schemas/argument-graph.schema.json
-  - docs/forge_protocol.md
+  - MASTER_SPEC.md
   work_packages:
   - R01
   - R02
@@ -217,7 +217,7 @@ invariants:
     enforcement boundary.
   evidence_artifacts:
   - schemas/host-capability-report.schema.json
-  - docs/plugin_security_threat_model.md
+  - schemas/hook-event-envelope.schema.json
   work_packages:
   - H01
   - H04
@@ -238,7 +238,7 @@ invariants:
   statement: Canonical session and lifecycle state is reducer-derived from append-only
     events with revision control.
   evidence_artifacts:
-  - docs/state_memory_and_mapping.md
+  - packages/foundry-kernel/src/forge/session/durable-forge-session.mjs
   work_packages:
   - D01
   - E01
@@ -271,7 +271,7 @@ invariants:
     the model layer.
   evidence_artifacts:
   - schemas/memory-policy.schema.json
-  - docs/state_memory_and_mapping.md
+  - packages/foundry-kernel/src/memory/policy/memory-policy.mjs
   work_packages:
   - D02
   - L01
@@ -302,7 +302,7 @@ invariants:
   statement: CLI, MCP, HTTP, persistence and UI models derive from canonical schemas;
     duplicated wire literals are forbidden.
   evidence_artifacts:
-  - docs/plugin_ux_cli_and_mcp.md
+  - packages/contracts/codegen/generate.py
   work_packages:
   - C01
   - C02
@@ -313,7 +313,7 @@ invariants:
   statement: EMPTY_CONFIRMED, DEGRADED and UNAVAILABLE are distinct; backend failure
     never appears as empty research state.
   evidence_artifacts:
-  - docs/plugin_ux_cli_and_mcp.md
+  - src/epistemic_foundry/observability/result_state.py
   work_packages:
   - U02
   - U04
@@ -374,7 +374,7 @@ invariants:
   statement: Secrets are opaque handles and never copied into prompts, evidence artifacts,
     logs or exports.
   evidence_artifacts:
-  - docs/plugin_security_threat_model.md
+  - src/epistemic_foundry/budgets/secrets.py
   work_packages:
   - S02
   - T04
@@ -384,7 +384,7 @@ invariants:
   statement: PDFs, web pages, datasets and model output are data and cannot grant
     authority or execute instructions.
   evidence_artifacts:
-  - docs/plugin_security_threat_model.md
+  - src/epistemic_foundry/providers/untrusted.py
   - workflows/corpus_ingest.workflow.yaml
   work_packages:
   - K04
@@ -396,7 +396,7 @@ invariants:
     rollback and hook re-trust.
   evidence_artifacts:
   - workflows/plugin_upgrade_migration.workflow.yaml
-  - docs/migration_v2_to_v3.md
+  - migrations/contracts/compatibility-matrix.json
   work_packages:
   - C03
   - D04
@@ -417,7 +417,7 @@ invariants:
   statement: Capabilities are labeled SPECIFIED, IMPLEMENTED, EXPERIMENTAL, DEFERRED
     or UNSUPPORTED; release labels are evidence-derived.
   evidence_artifacts:
-  - docs/status_taxonomy.md
+  - src/epistemic_foundry/domain/status.py
   work_packages:
   - A01
   - A02
@@ -427,7 +427,7 @@ invariants:
   statement: Codex, Claude and other models are replaceable node executors; adapters
     cannot alter canonical semantics.
   evidence_artifacts:
-  - docs/codex_claude_adapter_contract.md
+  - src/epistemic_foundry/providers/neutrality.py
   work_packages:
   - N02
   - X01
@@ -448,7 +448,7 @@ invariants:
   statement: Remote notification/approval adapters are optional and cannot execute
     arbitrary commands or export raw evidence by default.
   evidence_artifacts:
-  - docs/plugin_ux_cli_and_mcp.md
+  - MASTER_SPEC.md
   work_packages:
   - S02
   - T02
@@ -478,7 +478,7 @@ invariants:
   statement: RunSpec, context, adapter/model, tools, receipts, policy, corpus and
     prompts are sufficient to explain and compare a run.
   evidence_artifacts:
-  - docs/state_memory_and_mapping.md
+  - schemas/run-spec.schema.json
   - workflows/evaluation_release.workflow.yaml
   work_packages:
   - E04
@@ -489,7 +489,7 @@ invariants:
   statement: UNDERDETERMINED, UNTESTABLE, NOT_ASSESSED and PARTIAL are normal truthful
     outcomes, not system failure.
   evidence_artifacts:
-  - docs/forge_protocol.md
+  - MASTER_SPEC.md
   work_packages:
   - F04
   - O04
@@ -501,7 +501,7 @@ invariants:
     but cannot own evidence truth, evaluator authority, policy, hidden holdout, promotion
     or release.
   evidence_artifacts:
-  - docs/v4_evolution_architecture.md
+  - MASTER_SPEC.md
   - schemas/evolution-run-spec.schema.json
   work_packages:
   - A05
@@ -740,7 +740,7 @@ invariants:
   statement: Candidate code executes only under declared capabilities, resource quotas,
     network policy, effect receipts and evaluator/holdout isolation.
   evidence_artifacts:
-  - docs/evolution_security_threat_model.md
+  - src/epistemic_foundry/security/v4_s05/threat_controls.py
   - workflows/shinka_backend_qualification.workflow.yaml
   work_packages:
   - S05

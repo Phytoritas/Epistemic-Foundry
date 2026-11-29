@@ -9,6 +9,9 @@ test("fresh_install_test, PATH-less installed status, and clean_uninstall_test",
   assert.equal(result.final_status, "PASS");
   assert.equal(result.isolation.isolated_user_profile, true);
   assert.equal(result.isolation.personal_marketplace_visible, false);
+  assert.equal(result.isolation.exact_codex_cli_environment_allowlist, true);
+  assert.equal(result.isolation.isolated_temp, true);
+  assert.equal(result.isolation.real_user_state_not_selected, true);
   assert.equal(result.fresh_install_test.marketplace_add, "PASS");
   assert.equal(result.fresh_install_test.plugin_install, "PASS");
   assert.equal(result.fresh_install_test.installed_cache_copy, "PASS");

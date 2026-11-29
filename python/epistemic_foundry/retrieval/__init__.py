@@ -1,2 +1,1 @@
-"""Deterministic retrieval planning components."""
 

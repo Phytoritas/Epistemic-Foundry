@@ -144,7 +144,15 @@ test("hook_feature_probe_test: changed active hook bytes require exact re-trust"
 });
 
 test("hook_feature_probe_test: removed hook hashes also invalidate prior trust", () => {
-  const current = definitions();
+  const current = [
+    ...definitions(),
+    {
+      hookId: "second-active-hook.json",
+      observedHash: hashHookDefinitionBytes(
+        Buffer.from('{"second":"active"}\n', "utf8"),
+      ),
+    },
+  ];
   const removed = current.pop();
   const trust = verifyHookTrust({
     hookDefinitions: current,

@@ -23,7 +23,7 @@ from copy import deepcopy
 from typing import Any, Iterable, Sequence
 
 from ..contracts import validate_artifact
-from ..domain.hashing import hash_excluding
+from ..domain.hashing import hash_excluding, sha256_of_payload
 from ..domain.ids import new_id
 from ..domain.time import utc_now_iso
 
@@ -41,6 +41,8 @@ CANDIDATE_GENERATING_ROLES = frozenset(
     }
 )
 
+HOLDOUT_READ_POLICY_TYPE = "epistemic-foundry.holdout-read-policy/v1"
+
 
 class EvaluatorDrift(RuntimeError):
     """A sealed evaluator bundle changed during a run."""
@@ -54,6 +56,39 @@ class FirewallRefusal(ValueError):
     """A bundle or manifest violates the firewall contract at seal time."""
 
 
+def _canonical_holdout_read_principal_ids(
+    principal_ids: Sequence[str],
+) -> tuple[str, ...]:
+    """Return the unique, ordered principal list bound by the ACL digest."""
+    canonical: list[str] = []
+    seen: set[str] = set()
+    for position, principal_id in enumerate(principal_ids):
+        if type(principal_id) is not str or not principal_id:
+            raise FirewallRefusal(
+                "holdout read principal ids must be non-empty exact strings: "
+                f"item {position} is invalid"
+            )
+        if principal_id in seen:
+            raise FirewallRefusal(
+                f"holdout read principal ids must be unique: {principal_id!r} is repeated"
+            )
+        seen.add(principal_id)
+        canonical.append(principal_id)
+    return tuple(sorted(canonical))
+
+
+def holdout_read_policy_hash(principal_ids: Sequence[str]) -> str:
+    """Hash the complete effective holdout-read policy in canonical JSON."""
+    canonical_principal_ids = _canonical_holdout_read_principal_ids(principal_ids)
+    return sha256_of_payload(
+        {
+            "policy_type": HOLDOUT_READ_POLICY_TYPE,
+            "holdout_read_principal_ids": list(canonical_principal_ids),
+            "candidate_generating_roles_denied": sorted(CANDIDATE_GENERATING_ROLES),
+        }
+    )
+
+
 def build_holdout_manifest(
     *,
     evaluator_id: str,
@@ -63,7 +98,7 @@ def build_holdout_manifest(
     ood_partition_handles: Sequence[str],
     adversarial_partition_handles: Sequence[str],
     content_hashes: Sequence[str],
-    acl_policy_hash: str,
+    holdout_read_principal_ids: Sequence[str],
     log_redaction_policy: str,
     cache_isolation_policy: str,
     holdout_id: str | None = None,
@@ -72,24 +107,68 @@ def build_holdout_manifest(
     """Seal the canonical holdout manifest from explicit immutable inputs.
 
     Hidden handles, content hashes, and the access/redaction policies are
-    required rather than discovered from the current environment.  Candidate,
-    mutation-model, prompt, and backend access are false by construction.
+    required rather than discovered from the current environment. The ACL
+    digest is derived from the effective principal list and the fixed
+    candidate-generating-role denylist rather than accepted from the caller.
+    Candidate, mutation-model, prompt, and backend access are false by
+    construction.
     """
-    if not hidden_partition_handles:
+    hidden_handles = list(hidden_partition_handles)
+    ood_handles = list(ood_partition_handles)
+    adversarial_handles = list(adversarial_partition_handles)
+    declared_hashes = list(content_hashes)
+    public_refs = list(public_partition_refs)
+
+    if not hidden_handles:
         raise FirewallRefusal("a holdout manifest must bind at least one hidden partition handle")
-    if not content_hashes:
+    if not declared_hashes:
         raise FirewallRefusal("a holdout manifest must bind at least one immutable content hash")
+    for lane_name, lane_handles in (
+        ("hidden", hidden_handles),
+        ("OOD", ood_handles),
+        ("adversarial", adversarial_handles),
+    ):
+        for position, handle in enumerate(lane_handles):
+            if type(handle) is not str or not handle:
+                raise FirewallRefusal(
+                    f"{lane_name} partition handles must be non-empty exact strings: "
+                    f"item {position} is invalid"
+                )
+    for position, content_hash in enumerate(declared_hashes):
+        if type(content_hash) is not str or not content_hash:
+            raise FirewallRefusal(
+                "holdout content hashes must be non-empty exact strings: "
+                f"item {position} is invalid"
+            )
+
+    concealed_handles = hidden_handles + ood_handles + adversarial_handles
+    unique_concealed_handles = set(concealed_handles)
+    if len(concealed_handles) != len(unique_concealed_handles):
+        raise FirewallRefusal(
+            "concealed holdout handles must be unique across hidden, OOD, and "
+            "adversarial lanes"
+        )
+    unique_declared_hashes = set(declared_hashes)
+    if not (
+        len(declared_hashes)
+        == len(unique_declared_hashes)
+        == len(unique_concealed_handles)
+    ):
+        raise FirewallRefusal(
+            "holdout content hashes must form a one-to-one aggregate over concealed handles"
+        )
+
     timestamp = sealed_at or utc_now_iso()
     manifest: dict[str, Any] = {
         "holdout_id": holdout_id or new_id("HO"),
         "evaluator_id": evaluator_id,
         "split_strategy": split_strategy,
-        "public_partition_refs": list(public_partition_refs),
-        "hidden_partition_handles": list(hidden_partition_handles),
-        "ood_partition_handles": list(ood_partition_handles),
-        "adversarial_partition_handles": list(adversarial_partition_handles),
-        "content_hashes": list(content_hashes),
-        "acl_policy_hash": acl_policy_hash,
+        "public_partition_refs": public_refs,
+        "hidden_partition_handles": hidden_handles,
+        "ood_partition_handles": ood_handles,
+        "adversarial_partition_handles": adversarial_handles,
+        "content_hashes": declared_hashes,
+        "acl_policy_hash": holdout_read_policy_hash(holdout_read_principal_ids),
         "candidate_access": False,
         "mutation_model_access": False,
         "prompt_access": False,
@@ -153,6 +232,9 @@ class VerifierFirewall:
         *,
         holdout_read_principal_ids: Sequence[str],
     ) -> None:
+        canonical_principal_ids = _canonical_holdout_read_principal_ids(
+            holdout_read_principal_ids
+        )
         if bundle.get("candidate_access") is not False:
             raise FirewallRefusal(
                 "refusing a bundle marked candidate_access: a readable evaluator can be fitted"
@@ -188,6 +270,12 @@ class VerifierFirewall:
                 f"holdout manifest hash mismatch: recorded {holdout['manifest_hash']} != "
                 f"recomputed {expected_manifest_hash}"
             )
+        expected_acl_policy_hash = holdout_read_policy_hash(canonical_principal_ids)
+        if holdout["acl_policy_hash"] != expected_acl_policy_hash:
+            raise FirewallRefusal(
+                f"holdout ACL policy mismatch: recorded {holdout['acl_policy_hash']} != "
+                f"effective {expected_acl_policy_hash}"
+            )
         if bundle["holdout_manifest_id"] != holdout["holdout_id"]:
             raise FirewallRefusal(
                 f"bundle binds holdout {bundle['holdout_manifest_id']!r} but manifest is "
@@ -205,7 +293,7 @@ class VerifierFirewall:
         # hash.
         self._bundle = deepcopy(bundle)
         self._holdout = deepcopy(holdout)
-        self._holdout_read_principal_ids = frozenset(holdout_read_principal_ids)
+        self._holdout_read_principal_ids = frozenset(canonical_principal_ids)
         self._sealed_hash = str(bundle["bundle_hash"])
 
     @property

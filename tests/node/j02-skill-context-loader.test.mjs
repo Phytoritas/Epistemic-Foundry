@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { appendFile, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -53,28 +55,43 @@ const expectSyncCode = (expected, operation) => {
 };
 
 
-test("loader verifies all sealed production files and authority pointers", async () => {
-  const result = await verifyInventoryFiles(inventory, pluginRoot, repositoryRoot);
+test("loader verifies sealed production files with only the public authority sources", async (t) => {
+  const publicRoot = await mkdtemp(path.join(os.tmpdir(), "ef-skill-authorities-"));
+  t.after(() => rm(publicRoot, { recursive: true }));
+  const contract = "contracts/skill-context.md";
+  await mkdir(path.join(publicRoot, "contracts"));
+  await Promise.all(["MASTER_SPEC.md", contract].map((source) =>
+    copyFile(path.join(repositoryRoot, source), path.join(publicRoot, source)),
+  ));
+
+  const result = await verifyInventoryFiles(inventory, pluginRoot, publicRoot);
   assert.deepEqual(result, {
     skill_files_verified: 29,
     reference_files_verified: 17,
-    authority_sources_verified: 51,
+    authority_sources_verified: 34,
     agent_projections_verified: 29,
   });
+
+  await appendFile(path.join(publicRoot, contract), "\n");
+  await assert.rejects(
+    verifyInventoryFiles(inventory, pluginRoot, publicRoot),
+    (error) => errorCodeOf(error) === "REFERENCE_AUTHORITY_STALE"
+      && error.details.source_path === contract,
+  );
 });
 
 test("metadata projection uses exact limits and explicit-parent-only degradation", () => {
   const normal = buildInitialMetadataProjection(inventory);
   assert.equal(normal.degraded_mode, "NONE");
-  assert.equal(normal.byte_count, 4767);
-  assert.equal(normal.token_count, 1112);
+  assert.equal(normal.byte_count, 4782);
+  assert.equal(normal.token_count, 1109);
   assert.equal(normal.skill_count, 29);
   assert.equal(Buffer.byteLength(normal.text, "utf8"), normal.byte_count);
 
   expectSyncCode("HOST_SKILL_METADATA_BUDGET_INSUFFICIENT", () =>
     buildInitialMetadataProjection(
       inventory,
-      { byte_budget: 4766, token_budget: 1112, parent_explicitly_reachable: true },
+      { byte_budget: 4781, token_budget: 1109, parent_explicitly_reachable: true },
       false,
     ),
   );
@@ -214,4 +231,3 @@ test("ResolvedSkillContext is identical across 100 repeated sealed loads", async
     assert.equal(repeated.total_activation_tokens, first.total_activation_tokens);
   }
 });
-

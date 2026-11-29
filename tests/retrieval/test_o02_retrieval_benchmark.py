@@ -1,33 +1,21 @@
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import json
 import math
 import re
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+from tests.component_retrieval_loader import load_retrieval_contracts
 
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "retrieval" / "o02"
-CONTRACTS_PATH = ROOT / "python" / "epistemic_foundry" / "retrieval" / "lanes" / "contracts.py"
 
 
-def load_contracts():
-    name = "ef_o02_benchmark_contracts"
-    spec = importlib.util.spec_from_file_location(name, CONTRACTS_PATH)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-CONTRACTS = load_contracts()
+CONTRACTS, _PLANNING = load_retrieval_contracts()
 
 
 def load_json(path: Path):
@@ -52,13 +40,23 @@ def benchmark_report() -> dict[str, object]:
         query_fixture["queries"],
         labels["relevance"],
         must_find_query_ids=labels["critical_must_find_query_ids"],
+        observed_retrieval_channels={
+            str(query["query_id"]): ["FIXTURE_ORACLE"]
+            for query in query_fixture["queries"]
+        },
+        live_network_calls=0,
+        live_llm_calls=0,
+        benchmark_mode="FIXTURE_ORACLE",
     )
 
 
 def test_retrieval_benchmark_all_required_lanes_meet_exact_thresholds() -> None:
     report = benchmark_report()
 
-    CONTRACTS.assert_benchmark_thresholds(report)
+    CONTRACTS.assert_benchmark_thresholds(report, allow_fixture_oracle=True)
+    with pytest.raises(CONTRACTS.RetrievalContractError) as runtime_error:
+        CONTRACTS.assert_benchmark_thresholds(report)
+    assert runtime_error.value.code == "BENCHMARK_FIXTURE_NOT_QUALIFICATION"
     assert set(report["per_lane"]) == set(CONTRACTS.LANE_QUERY_FAMILIES)
     assert all(row["recall_at_20"] >= 0.90 for row in report["per_lane"].values())
     assert all(row["ndcg_at_20"] >= 0.85 for row in report["per_lane"].values())
@@ -94,7 +92,7 @@ def test_retrieval_benchmark_does_not_average_away_a_failing_lane(
     report["per_lane"]["method"][metric] = value
 
     with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
-        CONTRACTS.assert_benchmark_thresholds(report)
+        CONTRACTS.assert_benchmark_thresholds(report, allow_fixture_oracle=True)
 
     assert raised.value.code == expected_code
 
@@ -104,7 +102,7 @@ def test_retrieval_benchmark_critical_must_find_requires_every_case() -> None:
     report["critical_must_find"]["Q-COUNTER"] = False
 
     with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
-        CONTRACTS.assert_benchmark_thresholds(report)
+        CONTRACTS.assert_benchmark_thresholds(report, allow_fixture_oracle=True)
 
     assert raised.value.code == "BENCHMARK_CRITICAL_MUST_FIND_FAILED"
 
@@ -253,10 +251,14 @@ def test_retrieval_benchmark_rejects_lexical_channel_substitution() -> None:
         queries,
         labels["relevance"],
         must_find_query_ids=labels["critical_must_find_query_ids"],
+        observed_retrieval_channels=channels,
+        live_network_calls=0,
+        live_llm_calls=0,
     )
 
-    with pytest.raises(CONTRACTS.RetrievalContractError):
+    with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
         CONTRACTS.assert_benchmark_thresholds(report)
+    assert raised.value.code == "BENCHMARK_CHANNEL_SUBSTITUTION"
 
 
 def test_benchmark_external_dependency_check_observes_the_run() -> None:
@@ -283,13 +285,22 @@ def test_benchmark_external_dependency_check_observes_the_run() -> None:
         queries,
         labels["relevance"],
         must_find_query_ids=labels["critical_must_find_query_ids"],
+        observed_retrieval_channels={
+            str(query["query_id"]): ["FIXTURE_ORACLE"] for query in queries
+        },
+        live_network_calls=1,
+        live_llm_calls=0,
+        benchmark_mode="FIXTURE_ORACLE",
     )
-    assert report["live_network_calls"] == 0
+    assert report["live_network_calls"] == 1
     assert report["live_llm_calls"] == 0
 
-    assert observable, (
+    assert observable == {"live_network_calls", "live_llm_calls"}, (
         "O02_BENCHMARK_EXTERNAL_DEPENDENCY_CHECK_IS_VACUOUS: "
         "evaluate_retrieval_benchmark hard-codes live_network_calls and "
         "live_llm_calls, so assert_benchmark_thresholds validates its own "
         "constants and BENCHMARK_EXTERNAL_DEPENDENCY can never fire"
     )
+    with pytest.raises(CONTRACTS.RetrievalContractError) as raised:
+        CONTRACTS.assert_benchmark_thresholds(report, allow_fixture_oracle=True)
+    assert raised.value.code == "BENCHMARK_EXTERNAL_DEPENDENCY"

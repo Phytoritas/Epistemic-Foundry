@@ -7,7 +7,10 @@ import {
   fail,
   hashJson,
 } from "./core.mjs";
-import { dataSnapshotPortReady } from "./contracts.mjs";
+import {
+  dataSnapshotPortReady,
+  validateSnapshotMetadataCoverage,
+} from "./contracts.mjs";
 
 export function createDataSnapshotManager({
   store,
@@ -24,6 +27,10 @@ export function createDataSnapshotManager({
     entry_count: value.entry_count,
     file_count: value.file_count,
     byte_size: value.byte_size,
+    metadata_scope: composition.dataSnapshot.metadata_scope,
+    applicable_metadata_classes: composition.dataSnapshot.applicable_metadata_classes,
+    captured_metadata_classes: composition.dataSnapshot.captured_metadata_classes,
+    unrepresented_metadata_classes: composition.dataSnapshot.unrepresented_metadata_classes,
   });
 
   const verifySnapshotRecord = (record) => {
@@ -84,6 +91,10 @@ export function createDataSnapshotManager({
         "entry_count",
         "file_count",
         "byte_size",
+        "metadata_scope",
+        "applicable_metadata_classes",
+        "captured_metadata_classes",
+        "unrepresented_metadata_classes",
         "receipt_hash",
       ],
       "data snapshot capture receipt",
@@ -102,7 +113,12 @@ export function createDataSnapshotManager({
       entry_count: value.entry_count,
       file_count: value.file_count,
       byte_size: value.byte_size,
+      metadata_scope: value.metadata_scope,
+      applicable_metadata_classes: value.applicable_metadata_classes,
+      captured_metadata_classes: value.captured_metadata_classes,
+      unrepresented_metadata_classes: value.unrepresented_metadata_classes,
     };
+    validateSnapshotMetadataCoverage(value, "data snapshot capture receipt");
     const captured = value.status === "CAPTURED";
     const notApplied = allowNotApplied && value.status === "NOT_APPLIED";
     if (
@@ -113,6 +129,13 @@ export function createDataSnapshotManager({
       value.phase !== "CAPTURE" ||
       value.capability_id !== composition.dataSnapshot.capability_id ||
       value.lease_id !== leaseId ||
+      value.metadata_scope !== composition.dataSnapshot.metadata_scope ||
+      canonicalJson(value.applicable_metadata_classes) !==
+        canonicalJson(composition.dataSnapshot.applicable_metadata_classes) ||
+      canonicalJson(value.captured_metadata_classes) !==
+        canonicalJson(composition.dataSnapshot.captured_metadata_classes) ||
+      canonicalJson(value.unrepresented_metadata_classes) !==
+        canonicalJson(composition.dataSnapshot.unrepresented_metadata_classes) ||
       value.receipt_hash !== hashJson("PLUGIN_LIFECYCLE_V3_DATA_SNAPSHOT_CAPTURE_RECEIPT", preimage) ||
       (captured && (
         typeof value.snapshot_hash !== "string" ||
@@ -253,6 +276,10 @@ export function createDataSnapshotManager({
     max_entries: LIMITS.maxEntries,
     max_total_bytes: LIMITS.maxTreeBytes,
     max_file_bytes: LIMITS.maxFileBytes,
+    metadata_scope: composition.dataSnapshot.metadata_scope,
+    applicable_metadata_classes: composition.dataSnapshot.applicable_metadata_classes,
+    captured_metadata_classes: composition.dataSnapshot.captured_metadata_classes,
+    unrepresented_metadata_classes: composition.dataSnapshot.unrepresented_metadata_classes,
     lease,
   });
 
@@ -465,6 +492,10 @@ export function createDataSnapshotManager({
         max_entries: LIMITS.maxEntries,
         max_total_bytes: LIMITS.maxTreeBytes,
         max_file_bytes: LIMITS.maxFileBytes,
+        metadata_scope: composition.dataSnapshot.metadata_scope,
+        applicable_metadata_classes: composition.dataSnapshot.applicable_metadata_classes,
+        captured_metadata_classes: composition.dataSnapshot.captured_metadata_classes,
+        unrepresented_metadata_classes: composition.dataSnapshot.unrepresented_metadata_classes,
       },
     });
     const receipt = validateCaptureReceipt(
@@ -656,9 +687,22 @@ export function createDataSnapshotManager({
           "max_entries",
           "max_total_bytes",
           "max_file_bytes",
+          "metadata_scope",
+          "applicable_metadata_classes",
+          "captured_metadata_classes",
+          "unrepresented_metadata_classes",
         ],
         "stored provider capture intent",
       );
+      if (
+        intent.metadata_scope !== composition.dataSnapshot.metadata_scope ||
+        canonicalJson(intent.applicable_metadata_classes) !==
+          canonicalJson(composition.dataSnapshot.applicable_metadata_classes) ||
+        canonicalJson(intent.captured_metadata_classes) !==
+          canonicalJson(composition.dataSnapshot.captured_metadata_classes) ||
+        canonicalJson(intent.unrepresented_metadata_classes) !==
+          canonicalJson(composition.dataSnapshot.unrepresented_metadata_classes)
+      ) fail(FAILURE.STATE_CORRUPT, "stored provider capture metadata coverage differs");
       let receipt = validateCaptureReceipt(
         portCall(
           config.dataSnapshotPort,
@@ -670,6 +714,10 @@ export function createDataSnapshotManager({
             phase: "CAPTURE",
             plugin_data_root: config.pluginDataRoot,
             capability_id: composition.dataSnapshot.capability_id,
+            metadata_scope: composition.dataSnapshot.metadata_scope,
+            applicable_metadata_classes: composition.dataSnapshot.applicable_metadata_classes,
+            captured_metadata_classes: composition.dataSnapshot.captured_metadata_classes,
+            unrepresented_metadata_classes: composition.dataSnapshot.unrepresented_metadata_classes,
             lease: currentLease,
           },
           "data snapshot",

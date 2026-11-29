@@ -805,12 +805,12 @@ nodes:
   - policy_bundle_valid
   - capability_scope_valid
 - node_id: reconcile_commit_receipts
-  purpose: Append the ledger event and reconcile EffectReceipt and ArtifactReceipt before
-    completion
+  purpose: Reconcile the ledger event, EffectReceipt, and complete ArtifactReceipt set,
+    then emit G14
   executor_type: deterministic
   executor_ref: epistemic_foundry.governance.evolution_authority.reconciliation:reconcile_commit_receipts
   input_schema_ref: schemas/node-invocation.schema.json
-  output_schema_ref: schemas/effect-receipt.schema.json
+  output_schema_ref: schemas/gate-decision.schema.json
   depends_on:
   - commit_promotion_atomically
   read_scope:

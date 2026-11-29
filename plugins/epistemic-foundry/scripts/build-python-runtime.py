@@ -6,7 +6,7 @@ recorded in ``runtime/runtime-manifest.json``.
 
 Cached/tracked files and non-ignored untracked files under the application
 package are staged.  The canonical
-``plugins/epistemic-foundry/src/python-bootstrap.py`` is the one additional,
+``plugins/epistemic-foundry/src/python-bootstrap.py`` is the one additional
 explicit input and is copied byte-for-byte to ``runtime/bootstrap.py``.
 Development builds stage dirty declared inputs as they currently are, and their
 hashes go in the manifest, so what a build shipped is always recoverable.  The
@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -36,6 +37,12 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY_ROOT = PLUGIN_ROOT.parent.parent
 SOURCE_PACKAGE = Path("src/epistemic_foundry")
 BOOTSTRAP_SOURCE = Path("plugins/epistemic-foundry/src/python-bootstrap.py")
+SHINKA_RUNNER_SOURCE = Path("tools/shinka/compat_runner.py")
+RUNTIME_SOURCE_INPUTS = (
+    SOURCE_PACKAGE,
+    BOOTSTRAP_SOURCE,
+    SHINKA_RUNNER_SOURCE,
+)
 RUNTIME_DIR = PLUGIN_ROOT / "runtime"
 STAGED_PACKAGE = RUNTIME_DIR / "python" / "epistemic_foundry"
 STAGED_BOOTSTRAP = RUNTIME_DIR / "bootstrap.py"
@@ -280,6 +287,16 @@ def bootstrap_source_file() -> Path:
     return BOOTSTRAP_SOURCE
 
 
+def shinka_runner_source_file() -> Path:
+    """The optional backend runner staged without its private dependencies."""
+    validate_authorized_source_path(
+        SHINKA_RUNNER_SOURCE,
+        SHINKA_RUNNER_SOURCE.parent,
+        exact_relative=SHINKA_RUNNER_SOURCE,
+    )
+    return SHINKA_RUNNER_SOURCE
+
+
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -292,8 +309,25 @@ def sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def head_commit() -> str:
-    return _git("rev-parse", "HEAD").strip()
+def runtime_source_commit() -> str:
+    """Return the last commit that changed a declared runtime input.
+
+    Generated payloads are committed after the source revision that produced
+    them. Binding the manifest to repository ``HEAD`` therefore makes a clean
+    payload-only commit invalidate itself. The most recent commit touching the
+    closed runtime input set stays stable across generated-output commits and
+    advances whenever any staged runtime byte can change.
+    """
+    commit = _git(
+        "rev-list",
+        "-1",
+        "HEAD",
+        "--",
+        *(path.as_posix() for path in RUNTIME_SOURCE_INPUTS),
+    ).strip()
+    if re.fullmatch(r"[0-9a-f]{40,64}", commit) is None:
+        raise BuildError("git returned no valid commit for the runtime source closure")
+    return commit
 
 
 def dirty_inputs() -> list[str]:
@@ -304,8 +338,7 @@ def dirty_inputs() -> list[str]:
         "-z",
         "--untracked-files=all",
         "--",
-        SOURCE_PACKAGE.as_posix(),
-        BOOTSTRAP_SOURCE.as_posix(),
+        *(path.as_posix() for path in RUNTIME_SOURCE_INPUTS),
     )
     records = listed.split("\0")
     dirty: set[str] = set()
@@ -328,7 +361,7 @@ def dirty_inputs() -> list[str]:
 
 
 def prepare_outputs(
-    files: list[Path], bootstrap_source: Path
+    files: list[Path], bootstrap_source: Path, shinka_runner_source: Path
 ) -> list[tuple[Path, Path, bytes, str]]:
     """Read and hash every source before any payload path is written."""
     declarations = []
@@ -346,6 +379,13 @@ def prepare_outputs(
             )
         )
     declarations.append((bootstrap_source, Path("bootstrap.py")))
+    declarations.append(
+        (
+            shinka_runner_source,
+            Path("python/epistemic_foundry/adapters/v4_t05/shinka_compat_runner.py"),
+        )
+    )
+    declarations.sort(key=lambda item: item[1].as_posix())
 
     output_paths = [output for _, output in declarations]
     if len(output_paths) != len(set(output_paths)):
@@ -358,6 +398,12 @@ def prepare_outputs(
                 source_relative,
                 BOOTSTRAP_SOURCE.parent,
                 exact_relative=BOOTSTRAP_SOURCE,
+            )
+        elif source_relative == SHINKA_RUNNER_SOURCE:
+            content = read_authorized_source_bytes(
+                source_relative,
+                SHINKA_RUNNER_SOURCE.parent,
+                exact_relative=SHINKA_RUNNER_SOURCE,
             )
         else:
             content = read_authorized_source_bytes(
@@ -426,7 +472,7 @@ def resolve_runtime_destination() -> tuple[Path, bool]:
         raise BuildError(
             f"{PRIVATE_STAGE_ENV} does not carry the private staging marker: {error}"
         ) from error
-    if _is_link_or_junction(marker) or not marker_metadata.is_file():
+    if _is_link_or_junction(marker) or not stat.S_ISREG(marker_metadata.st_mode):
         raise BuildError(f"{PRIVATE_STAGE_ENV} staging marker is not a regular file")
     if marker_text != PRIVATE_STAGE_MARKER_TEXT:
         raise BuildError(f"{PRIVATE_STAGE_ENV} staging marker is invalid")
@@ -645,11 +691,12 @@ def stage(
     destination_runtime: Path,
     files: list[Path],
     bootstrap_source: Path,
+    shinka_runner_source: Path,
     *,
     allow_absent: bool,
 ) -> dict:
     """Preflight and atomically stage the declared runtime payload."""
-    prepared = prepare_outputs(files, bootstrap_source)
+    prepared = prepare_outputs(files, bootstrap_source, shinka_runner_source)
     preflight_runtime_payload(
         destination_runtime, prepared, allow_absent=allow_absent
     )
@@ -679,7 +726,7 @@ def stage(
         "schema": "epistemic-foundry/mvp-runtime-manifest/v1",
         "scope": "MVP_RELEASE_ONLY",
         "served_retrieval_lanes": ["lexical", "citation", "entity_variable"],
-        "source_commit": head_commit(),
+        "source_commit": runtime_source_commit(),
         "source_root": SOURCE_PACKAGE.as_posix(),
     }
 
@@ -797,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         files = source_input_files()
         bootstrap_source = bootstrap_source_file()
+        shinka_runner_source = shinka_runner_source_file()
     except BuildError as error:
         print(f"build failed: {error}", file=sys.stderr)
         return 1
@@ -835,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.check:
         try:
-            prepared = prepare_outputs(files, bootstrap_source)
+            prepared = prepare_outputs(files, bootstrap_source, shinka_runner_source)
             destination_runtime, _private_stage = resolve_runtime_destination()
             preflight_runtime_payload(
                 destination_runtime, prepared, allow_absent=False
@@ -846,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
                     scratch_runtime,
                     files,
                     bootstrap_source,
+                    shinka_runner_source,
                     allow_absent=True,
                 )
                 rebuilt_manifest = scratch_runtime / "runtime-manifest.json"
@@ -884,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
             destination_runtime,
             files,
             bootstrap_source,
+            shinka_runner_source,
             allow_absent=private_stage,
         )
         destination_manifest = destination_runtime / "runtime-manifest.json"

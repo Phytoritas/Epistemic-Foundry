@@ -242,7 +242,16 @@ const makeClassification = (store, definition) => {
     artifactType: "epistemic_work_classification",
     receiptId: `AR-F04-${definition.case_id}-CLASSIFICATION`,
     schemaRef: CLASSIFICATION_SCHEMA_REF,
-    validationResults: canonicalSchemaValidation(CLASSIFICATION_SCHEMA_REF),
+    // Mirror the row the real F01 committer writes
+    // (classification-committer.mjs:383) instead of a fixture-only check name,
+    // so this golden flow exercises the same admission path production takes.
+    validationResults: [
+      {
+        check: "epistemic_work_classification_contract",
+        status: "PASS",
+        details: artifact.classification_hash,
+      },
+    ],
   });
   return {
     artifact,

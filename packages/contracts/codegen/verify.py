@@ -111,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     failures: list[str] = []
 
     contracts, schema_bundle, example_bundle = generate.load_contracts(root)
-    add_failure(failures, len(contracts) == 127, "canonical schema/example cardinality is not 127/127")
+    add_failure(failures, len(contracts) == 128, "canonical schema/example cardinality is not 128/128")
     expected = generate.expected_files(root)
     checked_in_failures = generate.check_files(root, expected)
     failures.extend(checked_in_failures)

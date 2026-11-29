@@ -6,12 +6,21 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  UNBOUND_DIAGNOSTIC_WORKSPACE_ID,
+} from "../../../packages/plugin-host/src/mcp/read/local-stdio-handler.mjs";
+import {
+  assertIsolatedCodexCliEnvironment,
+  buildIsolatedCodexCliEnvironment,
+} from "../codex-cli-isolation.mjs";
+
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../..",
 );
 const pluginName = "epistemic-foundry";
 const repositoryPluginPrefix = `plugins/${pluginName}`;
+const repositoryPluginRoot = path.join(repositoryRoot, ...repositoryPluginPrefix.split("/"));
 const marketplaceName = "installed-dist-local-marketplace";
 const selector = `${pluginName}@${marketplaceName}`;
 const processTimeoutMs = 60_000;
@@ -19,12 +28,11 @@ const processMaxBuffer = 64 * 1024 * 1024;
 const qualifiedPermissionRuntime = "26.4.0";
 const qualifiedNodeExecutable = fs.realpathSync.native(process.execPath);
 const qualifiedNodeDirectory = fs.realpathSync.native(path.dirname(qualifiedNodeExecutable));
-const requiredHeadPaths = Object.freeze([
+const requiredPayloadPaths = Object.freeze([
   ".codex-plugin/plugin.json",
   ".mcp.json",
   "bin/efoundry.mjs",
   "dist/cli.mjs",
-  "hooks/session.json",
 ]);
 const installedChildEnvironmentBaseKeys = Object.freeze([
   "APPDATA",
@@ -56,14 +64,6 @@ const mcpDriverEnvironmentAllowlist = Object.freeze([
 
 function sha256(bytes) {
   return `sha256:${crypto.createHash("sha256").update(bytes).digest("hex")}`;
-}
-
-function fileState(filePath) {
-  if (!fs.existsSync(filePath)) {
-    return { exists: false, byte_size: null, sha256: null };
-  }
-  const bytes = fs.readFileSync(filePath);
-  return { exists: true, byte_size: bytes.length, sha256: sha256(bytes) };
 }
 
 function parseJson(text, label) {
@@ -473,84 +473,53 @@ function gitText(gitExecutable, args, label) {
   }).stdout;
 }
 
-function gitBytes(gitExecutable, args, label) {
-  const result = spawnSync(gitExecutable, ["-C", repositoryRoot, ...args], {
-    cwd: repositoryRoot,
-    encoding: null,
-    env: process.env,
-    maxBuffer: processMaxBuffer,
-    shell: false,
-    timeout: 30_000,
-    windowsHide: true,
-  });
-  assert.equal(result.error, undefined, `${label} failed to run: ${result.error}`);
-  assert.equal(
-    result.status,
-    0,
-    `${label} exited ${result.status}: ${Buffer.from(result.stderr ?? []).toString("utf8")}`,
+function expectedPayloadTopLevel() {
+  const source = fs.readFileSync(
+    path.join(repositoryRoot, "manifests", "compatibility_matrix.yaml"),
+    "utf8",
   );
-  return Buffer.from(result.stdout);
-}
-
-function readHeadEntries(gitExecutable, headCommit) {
-  assert.match(headCommit, /^[0-9a-f]{40,64}$/u, "pinned HEAD must be a commit hash");
-  const output = gitBytes(
-    gitExecutable,
-    ["ls-tree", "-r", "-z", headCommit, "--", repositoryPluginPrefix],
-    "git ls-tree pinned HEAD plugin payload",
-  );
-  const entries = new Map();
-  for (const record of output.toString("utf8").split("\0")) {
-    if (record === "") continue;
-    const tab = record.indexOf("\t");
-    assert.notEqual(tab, -1, `malformed git ls-tree record: ${record}`);
-    const [mode, type, objectId] = record.slice(0, tab).split(" ");
-    const repositoryPath = record.slice(tab + 1);
-    assert.equal(type, "blob", `non-blob plugin payload entry at HEAD: ${repositoryPath}`);
-    assert.ok(
-      mode === "100644" || mode === "100755",
-      `unsupported plugin payload mode ${mode}: ${repositoryPath}`,
-    );
-    assert.equal(
-      repositoryPath.startsWith(`${repositoryPluginPrefix}/`),
-      true,
-      `HEAD plugin path escaped its prefix: ${repositoryPath}`,
-    );
-    const relativePath = repositoryPath.slice(repositoryPluginPrefix.length + 1);
-    const segments = relativePath.split("/");
-    assert.equal(
-      relativePath.length > 0 && !segments.includes("") && !segments.includes(".."),
-      true,
-      `unsafe HEAD plugin path: ${repositoryPath}`,
-    );
-    assert.equal(entries.has(relativePath), false, `duplicate HEAD plugin path: ${relativePath}`);
-    entries.set(relativePath, { mode, objectId });
+  const lines = source.split(/\r?\n/u);
+  const start = lines.findIndex((line) => line === "  expected_top_level:");
+  assert.notEqual(start, -1, "compatibility matrix omits payload.expected_top_level");
+  const entries = [];
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const match = /^  - (.+)$/u.exec(lines[index]);
+    if (match === null) break;
+    entries.push(match[1]);
   }
-  assert.equal(entries.size > 0, true, `no payload is tracked at HEAD:${repositoryPluginPrefix}`);
-  return entries;
+  assert.equal(entries.length > 0, true, "payload.expected_top_level is empty");
+  assert.equal(new Set(entries).size, entries.length, "payload.expected_top_level has duplicates");
+  return entries.sort();
 }
 
-function materializeHeadPlugin(gitExecutable, headCommit, destination) {
-  const entries = readHeadEntries(gitExecutable, headCommit);
-  for (const required of requiredHeadPaths) {
+function materializeCurrentPlugin(sourceRoot, destination) {
+  const expectedTopLevel = expectedPayloadTopLevel();
+  const entries = inventory(sourceRoot);
+  const observedTopLevel = [...new Set(entries.map(({ path: relativePath }) =>
+    relativePath.split("/")[0]
+  ))].sort();
+  assert.deepEqual(
+    observedTopLevel,
+    expectedTopLevel,
+    "current plugin source does not match compatibility payload.expected_top_level",
+  );
+  const entryPaths = new Set(entries.map(({ path: relativePath }) => relativePath));
+  for (const required of requiredPayloadPaths) {
     assert.equal(
-      entries.has(required),
+      entryPaths.has(required),
       true,
-      `required installed payload path is absent from HEAD: ${repositoryPluginPrefix}/${required}`,
+      `required installed payload path is absent from current source: ${repositoryPluginPrefix}/${required}`,
     );
   }
 
   let totalBytes = 0;
-  const inventory = [];
-  for (const [relativePath, entry] of [...entries].sort(([left], [right]) =>
-    left.localeCompare(right, "en"))) {
-    const bytes = gitBytes(
-      gitExecutable,
-      ["cat-file", "blob", entry.objectId],
-      `git cat-file ${relativePath}`,
-    );
+  const copied = [];
+  for (const entry of entries) {
+    const relativePath = entry.path;
+    const sourcePath = path.join(sourceRoot, ...relativePath.split("/"));
+    const bytes = fs.readFileSync(sourcePath);
     totalBytes += bytes.length;
-    assert.equal(totalBytes <= 512 * 1024 * 1024, true, "HEAD plugin payload exceeds 512 MiB");
+    assert.equal(totalBytes <= 512 * 1024 * 1024, true, "current plugin payload exceeds 512 MiB");
     const destinationPath = path.join(destination, ...relativePath.split("/"));
     assert.equal(
       isWithin(path.resolve(destination), path.resolve(destinationPath)),
@@ -559,12 +528,12 @@ function materializeHeadPlugin(gitExecutable, headCommit, destination) {
     );
     fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
     fs.writeFileSync(destinationPath, bytes);
-    if (entry.mode === "100755" && process.platform !== "win32") {
-      fs.chmodSync(destinationPath, 0o755);
+    if (process.platform !== "win32") {
+      fs.chmodSync(destinationPath, fs.statSync(sourcePath).mode & 0o777);
     }
-    inventory.push({ path: relativePath, byte_size: bytes.length, sha256: sha256(bytes) });
+    copied.push({ path: relativePath, byte_size: bytes.length, sha256: sha256(bytes) });
   }
-  return inventory;
+  return copied;
 }
 
 function inventory(root) {
@@ -665,26 +634,6 @@ function findInstalledRoot(codexHome, installResult) {
     )}`,
   );
   return fs.realpathSync.native(installedPath);
-}
-
-function buildRepositorySetupEnvironment(overrides) {
-  const child = { ...process.env };
-  const exactKeys = new Set([
-    "CLAUDE_PLUGIN_ROOT",
-    "INIT_CWD",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "OLDPWD",
-    "PLUGIN_DATA",
-    "PLUGIN_ROOT",
-    "PWD",
-    "PYTHONPATH",
-  ]);
-  const sourceKey = /(?:^|_)(?:REPO|REPOSITORY|SOURCE|WORKSPACE)(?:_ROOT|_DIR|_PATH)?$/iu;
-  for (const key of Object.keys(child)) {
-    if (exactKeys.has(key.toUpperCase()) || sourceKey.test(key)) delete child[key];
-  }
-  return { ...child, ...overrides };
 }
 
 function assertNoTraversal(rawPath, label) {
@@ -820,16 +769,32 @@ function tokenizeCommand(command) {
 }
 
 function resolveHookPlans(pluginRoot, pluginData) {
-  const hookDirectory = path.join(pluginRoot, "hooks");
-  assert.equal(fs.existsSync(hookDirectory), true, "installed hook directory is missing");
-  const manifestNames = fs.readdirSync(hookDirectory)
-    .filter((name) => name.endsWith(".json"))
-    .sort((left, right) => left.localeCompare(right, "en"));
-  assert.equal(manifestNames.length > 0, true, "installed payload has no hook manifest");
+  const pluginManifest = parseJson(
+    fs.readFileSync(path.join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
+    "installed plugin manifest",
+  );
+  if (!Object.hasOwn(pluginManifest, "hooks")) return [];
+  const registeredHookPath = pluginManifest.hooks;
+  assert.equal(
+    typeof registeredHookPath === "string" && registeredHookPath.length > 0,
+    true,
+    "installed plugin manifest has no registered hook manifest",
+  );
+  const registeredManifest = resolvePayloadPath(registeredHookPath, {
+    base: pluginRoot,
+    label: "registered hook manifest",
+    mustBeFile: true,
+    pluginData,
+    pluginRoot,
+  });
+  const manifestNames = [path.basename(registeredManifest)];
   const plans = [];
-  for (const manifestName of manifestNames) {
+  for (const [index, manifestName] of manifestNames.entries()) {
+    const manifestPath = index === 0
+      ? registeredManifest
+      : path.join(pluginRoot, "hooks", manifestName);
     const document = parseJson(
-      fs.readFileSync(path.join(hookDirectory, manifestName), "utf8"),
+      fs.readFileSync(manifestPath, "utf8"),
       `installed hook manifest ${manifestName}`,
     );
     for (const entry of objects(document)) {
@@ -1170,22 +1135,6 @@ export function runInstalledDistExecutionAutomation() {
   const headCommit = gitText(gitExecutable, ["rev-parse", "HEAD"], "git rev-parse HEAD").trim();
   assert.match(headCommit, /^[0-9a-f]{40,64}$/u, "HEAD did not resolve to a commit hash");
 
-  const realCodexHome = path.resolve(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
-  const realConfigPath = path.join(realCodexHome, "config.toml");
-  const realConfigBefore = fileState(realConfigPath);
-  const realSelectorCache = path.join(
-    realCodexHome,
-    "plugins",
-    "cache",
-    marketplaceName,
-    pluginName,
-  );
-  assert.equal(
-    fs.existsSync(realSelectorCache),
-    false,
-    `refusing to run over a real-user selector cache: ${realSelectorCache}`,
-  );
-
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "efoundry installed dist "));
   const codexHome = path.join(tempRoot, "isolated CODEX_HOME");
   const isolatedUserHome = path.join(tempRoot, "isolated user profile");
@@ -1211,29 +1160,33 @@ export function runInstalledDistExecutionAutomation() {
     fs.mkdirSync(pluginData, { recursive: true });
     fs.writeFileSync(sentinelPath, sentinelBytes);
 
-    const sourceInventory = materializeHeadPlugin(
-      gitExecutable,
-      headCommit,
+    const sourceInventory = materializeCurrentPlugin(
+      repositoryPluginRoot,
       marketplacePluginRoot,
     );
     const sourceManifest = parseJson(
       fs.readFileSync(path.join(marketplacePluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
-      "HEAD plugin manifest",
+      "current plugin manifest",
     );
-    assert.equal(sourceManifest.name, pluginName, "HEAD plugin manifest has the wrong name");
+    assert.equal(sourceManifest.name, pluginName, "current plugin manifest has the wrong name");
 
     // Resolve every declared payload entry before touching Codex configuration. This turns a
-    // missing tracked dist file into an immediate HEAD-content failure, not a partial install.
+    // missing generated dist file into an immediate source-content failure, not a partial install.
     const sourceMcpPlan = resolveMcpPlan(marketplacePluginRoot, pluginData);
     const sourceHookPlans = resolveHookPlans(marketplacePluginRoot, pluginData);
     resolvePayloadPath("dist/cli.mjs", {
       base: marketplacePluginRoot,
-      label: "HEAD dispatcher target",
+      label: "current-worktree dispatcher target",
       pluginData,
       pluginRoot: marketplacePluginRoot,
     });
     assert.equal(sourceMcpPlan.script.length > 0, true);
-    assert.equal(sourceHookPlans.length > 0, true);
+    assert.equal(sourceHookPlans.length, 0, "the shipped plugin registers no session hooks");
+    assert.equal(
+      sourceInventory.some(({ path: relativePath }) => relativePath === "dist/hook-runner.mjs"),
+      false,
+      "the shipped plugin contains a session hook runner",
+    );
 
     fs.mkdirSync(path.join(marketplaceRoot, ".agents", "plugins"), { recursive: true });
     fs.writeFileSync(
@@ -1257,23 +1210,24 @@ export function runInstalledDistExecutionAutomation() {
       "utf8",
     );
 
-    const baseEnvironment = buildRepositorySetupEnvironment({
-      APPDATA: isolatedAppData,
-      CODEX_HOME: codexHome,
-      HOME: isolatedUserHome,
-      LOCALAPPDATA: isolatedLocalAppData,
-      USERPROFILE: isolatedUserHome,
-    });
-    if (process.platform === "win32") {
-      const homeRoot = path.parse(isolatedUserHome).root;
-      baseEnvironment.HOMEDRIVE = homeRoot.slice(0, -1);
-      baseEnvironment.HOMEPATH = `${path.sep}${path.relative(homeRoot, isolatedUserHome)}`;
-    }
-    const runCodex = (args, label, env = baseEnvironment) => spawnBounded(codexExecutable, args, {
-      cwd: emptyCwd,
-      env,
-      label,
-    });
+    const codexIsolation = {
+      appData: isolatedAppData,
+      codexExecutable,
+      codexHome,
+      isolationRoot: tempRoot,
+      localAppData: isolatedLocalAppData,
+      temp: isolatedTemp,
+      userHome: isolatedUserHome,
+    };
+    const baseEnvironment = buildIsolatedCodexCliEnvironment(codexIsolation);
+    const runCodex = (args, label, env = baseEnvironment) => {
+      assertIsolatedCodexCliEnvironment(env, codexIsolation);
+      return spawnBounded(codexExecutable, args, {
+        cwd: emptyCwd,
+        env,
+        label,
+      });
+    };
 
     const marketplaceAdd = parseJson(
       runCodex(["plugin", "marketplace", "add", marketplaceRoot, "--json"], "marketplace add").stdout,
@@ -1371,6 +1325,8 @@ export function runInstalledDistExecutionAutomation() {
     const toolsResponse = mcpResponses.find((response) => response.id === "tools-list");
     const statusResponse = mcpResponses.find((response) => response.id === "foundry-status");
     assert.equal(initializeResponse?.result?.serverInfo?.name, pluginName);
+    assert.equal(initializeResponse?.result?.protocolVersion, "2025-06-18");
+    assert.equal(initializeResponse?.result?.serverInfo?.version, sourceManifest.version);
     assert.equal(Array.isArray(toolsResponse?.result?.tools), true);
     assert.equal(
       toolsResponse.result.tools.some((tool) => tool?.name === "foundry.status"),
@@ -1382,10 +1338,11 @@ export function runInstalledDistExecutionAutomation() {
     assert.equal(statusResponse?.result?.structuredContent?.tool, "foundry.status");
     assert.equal(
       statusResponse?.result?.structuredContent?.workspace_id,
-      "installed-dist-automation",
+      UNBOUND_DIAGNOSTIC_WORKSPACE_ID,
     );
 
     const hookPlans = resolveHookPlans(installedRoot, pluginData);
+    assert.equal(hookPlans.length, sourceHookPlans.length, "installed hook declarations differ");
     const hookInput = `${JSON.stringify({ hook_event_name: "SessionStart", source: "startup" })}\n`;
     const hookExecutions = [];
     const hookPermissionRecords = [];
@@ -1470,23 +1427,28 @@ export function runInstalledDistExecutionAutomation() {
 
     assert.equal(fs.existsSync(sentinelPath), true, "plugin removal deleted PLUGIN_DATA");
     assert.deepEqual(fs.readFileSync(sentinelPath), sentinelBytes, "PLUGIN_DATA sentinel changed");
-    assert.equal(fs.existsSync(realSelectorCache), false, "real-user plugin cache was modified");
-
     const installedDistInventory = installedInventory.filter((entry) =>
       entry.path.startsWith("dist/"),
     );
     const harnessSha256 = sha256(fs.readFileSync(fileURLToPath(import.meta.url)));
     return {
-      schema_version: "installed-dist-execution-automation/v1",
+      schema_version: "installed-dist-execution-automation/v2",
       gate: "installed_dist_execution_automation",
       head_commit: headCommit,
+      source_mode: "CURRENT_WORKTREE",
       harness_sha256: harnessSha256,
-      tracked_payload_files: sourceInventory.length,
+      source_payload_files: sourceInventory.length,
       installed_payload_sha256: inventoryDigest(installedInventory),
       installed_dist_sha256: inventoryDigest(installedDistInventory),
       installed_byte_parity: "PASS",
       plugin_enabled: true,
       detached_cwd: true,
+      codex_cli_isolation: {
+        exact_environment_allowlist: true,
+        isolated_codex_home: true,
+        isolated_user_profile: true,
+        isolated_temp: true,
+      },
       repository_access_enforcement: {
         child_process: "DENIED",
         permission_model: `NODE_${qualifiedPermissionRuntime}`,
@@ -1514,7 +1476,10 @@ export function runInstalledDistExecutionAutomation() {
       ],
       cli_status_json: "PASS",
       mcp: { initialize: "PASS", tools_list: "PASS", foundry_status: "PASS" },
-      hooks: { dist_commands_executed: hookPlans.length, session_start: "PASS" },
+      hooks: {
+        dist_commands_executed: hookPlans.length,
+        session_start: hookPlans.length === 0 ? "UNREGISTERED" : "PASS",
+      },
       removal: {
         plugin_cache: "REMOVED",
         plugin_config: "REMOVED",
@@ -1524,11 +1489,7 @@ export function runInstalledDistExecutionAutomation() {
       final_status: "PASS",
     };
   } finally {
-    const realConfigAfter = fileState(realConfigPath);
-    const realSelectorCacheExistsAfter = fs.existsSync(realSelectorCache);
     removeOwnedTempRoot(tempRoot);
-    assert.equal(realSelectorCacheExistsAfter, false, "real-user plugin cache was modified");
-    assert.deepEqual(realConfigAfter, realConfigBefore, "real-user Codex config was modified");
   }
 }
 

@@ -407,7 +407,7 @@ export interface CouncilBrief {
   readonly "context_manifest_id": string;
   readonly "created_at": string;
   readonly "missing_evidence": ReadonlyArray<string>;
-  readonly "role": "defender" | "prosecutor" | "method_auditor" | "scope_auditor" | "inductivist" | "deductivist" | "causal_auditor" | "novelty_examiner" | "abductive_mediator" | "bias_auditor" | "other";
+  readonly "role": "defender" | "prosecutor" | "method_auditor" | "scope_auditor" | "inductivist" | "deductivist" | "causal_auditor" | "novelty_examiner" | "dependency_auditor" | "abductive_mediator" | "bias_auditor" | "other";
   readonly "round": number;
   readonly "run_id": string;
   readonly "schema_version": string;
@@ -855,6 +855,10 @@ export interface EvolutionCheckpoint {
   readonly "created_at": string;
   readonly "evaluator_bundle_hash": string;
   readonly "evolution_run_id": string;
+  /** ImportedRunRecord artifact that snapshots a non-authoritative external backend cache at this generation boundary. */
+  readonly "external_backend_state_artifact_id"?: string;
+  /** Exact D03 content hash of external_backend_state_artifact_id. */
+  readonly "external_backend_state_hash"?: string;
   readonly "generation": number;
   readonly "island_state_ids": ReadonlyArray<string>;
   readonly "operator_bandit_state_id": string;
@@ -1048,7 +1052,7 @@ export interface GateDecision {
   readonly "blocker_ids": ReadonlyArray<string>;
   readonly "created_at": string;
   /** Stable gate conclusion such as PASS, FAIL, BLOCK, WAIVE, or policy-evidenced NOT_REQUIRED. */
-  readonly "decision": string;
+  readonly "decision": "PASS" | "FAIL" | "BLOCK" | "WAIVE" | "NOT_REQUIRED";
   readonly "decision_hash": string;
   readonly "evaluated_at": string;
   readonly "evaluator_type": "deterministic" | "human" | "model_assisted" | "formal_verifier";
@@ -1652,17 +1656,34 @@ export interface PredictionGene {
   readonly "time_horizon": string;
 }
 
+export type PromotionCommitOperationIdentifier = string;
+
+export type PromotionCommitOperationInvocation = { readonly "action_intent_hash": PromotionCommitOperationSha256; readonly "action_intent_id": PromotionCommitOperationIdentifier; readonly "attempt": number; readonly "attempt_id": PromotionCommitOperationIdentifier; readonly "candidate_id": PromotionCommitOperationIdentifier; readonly "capability": "promotion:commit"; readonly "capability_lease_hash": PromotionCommitOperationSha256; readonly "capability_lease_id": PromotionCommitOperationIdentifier; readonly "expected_candidate_revision": PromotionCommitOperationRevision; readonly "expected_passport_revision": PromotionCommitOperationRevision; readonly "fencing_token": number; readonly "idempotency_key": PromotionCommitOperationIdentifier; readonly "node_id": PromotionCommitOperationIdentifier; readonly "operation": "commit_promotion"; readonly "operation_id": PromotionCommitOperationIdentifier; readonly "passport_id": PromotionCommitOperationIdentifier; readonly "port_binding_hash": PromotionCommitOperationSha256; readonly "port_binding_id": PromotionCommitOperationIdentifier; readonly "principal_id": PromotionCommitOperationIdentifier; readonly "promotion_pack_artifact_set_id": PromotionCommitOperationIdentifier; readonly "promotion_pack_hash": PromotionCommitOperationSha256; readonly "request_hash": PromotionCommitOperationSha256; readonly "resource_scopes": ReadonlyArray<string>; readonly "run_id": PromotionCommitOperationIdentifier; };
+
+export type PromotionCommitOperationResult = (JsonValue);
+
+export type PromotionCommitOperationRevision = number;
+
+export type PromotionCommitOperationSha256 = string;
+
+/** Provider-neutral binding for the A05 promotion commit operation and its Foundry Kernel lease-protected result. References canonical records by ID and hash, binds the exact G00-G13 authorization dispatch, and carries the complete resolving receipt set required by post-commit G14. */
+export interface PromotionCommitOperation {
+  readonly "invocation": PromotionCommitOperationInvocation;
+  readonly "result": (PromotionCommitOperationResult) | (null);
+}
+
 export type PromotionDecisionPromotionLevel = "INBOX" | "CANDIDATE" | "LITERATURE_GROUNDED" | "VALIDATION_SCREENED" | "EMPIRICALLY_TESTED" | "REPLICATED";
 
 export type PromotionDecisionSha256 = string;
 
-/** Binds scientific promotion to the sealed phase-E pack, G00-G14 decisions, replication ceiling, Parliament, independent attestation, approval policy, immutable revision, and resolving receipts. */
+/** Binds scientific promotion to the sealed phase-E pack, ordered pre-commit G00-G13 eligibility decisions, replication ceiling, Parliament, independent attestation, approval policy, immutable revision, and transaction-reserved receipt identities. G14 is emitted only after the atomic transaction and receipt reconciliation, so it is never an input to the decision created by that transaction. */
 export interface PromotionDecision {
   readonly "approval_record_ids": ReadonlyArray<string>;
   readonly "artifact_receipt_ids": ReadonlyArray<string>;
   readonly "attestation_id": string | null;
   readonly "candidate_id": string;
   readonly "candidate_revision": number;
+  readonly "commit_action_intent_hash": PromotionDecisionSha256;
   readonly "commit_action_intent_id": string;
   readonly "decision": "PROMOTE" | "CONDITIONAL" | "REJECT" | "UNDERDETERMINED" | "BLOCKED";
   /** RFC 8785 JCS-equivalent UTF-8 SHA-256 over the complete decision with decision_hash itself excluded. */
@@ -1670,7 +1691,7 @@ export interface PromotionDecision {
   readonly "decision_id": string;
   readonly "effect_receipt_id": string;
   readonly "fitness_vector_id": string;
-  readonly "gate_decision_ids": readonly ["G00_PIN_RESOLUTION", "G01_POLICY_AUTHORITY", "G02_EVALUATOR_HOLDOUT_FIREWALL", "G03_SCHEMA_LINEAGE_COUNT", "G04_SOURCE_PROVENANCE", "G05_SEARCH_COVERAGE", "G06_METHOD_SCOPE_DEPENDENCY", "G07_VALIDATION_LEAKAGE", "G08_ADAPTIVE_STATISTICS", "G09_RED_QUEEN", "G10_REPLICATION_CEILING", "G11_PARLIAMENT", "G12_INDEPENDENT_ATTESTATION", "G13_HUMAN_POLICY_APPROVAL", "G14_ATOMIC_PROMOTION_COMMIT"];
+  readonly "gate_decision_ids": readonly ["G00_PIN_RESOLUTION", "G01_POLICY_AUTHORITY", "G02_EVALUATOR_HOLDOUT_FIREWALL", "G03_SCHEMA_LINEAGE_COUNT", "G04_SOURCE_PROVENANCE", "G05_SEARCH_COVERAGE", "G06_METHOD_SCOPE_DEPENDENCY", "G07_VALIDATION_LEAKAGE", "G08_ADAPTIVE_STATISTICS", "G09_RED_QUEEN", "G10_REPLICATION_CEILING", "G11_PARLIAMENT", "G12_INDEPENDENT_ATTESTATION", "G13_HUMAN_POLICY_APPROVAL"];
   /** The level newly granted by this decision. PROMOTE and CONDITIONAL require a canonical level; REJECT, UNDERDETERMINED, and BLOCKED require null and do not change the candidate's prior level. */
   readonly "granted_level": (PromotionDecisionPromotionLevel) | (null);
   readonly "hard_gate_status": "PASS" | "FAIL" | "PARTIAL";
@@ -1686,6 +1707,7 @@ export interface PromotionDecision {
   readonly "rationale": string;
   readonly "replication_result_ids": ReadonlyArray<string>;
   readonly "replication_status": "NOT_RUN" | "REPLICATED" | "PARTIAL" | "FAILED" | "INCONCLUSIVE" | "BLOCKED" | "FORMAL_EQUIVALENT";
+  readonly "request_action_intent_hash": PromotionDecisionSha256;
   readonly "request_action_intent_id": string;
   readonly "requested_level": PromotionDecisionPromotionLevel;
   readonly "selective_inference_report_id": string;
@@ -2135,11 +2157,13 @@ export interface ShinkaBackendManifest {
   readonly "adapter_version": string;
   readonly "backend_manifest_id": string;
   readonly "backend_name": "ShinkaEvolve";
+  readonly "bridge_protocol"?: "foundry-shinka-bridge-v1";
   readonly "disabled_features": ReadonlyArray<string>;
   readonly "enabled_features": ReadonlyArray<string>;
   readonly "license": "Apache-2.0";
   readonly "manifest_hash": string;
   readonly "package_version": string;
+  readonly "runtime_artifacts"?: { readonly "compatibility_patch_inventory_digest": string; readonly "compatibility_runner_digest": string; readonly "dependency_lock_digest": string; readonly "python_executable_digest": string; readonly "source_inventory_digest": string; readonly "wheel_digest": string; readonly "wheel_inventory_digest": string; };
   readonly "sandbox_profile_id": string;
   readonly "source_repository": string;
   readonly "source_revision": string;
@@ -2252,7 +2276,7 @@ export interface ValidationCascadePlan {
   readonly "early_stop_policy": string;
   readonly "max_total_budget": number;
   readonly "plan_hash": string;
-  readonly "stages": ReadonlyArray<{ readonly "budget_fraction": number; readonly "entry_rule": string; readonly "failure_action": "reject" | "restrict" | "continue" | "escalate"; readonly "pass_rule": string; readonly "stage_class": "contract" | "static" | "evidence" | "simulation" | "adversarial" | "holdout" | "replication" | "human"; readonly "stage_id": string; }>;
+  readonly "stages": ReadonlyArray<{ readonly "budget_fraction": number; readonly "entry_rule": string; readonly "failure_action": "reject" | "restrict" | "continue" | "escalate"; readonly "pass_rule": string; readonly "stage_class": "contract" | "static" | "evidence" | "simulation" | "adversarial" | "ood" | "metamorphic" | "holdout" | "replication" | "human"; readonly "stage_id": string; }>;
 }
 
 export type ValidationPlanSha256 = string;
@@ -2333,13 +2357,13 @@ export interface WorkspaceMapSnapshot {
   readonly "workspace_id": string;
 }
 
-export type CanonicalContract = ActionIntent | Adjudication | ApprovalRecord | ArchiveRebalancePlan | ArgumentGraph | ArtifactManifest | ArtifactReceipt | Attestation | BackendAdapterQualification | BiasRiskRegister | BudgetEnvelope | CalibrationReport | CandidateGenerationRecord | CandidateLineage | CapabilityLease | ChallengeGenome | ChallengeResult | CheckpointManifest | ClaimCard | ClaimLifecycleEvent | CompatibilityMatrix | ConsentRecord | ContextAssemblyManifest | ContextCapsule | CouncilBrief | CoverageSnapshot | CrossExamination | CrossoverCompatibilityReport | DecisionStabilityReport | DocumentManifest | DocumentRegistrationRequest | DocumentRegistration | DomainPack | EffectReceipt | EpistemicArchiveEntry | EpistemicNiche | EpistemicUtilityReport | EpistemicWorkClassification | EvaluationRun | EvaluatorBundle | EvaluatorMutationProposal | EvaluatorQualificationReport | EventRecord | EvidenceDependencyCluster | EvidenceNode | EvidencePack | EvidenceReconciliationRecord | EvolutionCheckpoint | EvolutionRunSpec | EvolutionStopCertificate | ExperimentGenome | ExperimentResult | ExperimentTicket | FalsifierGene | FitnessEvidenceReceipt | FitnessVector | ForgeSessionState | ForgeTransitionRequest | GateDecision | HoldoutManifest | HookEventEnvelope | HostCapabilityReport | HumanDecision | HypothesisGenome | HypothesisPassport | ImportedRunRecord | InsightCard | IslandState | LeakageAudit | LineageDiversityReport | LoopContract | MeasurementCompatibilityReport | MechanismGraph | MemoryPolicy | MemoryRetrievalReceipt | MinorityReport | ModelRoutingReceipt | MultipleTestingAdjustment | MutationOperatorSpec | MutationReceipt | NodeContract | NodeInvocation | NoveltyAssessment | NoveltyVector | OperatorBanditState | ParentSelectionReceipt | ParetoFrontSnapshot | PhaseArtifactSet | PluginCapabilityManifest | PluginHealthReport | PluginInstallState | PluginPolicyPack | PluginReleaseProvenance | PolicyBundle | PredictionGene | PromotionDecision | PromptGenome | PromptMutationProposal | QualityDiversityMap | QueryPlan | RedQueenRound | ReplayReport | ReplicationPlan | ReplicationResult | ResultEnvelope | RetrievalCandidate | RetrievalRun | RoleDispatchPlan | RunSpec | SchemaMigration | ScopeVector | SearchCompletenessCertificate | SearchLaneReceipt | SelectiveInferenceReport | SequentialTestingLedger | ShinkaBackendManifest | SkillLockfile | SkillRoutingDecision | SourceIntegrityReport | SourceSpan | StageEvaluationResult | SurrogateTriageReport | UpdateImpactReport | ValidationCascadePlan | ValidationPlan | ValidationTargetManifest | WorkspaceMapSnapshot;
+export type CanonicalContract = ActionIntent | Adjudication | ApprovalRecord | ArchiveRebalancePlan | ArgumentGraph | ArtifactManifest | ArtifactReceipt | Attestation | BackendAdapterQualification | BiasRiskRegister | BudgetEnvelope | CalibrationReport | CandidateGenerationRecord | CandidateLineage | CapabilityLease | ChallengeGenome | ChallengeResult | CheckpointManifest | ClaimCard | ClaimLifecycleEvent | CompatibilityMatrix | ConsentRecord | ContextAssemblyManifest | ContextCapsule | CouncilBrief | CoverageSnapshot | CrossExamination | CrossoverCompatibilityReport | DecisionStabilityReport | DocumentManifest | DocumentRegistrationRequest | DocumentRegistration | DomainPack | EffectReceipt | EpistemicArchiveEntry | EpistemicNiche | EpistemicUtilityReport | EpistemicWorkClassification | EvaluationRun | EvaluatorBundle | EvaluatorMutationProposal | EvaluatorQualificationReport | EventRecord | EvidenceDependencyCluster | EvidenceNode | EvidencePack | EvidenceReconciliationRecord | EvolutionCheckpoint | EvolutionRunSpec | EvolutionStopCertificate | ExperimentGenome | ExperimentResult | ExperimentTicket | FalsifierGene | FitnessEvidenceReceipt | FitnessVector | ForgeSessionState | ForgeTransitionRequest | GateDecision | HoldoutManifest | HookEventEnvelope | HostCapabilityReport | HumanDecision | HypothesisGenome | HypothesisPassport | ImportedRunRecord | InsightCard | IslandState | LeakageAudit | LineageDiversityReport | LoopContract | MeasurementCompatibilityReport | MechanismGraph | MemoryPolicy | MemoryRetrievalReceipt | MinorityReport | ModelRoutingReceipt | MultipleTestingAdjustment | MutationOperatorSpec | MutationReceipt | NodeContract | NodeInvocation | NoveltyAssessment | NoveltyVector | OperatorBanditState | ParentSelectionReceipt | ParetoFrontSnapshot | PhaseArtifactSet | PluginCapabilityManifest | PluginHealthReport | PluginInstallState | PluginPolicyPack | PluginReleaseProvenance | PolicyBundle | PredictionGene | PromotionCommitOperation | PromotionDecision | PromptGenome | PromptMutationProposal | QualityDiversityMap | QueryPlan | RedQueenRound | ReplayReport | ReplicationPlan | ReplicationResult | ResultEnvelope | RetrievalCandidate | RetrievalRun | RoleDispatchPlan | RunSpec | SchemaMigration | ScopeVector | SearchCompletenessCertificate | SearchLaneReceipt | SelectiveInferenceReport | SequentialTestingLedger | ShinkaBackendManifest | SkillLockfile | SkillRoutingDecision | SourceIntegrityReport | SourceSpan | StageEvaluationResult | SurrogateTriageReport | UpdateImpactReport | ValidationCascadePlan | ValidationPlan | ValidationTargetManifest | WorkspaceMapSnapshot;
 
 export declare const contractManifest: {
-  readonly schema_count: 127;
-  readonly example_count: 127;
-  readonly schema_bundle_sha256: "sha256:ca2cae307a1d19f37504c27fc0e143fd22d0b94a7f1f93626c7c9a4dc74955cd";
-  readonly example_bundle_sha256: "sha256:1014c532c1d5d8251f9848e2cbdb953480518477c312ef8f250c652701a6479d";
+  readonly schema_count: 128;
+  readonly example_count: 128;
+  readonly schema_bundle_sha256: "sha256:00bb8b4f392b0374cde45598cd06215901bb9fabeef3e02ce3f2c05f9269b324";
+  readonly example_bundle_sha256: "sha256:8338353a83477033da6a5102622f9b852715cfbb306d23bd285cff61628a45c1";
   readonly contracts: readonly GeneratedContractRecord[];
 };
 export declare const contractBySchemaFile: ReadonlyMap<string, GeneratedContractRecord>;

@@ -1,86 +1,117 @@
 #!/usr/bin/env node
-// Installed stdio composition for the canonical T01 read/planning surface.
+// Installed stdio composition for the canonical T01 + T02 surface.
 
-import { dirname } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { serveStdio } from "./plugin-host/mcp/read/mcp-server.mjs";
-import { createLocalStdioHandlerPort } from "./plugin-host/mcp/read/local-stdio-handler.mjs";
-import { buildRepositoryWorkspaceMapSnapshot } from "./workspace-map/snapshot/index.mjs";
-
-import { openPluginForgeReadRuntime } from "./installed-forge-runtime.mjs";
 import {
-  createHealthProjection,
-  createStatusProjection,
-} from "./runtime-observation.mjs";
-import { createStoreReadModel } from "./store-read-model.mjs";
+  LOCAL_INSTALLED_SERVICE_CAPABILITIES,
+  LOCAL_INSTALLED_SERVICE_PRINCIPAL_ID,
+  LOCAL_INSTALLED_SERVICE_PRINCIPAL_TYPE,
+} from "./foundry-kernel/capabilities/local-installed-service-profile.mjs";
+import { serveStdio } from "./plugin-host/mcp/write/adapter.mjs";
+
+import { createInstalledMcpRuntime } from "./installed-mcp-runtime.mjs";
+import { observePluginIdentity } from "./runtime-observation.mjs";
+import {
+  adoptInstalledPersistedWorkspaceBinding,
+  createInstalledLocalServiceContext,
+} from "./installed-service-authority.mjs";
+import {
+  applyInstalledPluginDataBinding,
+  applyInstalledResearchWorkspaceBinding,
+  applyInstalledRuntimeQualificationBinding,
+  isManagedCodexPluginRoot,
+} from "./installed-workspace-binding.mjs";
 
 const MAX_JSON_FRAME_BYTES = 1024 * 1024;
 const OVERSIZED_FRAME_SENTINEL = "\u0000";
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
-let forgeReadRuntime = null;
-let storeReadModel = null;
-let sessionReadState = "CONFIGURED_UNVERIFIED";
-let closeAttempted = false;
-
-const closeForgeReadRuntimeOnce = () => {
-  if (closeAttempted) return;
-  closeAttempted = true;
-  const runtime = forgeReadRuntime;
-  forgeReadRuntime = null;
-  storeReadModel = null;
-  if (runtime === null) return;
+const isExactInstalledEntrypoint = () => {
+  if (import.meta.main !== true) return false;
   try {
-    runtime.close();
+    return (
+      realpathSync.native(fileURLToPath(import.meta.url)) ===
+      realpathSync.native(join(PLUGIN_ROOT, "dist", "mcp-server.mjs"))
+    );
   } catch {
-    process.stderr.write("installed Forge read runtime close failed\n");
-    process.exitCode = 1;
+    return false;
   }
 };
 
-const sessionReadPort = Object.freeze({
-  fetch(operation, workspaceId, arguments_) {
-    if (storeReadModel === null) {
-      let openedRuntime = null;
-      try {
-        openedRuntime = openPluginForgeReadRuntime();
-        const openedReadModel = createStoreReadModel({
-          workspaceId: openedRuntime.workspaceId,
-          artifactStore: openedRuntime.runtime.artifactStore,
-          sessionPort: openedRuntime.runtime.sessionPort,
-        });
-        forgeReadRuntime = openedRuntime;
-        storeReadModel = openedReadModel;
-        sessionReadState = "READY";
-      } catch (error) {
-        sessionReadState = "UNAVAILABLE";
-        if (openedRuntime !== null) {
-          try {
-            openedRuntime.close();
-          } catch {
-            process.stderr.write("installed Forge read runtime close failed\n");
-            process.exitCode = 1;
-          }
-        }
-        throw error;
-      }
-    }
-    return storeReadModel.fetch(operation, workspaceId, arguments_);
-  },
-});
+if (
+  isExactInstalledEntrypoint() &&
+  process.platform === "win32" &&
+  isManagedCodexPluginRoot(PLUGIN_ROOT)
+) {
+  applyInstalledResearchWorkspaceBinding(process.env);
+  applyInstalledPluginDataBinding(process.env, PLUGIN_ROOT);
+  adoptInstalledPersistedWorkspaceBinding(process.env);
+  applyInstalledRuntimeQualificationBinding(process.env);
+}
 
-const handlerPort = createLocalStdioHandlerPort({
+const createEntrypointCallerAuthorityPort = () => {
+  if (!isExactInstalledEntrypoint()) return null;
+  try {
+    const context = createInstalledLocalServiceContext();
+    if (context === null) return null;
+    const profileAuthority = Object.freeze({
+      authenticate: Object.freeze(() =>
+        Object.freeze({
+          principal_id: LOCAL_INSTALLED_SERVICE_PRINCIPAL_ID,
+          principal_type: LOCAL_INSTALLED_SERVICE_PRINCIPAL_TYPE,
+          workspace_id: context.workspaceId,
+          capabilities: Object.freeze([
+            ...LOCAL_INSTALLED_SERVICE_CAPABILITIES,
+          ]),
+        })),
+    });
+    if (!context.qualifyAuthentication(profileAuthority.authenticate())) {
+      return null;
+    }
+    return Object.freeze({
+      authenticate: Object.freeze((_admission) => {
+        context.authorizeCurrent();
+        return profileAuthority.authenticate();
+      }),
+      authenticateRead: context.authenticateRead,
+      authorizeRead: context.authorizeRead,
+      authorizeResolution: context.authorizeResolution,
+    });
+  } catch {
+    return null;
+  }
+};
+
+const installedLocalServiceAuthorityPort =
+  createEntrypointCallerAuthorityPort();
+const callerAuthorityPort = installedLocalServiceAuthorityPort;
+const configuredWorkspaceId = process.env.EFOUNDRY_WORKSPACE_ID;
+
+const installedMcpRuntime = createInstalledMcpRuntime({
   pluginRoot: PLUGIN_ROOT,
   pluginData: process.env.PLUGIN_DATA,
   workspaceRoot: process.env.EFOUNDRY_WORKSPACE_ROOT,
-  buildWorkspaceMapSnapshot: buildRepositoryWorkspaceMapSnapshot,
-  statusProjection: () =>
-    createStatusProjection({ sessionReadState }),
-  healthProjection: () =>
-    createHealthProjection({ sessionReadState }),
-  sessionReadPort,
+  boundWorkspaceId:
+    typeof configuredWorkspaceId === "string" && configuredWorkspaceId.length > 0
+      ? configuredWorkspaceId
+      : null,
+  callerAuthorityPort,
 });
+
+let closeAttempted = false;
+const closeInstalledRuntimeOnce = () => {
+  if (closeAttempted) return;
+  closeAttempted = true;
+  try {
+    installedMcpRuntime.close();
+  } catch {
+    process.stderr.write("installed MCP runtime close failed\n");
+    process.exitCode = 1;
+  }
+};
 
 /**
  * Bound byte-to-line adapter for canonical T01 stdio framing.
@@ -148,12 +179,12 @@ async function* boundedDecodedLines(input) {
 }
 
 const onSignal = (signal) => {
-  closeForgeReadRuntimeOnce();
+  closeInstalledRuntimeOnce();
   process.exit(signal === "SIGINT" ? 130 : 143);
 };
 
-process.once("exit", closeForgeReadRuntimeOnce);
-process.once("uncaughtExceptionMonitor", closeForgeReadRuntimeOnce);
+process.once("exit", closeInstalledRuntimeOnce);
+process.once("uncaughtExceptionMonitor", closeInstalledRuntimeOnce);
 process.once("SIGINT", () => onSignal("SIGINT"));
 process.once("SIGTERM", () => onSignal("SIGTERM"));
 
@@ -161,11 +192,12 @@ try {
   await serveStdio(
     boundedDecodedLines(process.stdin),
     (payload) => process.stdout.write(payload),
-    handlerPort,
+    installedMcpRuntime.handlerPort,
+    { serverVersion: observePluginIdentity(PLUGIN_ROOT).plugin_version },
   );
 } catch {
-  process.stderr.write("installed stdio read service failed\n");
+  process.stderr.write("installed stdio MCP service failed\n");
   process.exitCode = 1;
 } finally {
-  closeForgeReadRuntimeOnce();
+  closeInstalledRuntimeOnce();
 }

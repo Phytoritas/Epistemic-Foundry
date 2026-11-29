@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 
+export const PRIVATE_ROOT_GUARANTEE =
+  "OWNER_ONLY_LOCAL_PRIVATE_STORAGE_WITH_EXCLUSIVE_DESCENDANT_INTEGRITY";
+
 export const STATUS = Object.freeze({
   IDLE: "IDLE",
   CAPTURED: "CAPTURED",
@@ -225,8 +228,8 @@ export function errorOutcome(error, context = {}) {
     ok: false,
     status: known ? error.status : STATUS.FAILED,
     code: known ? error.code : FAILURE.IO_FAILURE,
-    prepared_id: known ? error.context.prepared_id ?? context.prepared_id : context.prepared_id,
-    package_hash: known ? error.context.package_hash ?? context.package_hash : context.package_hash,
+    prepared_id: (known ? error.context.prepared_id ?? context.prepared_id : context.prepared_id) ?? null,
+    package_hash: (known ? error.context.package_hash ?? context.package_hash : context.package_hash) ?? null,
     rolled_back: false,
     data: null,
     internal: known ? error.message : String(error?.message ?? error),

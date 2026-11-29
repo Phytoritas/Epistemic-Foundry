@@ -15,12 +15,18 @@ default behavior.
 
 from __future__ import annotations
 
+from epistemic_foundry.domain.vocabularies import WireToken
+
+import base64
+import binascii
 from collections.abc import Callable, Mapping, Sequence
 from inspect import signature
 from typing import Any
 
 from ..contracts import ContractViolation
+from ..adapters.v4_t05 import AdapterGateError, load_evaluator_bundle
 from ..evaluation import NoveltyAssessmentRefused, assess_novelty
+from ..evaluation.v4_q05 import HoldoutResolutionRefused, load_holdout_manifest
 from ..evolution_chamber.reconciliation import (
     ReconciliationFailed,
     reconcile_candidates,
@@ -95,6 +101,17 @@ def _nonempty_text(value: object, label: str) -> str:
     return value
 
 
+def _base64_bytes(value: object, label: str) -> bytes:
+    text = _nonempty_text(value, label)
+    try:
+        decoded = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise AlphaInvocationError(f"{label} must be canonical base64") from error
+    if not decoded or base64.b64encode(decoded).decode("ascii") != text:
+        raise AlphaInvocationError(f"{label} must be canonical non-empty base64")
+    return decoded
+
+
 def _bind_kwargs(
     function: Callable[..., Any], kwargs: Mapping[str, Any], label: str
 ) -> dict[str, Any]:
@@ -132,7 +149,7 @@ def _result(
 
 def _unassessed(message: str, limitations: Sequence[str]) -> dict[str, Any]:
     return _result(
-        "UNASSESSED",
+        WireToken.UNASSESSED.value,
         domain_output=None,
         message=message,
         limitations=limitations,
@@ -152,12 +169,12 @@ def _candidate_reconciliation(
         )
 
     required = (
-        "proposed",
+        WireToken.LOWER_PROPOSED.value,
         "generated",
         "evaluated",
         "persisted",
-        "failed",
-        "cancelled",
+        WireToken.LOWER_FAILED.value,
+        WireToken.LOWER_CANCELLED.value,
     )
     _reject_unknown_keys(section, required, "candidate_reconciliation")
     _require_keys(section, required, "candidate_reconciliation")
@@ -172,17 +189,17 @@ def _candidate_reconciliation(
         require_reconciled(report)
     except ReconciliationFailed as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output=report,
             message="",
             limitations=limitations,
             error=error,
         )
 
-    proposed = set(section["proposed"])
+    proposed = set(section[WireToken.LOWER_PROPOSED.value])
     unknown_terminal = {
         name: sorted(set(section[name]) - proposed)
-        for name in ("failed", "cancelled")
+        for name in (WireToken.LOWER_FAILED.value, WireToken.LOWER_CANCELLED.value)
         if set(section[name]) - proposed
     }
     if unknown_terminal:
@@ -192,7 +209,7 @@ def _candidate_reconciliation(
             "identity that was never proposed"
         )
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output={
                 "reconciliation": report,
                 "terminal_identities_absent_from_proposed": unknown_terminal,
@@ -202,7 +219,7 @@ def _candidate_reconciliation(
             error=error,
         )
     return _result(
-        "OBSERVED",
+        WireToken.OBSERVED.value,
         domain_output=report,
         message=(
             "The existing reconciliation functions accounted for every supplied "
@@ -243,9 +260,9 @@ def _evaluator_immutability(
     section: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     limitations = (
-        "The run specification and firewall records are caller supplied.",
-        "The firewall checks semantic record content; this does not measure "
-        "filesystem or storage immutability.",
+        "The run specification and D03-reference bytes are caller supplied.",
+        "Exact byte hashes are checked, but this observation does not reopen an "
+        "installed D03 store.",
         "Hidden holdout content is neither requested nor inspected.",
         "No evaluator qualification or release status is inferred.",
     )
@@ -258,6 +275,8 @@ def _evaluator_immutability(
         "run_spec_kwargs",
         "firewall_kwargs",
         "observed_bundle",
+        "evaluator_bundle_bytes_base64",
+        "holdout_manifest_bytes_base64",
     )
     _reject_unknown_keys(section, allowed, "evaluator_immutability")
     _require_keys(section, ("run_spec_kwargs",), "evaluator_immutability")
@@ -275,7 +294,7 @@ def _evaluator_immutability(
         run_spec = build_evolution_run_spec(**bound_run_spec)
     except (ContractViolation, ValueError) as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output=None,
             message="",
             limitations=limitations,
@@ -284,7 +303,12 @@ def _evaluator_immutability(
 
     missing_records = [
         name
-        for name in ("firewall_kwargs", "observed_bundle")
+        for name in (
+            "firewall_kwargs",
+            "observed_bundle",
+            "evaluator_bundle_bytes_base64",
+            "holdout_manifest_bytes_base64",
+        )
         if section.get(name) is None
     ]
     firewall_kwargs: dict[str, Any] | None = None
@@ -293,7 +317,7 @@ def _evaluator_immutability(
             section["firewall_kwargs"],
             "evaluator_immutability.firewall_kwargs",
         )
-        firewall_keys = ("bundle", "holdout", "holdout_read_principal_ids")
+        firewall_keys = ("bundle", WireToken.LOWER_HOLDOUT.value, "holdout_read_principal_ids")
         _reject_unknown_keys(
             firewall_kwargs,
             firewall_keys,
@@ -306,7 +330,7 @@ def _evaluator_immutability(
         )
     if missing_records:
         return _result(
-            "UNASSESSED",
+            WireToken.UNASSESSED.value,
             domain_output={
                 "evolution_run_spec": run_spec,
                 "missing_firewall_inputs": missing_records,
@@ -334,7 +358,7 @@ def _evaluator_immutability(
         "evaluator_immutability.firewall_kwargs.bundle",
     )
     holdout = _mapping(
-        bound_firewall["holdout"],
+        bound_firewall[WireToken.LOWER_HOLDOUT.value],
         "evaluator_immutability.firewall_kwargs.holdout",
     )
     _string_sequence(
@@ -342,14 +366,35 @@ def _evaluator_immutability(
         "evaluator_immutability.firewall_kwargs.holdout_read_principal_ids",
     )
     bound_firewall["bundle"] = bundle
-    bound_firewall["holdout"] = holdout
+    bound_firewall[WireToken.LOWER_HOLDOUT.value] = holdout
 
     try:
+        resolved_refs = run_spec["resolved_refs"]
+        loaded_bundle = load_evaluator_bundle(
+            raw_bytes=_base64_bytes(
+                section["evaluator_bundle_bytes_base64"],
+                "evaluator_immutability.evaluator_bundle_bytes_base64",
+            ),
+            expected_content_hash=resolved_refs["evaluator_bundle"]["content_hash"],
+            expected_evaluator_id=run_spec["evaluator_bundle_id"],
+        )
+        loaded_holdout = load_holdout_manifest(
+            raw_bytes=_base64_bytes(
+                section["holdout_manifest_bytes_base64"],
+                "evaluator_immutability.holdout_manifest_bytes_base64",
+            ),
+            expected_content_hash=resolved_refs["holdout_manifest"]["content_hash"],
+            expected_holdout_id=run_spec["holdout_manifest_id"],
+        )
+        if bundle != loaded_bundle or holdout != loaded_holdout:
+            raise FirewallRefusal(
+                "caller firewall records differ from the exact resolved artifact bytes"
+            )
+        bound_firewall["bundle"] = loaded_bundle
+        bound_firewall[WireToken.LOWER_HOLDOUT.value] = loaded_holdout
         firewall = VerifierFirewall(**bound_firewall)
         firewall.verify_self()
         firewall.assert_unchanged(observed_bundle)
-
-        resolved_refs = run_spec["resolved_refs"]
         required_bindings = (
             (
                 "run_spec.evaluator_bundle_id",
@@ -363,18 +408,6 @@ def _evaluator_immutability(
                 "holdout.holdout_id",
                 holdout["holdout_id"],
             ),
-            (
-                "run_spec.resolved_refs.evaluator_bundle.content_hash",
-                resolved_refs["evaluator_bundle"]["content_hash"],
-                "bundle.bundle_hash",
-                bundle["bundle_hash"],
-            ),
-            (
-                "run_spec.resolved_refs.holdout_manifest.content_hash",
-                resolved_refs["holdout_manifest"]["content_hash"],
-                "holdout.manifest_hash",
-                holdout["manifest_hash"],
-            ),
         )
         mismatches = [
             f"{left_name}={left!r} != {right_name}={right!r}"
@@ -386,9 +419,15 @@ def _evaluator_immutability(
                 "evolution run does not bind the firewall records exactly: "
                 + "; ".join(mismatches)
             )
-    except (ContractViolation, FirewallRefusal, EvaluatorDrift) as error:
+    except (
+        AdapterGateError,
+        ContractViolation,
+        FirewallRefusal,
+        EvaluatorDrift,
+        HoldoutResolutionRefused,
+    ) as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output={"evolution_run_spec": run_spec},
             message="",
             limitations=limitations,
@@ -396,7 +435,7 @@ def _evaluator_immutability(
         )
 
     return _result(
-        "OBSERVED",
+        WireToken.OBSERVED.value,
         domain_output={
             "evolution_run_spec": run_spec,
             "verifier_firewall": {
@@ -437,7 +476,7 @@ def _novelty_outage(section: Mapping[str, Any] | None) -> dict[str, Any]:
         assessment = assess_novelty(**kwargs)
     except (ContractViolation, NoveltyAssessmentRefused) as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output=None,
             message="",
             limitations=limitations,
@@ -445,16 +484,16 @@ def _novelty_outage(section: Mapping[str, Any] | None) -> dict[str, Any]:
         )
 
     state = (
-        "UNASSESSED"
-        if assessment["novelty_status"] == "NOT_ASSESSED"
-        else "OBSERVED"
+        WireToken.UNASSESSED.value
+        if assessment[WireToken.LOWER_NOVELTY_STATUS.value] == WireToken.NOT_ASSESSED.value
+        else WireToken.OBSERVED.value
     )
     return _result(
         state,
         domain_output=assessment,
         message=(
             "The existing novelty assessment returned "
-            f"{assessment['novelty_status']} with ceiling "
+            f"{assessment[WireToken.LOWER_NOVELTY_STATUS.value]} with ceiling "
             f"{assessment['promotion_ceiling']}."
         ),
         limitations=limitations,
@@ -504,7 +543,7 @@ def _prompt_current_run_authority(
         proposal = build_prompt_mutation_proposal(**bound_proposal)
     except (ContractViolation, QuarantineViolation) as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output=None,
             message="",
             limitations=limitations,
@@ -518,7 +557,7 @@ def _prompt_current_run_authority(
         )
     except QuarantineViolation as error:
         return _result(
-            "BLOCKED",
+            WireToken.BLOCKED.value,
             domain_output=proposal,
             message="",
             limitations=limitations,
@@ -526,7 +565,7 @@ def _prompt_current_run_authority(
         )
 
     return _result(
-        "OBSERVED",
+        WireToken.OBSERVED.value,
         domain_output=proposal,
         message=(
             "The future-only check returned without activating or modifying the "
@@ -598,7 +637,7 @@ def _sandbox_security(section: Mapping[str, Any] | None) -> dict[str, Any]:
     }
     bound = _bind_kwargs(execution_blockers, kwargs, "sandbox_security")
     blockers = execution_blockers(**bound)
-    state = "BLOCKED" if blockers else "OBSERVED"
+    state = WireToken.BLOCKED.value if blockers else WireToken.OBSERVED.value
     return _result(
         state,
         domain_output={"blockers": blockers},

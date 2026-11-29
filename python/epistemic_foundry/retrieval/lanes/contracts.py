@@ -794,6 +794,7 @@ def _project_bound_lane_query(
 ) -> planning.LaneQueryProjection:
     """Translate an O01 plan/lane refusal without weakening its semantics."""
 
+    bound_plan: Mapping[str, object] | planning.SealedArtifact = query_plan
     if isinstance(query_plan, planning.SealedArtifact):
         if (
             type(query_plan) is not planning.SealedArtifact
@@ -807,8 +808,15 @@ def _project_bound_lane_query(
                 terminal_state="FAILED",
                 stop_reason="integrity_failure",
             )
+    elif not isinstance(query_plan, Mapping):
+        raise RetrievalContractError(
+            "REQUEST_INTEGRITY_INVALID",
+            "query_plan is not a valid canonical QueryPlan artifact",
+            terminal_state="FAILED",
+            stop_reason="integrity_failure",
+        )
     try:
-        return planning.project_lane_query(query_plan, lane)  # type: ignore[arg-type]
+        return planning.project_lane_query(bound_plan, lane)  # type: ignore[arg-type]
     except planning.PlanningContractError as exc:
         raise RetrievalContractError(
             exc.code,
@@ -1751,15 +1759,76 @@ def evaluate_retrieval_benchmark(
     relevance: Mapping[str, Sequence[str]],
     *,
     must_find_query_ids: Iterable[str],
+    observed_retrieval_channels: Mapping[str, Sequence[str]],
+    live_network_calls: int,
+    live_llm_calls: int,
+    benchmark_mode: str = "RUNTIME",
     k: int = 20,
 ) -> dict[str, Any]:
+    """Score one benchmark run without inventing its execution provenance.
+
+    ``RUNTIME`` observations must name the retrieval channels that actually
+    produced each query's candidates.  ``FIXTURE_ORACLE`` is reserved for the
+    deterministic, lane-annotated scoring fixture above; it can exercise the
+    metric implementation but is not evidence that a runtime serves a lane.
+    Live dependency counters are observations supplied by the runner, never
+    constants asserted by this reporter.
+    """
+
+    if benchmark_mode not in {"RUNTIME", "FIXTURE_ORACLE"}:
+        raise RetrievalContractError("BENCHMARK_MODE_INVALID", benchmark_mode)
+    network_calls = _integer(live_network_calls, "live_network_calls")
+    llm_calls = _integer(live_llm_calls, "live_llm_calls")
+    if network_calls < 0 or llm_calls < 0:
+        raise RetrievalContractError(
+            "BENCHMARK_EXTERNAL_COUNT_INVALID",
+            "live dependency counts must be nonnegative",
+        )
+
     per_lane_values: dict[str, list[tuple[float, float]]] = defaultdict(list)
     fused_scores: dict[str, float] = defaultdict(float)
     must_find = set(must_find_query_ids)
     critical_found: dict[str, bool] = {}
+    query_observations: dict[str, dict[str, Any]] = {}
+    observed_query_ids: set[str] = set()
     for query in queries:
         query_id = _nonempty_string(query.get("query_id"), "query_id")
+        if query_id in observed_query_ids:
+            raise RetrievalContractError("BENCHMARK_QUERY_DUPLICATE", query_id)
+        observed_query_ids.add(query_id)
         lane = _nonempty_string(query.get("lane"), "lane")
+        if lane not in LANE_QUERY_FAMILIES:
+            raise RetrievalContractError("LANE_UNKNOWN", lane)
+        raw_channels = observed_retrieval_channels.get(query_id)
+        if not isinstance(raw_channels, Sequence) or isinstance(
+            raw_channels, (str, bytes, bytearray)
+        ) or not raw_channels:
+            raise RetrievalContractError(
+                "BENCHMARK_PROVENANCE_MISSING",
+                f"query {query_id} has no observed retrieval channel",
+            )
+        channels = sorted(
+            {_nonempty_string(channel, "retrieval channel") for channel in raw_channels},
+            key=lambda channel: (
+                _CHANNEL_RANK.get(channel, len(_CHANNEL_RANK)),
+                channel,
+            ),
+        )
+        allowed_channels = (
+            set(CHANNEL_ORDER)
+            if benchmark_mode == "RUNTIME"
+            else {"FIXTURE_ORACLE"}
+        )
+        unknown_channels = set(channels) - allowed_channels
+        if unknown_channels:
+            raise RetrievalContractError(
+                "RETRIEVAL_CHANNEL_UNKNOWN",
+                ",".join(sorted(unknown_channels)),
+            )
+        query_observations[query_id] = {
+            "lane": lane,
+            "retrieval_channels": channels,
+        }
         ranked = list(rankings.get(query_id, ()))
         relevant = list(relevance.get(query_id, ()))
         per_lane_values[lane].append((recall_at_k(ranked, relevant, k), ndcg_at_k(ranked, relevant, k)))
@@ -1767,6 +1836,12 @@ def evaluate_retrieval_benchmark(
             critical_found[query_id] = set(relevant).issubset(set(ranked[:k]))
         for rank, document_id in enumerate(ranked[:k], start=1):
             fused_scores[document_id] += 1.0 / (60 + rank)
+    extra_observations = set(observed_retrieval_channels) - observed_query_ids
+    if extra_observations:
+        raise RetrievalContractError(
+            "BENCHMARK_PROVENANCE_EXTRA",
+            ",".join(sorted(extra_observations)),
+        )
     per_lane = {
         lane: {
             "recall_at_20": sum(value[0] for value in values) / len(values),
@@ -1783,16 +1858,51 @@ def evaluate_retrieval_benchmark(
         )
     ]
     return {
+        "benchmark_mode": benchmark_mode,
         "per_lane": per_lane,
         "fused_recall_at_20": recall_at_k(fused_order, all_relevant, k),
         "critical_must_find": dict(sorted(critical_found.items())),
+        "query_observations": dict(sorted(query_observations.items())),
         "query_count": len(queries),
-        "live_network_calls": 0,
-        "live_llm_calls": 0,
+        "live_network_calls": network_calls,
+        "live_llm_calls": llm_calls,
     }
 
 
-def assert_benchmark_thresholds(report: Mapping[str, Any]) -> None:
+def assert_benchmark_thresholds(
+    report: Mapping[str, Any],
+    *,
+    allow_fixture_oracle: bool = False,
+) -> None:
+    mode = report.get("benchmark_mode")
+    if mode == "FIXTURE_ORACLE" and not allow_fixture_oracle:
+        raise RetrievalContractError(
+            "BENCHMARK_FIXTURE_NOT_QUALIFICATION",
+            "fixture-oracle metrics cannot qualify runtime retrieval lanes",
+        )
+    if mode not in {"RUNTIME", "FIXTURE_ORACLE"}:
+        raise RetrievalContractError("BENCHMARK_MODE_INVALID", repr(mode))
+    observations = report.get("query_observations")
+    if not isinstance(observations, Mapping) or not observations:
+        raise RetrievalContractError(
+            "BENCHMARK_PROVENANCE_MISSING",
+            "benchmark report lacks per-query channel observations",
+        )
+    for query_id, observation in observations.items():
+        if not isinstance(observation, Mapping):
+            raise RetrievalContractError("BENCHMARK_PROVENANCE_INVALID", str(query_id))
+        lane = observation.get("lane")
+        channels = observation.get("retrieval_channels")
+        if (
+            lane != "lexical"
+            and isinstance(channels, Sequence)
+            and not isinstance(channels, (str, bytes, bytearray))
+            and set(channels) == {RetrievalChannel.LEXICAL.value}
+        ):
+            raise RetrievalContractError(
+                "BENCHMARK_CHANNEL_SUBSTITUTION",
+                f"query {query_id} used LEXICAL as the sole channel for lane {lane}",
+            )
     for lane, metrics in report["per_lane"].items():
         if metrics["recall_at_20"] < 0.90:
             raise RetrievalContractError("BENCHMARK_RECALL_BELOW_THRESHOLD", lane)

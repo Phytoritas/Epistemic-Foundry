@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from evaluator import (
+from evals.retrieval_verdict.evaluator import (
     ADVERSARIAL_POLARITIES,
     EVIDENCE_POLARITIES,
     VERDICTS,

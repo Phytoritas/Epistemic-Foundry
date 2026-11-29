@@ -10,7 +10,10 @@ import {
   JSONRPC_INVALID_REQUEST,
   JSONRPC_METHOD_NOT_FOUND,
   JSONRPC_PARSE_ERROR,
+  INITIALIZE_PROTOCOL_VERSIONS,
+  PREFERRED_INITIALIZE_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
+  SERVER_VERSION,
   handleHttpPost,
   handleJsonrpc,
   serveStdio,
@@ -48,23 +51,40 @@ class FixtureHandlerPort {
   }
 }
 
-test("t01_transport_framing: initialize and tools/list are stateless constants", async () => {
+function initializeRequest(id, protocolVersion = INITIALIZE_PROTOCOL_VERSIONS[0]) {
+  return {
+    jsonrpc: "2.0",
+    id,
+    method: "initialize",
+    params: {
+      protocolVersion,
+      capabilities: {},
+      clientInfo: { name: "t01-test", version: "1" },
+    },
+  };
+}
+
+test("t01_transport_framing: initialize negotiates legacy clients statelessly", async () => {
   const port = new FixtureHandlerPort();
-  const first = await handleJsonrpc(
-    { jsonrpc: "2.0", id: 1, method: "initialize" },
-    port,
-  );
-  const second = await handleJsonrpc(
-    { jsonrpc: "2.0", id: 1, method: "initialize" },
-    port,
-  );
+  const first = await handleJsonrpc(initializeRequest(1), port);
+  const second = await handleJsonrpc(initializeRequest(1), port);
   const listed = await handleJsonrpc(
     { jsonrpc: "2.0", id: 2, method: "tools/list" },
     port,
   );
 
   assert.deepEqual(first, second);
-  assert.equal(first.result.protocolVersion, PROTOCOL_VERSION);
+  assert.deepEqual(INITIALIZE_PROTOCOL_VERSIONS, ["2025-11-25", "2025-06-18"]);
+  assert.equal(PREFERRED_INITIALIZE_PROTOCOL_VERSION, "2025-11-25");
+  assert.equal(SERVER_VERSION, "4.0.0");
+  assert.equal(first.result.protocolVersion, INITIALIZE_PROTOCOL_VERSIONS[0]);
+  assert.equal(first.result.serverInfo.name, "epistemic-foundry");
+  assert.equal(first.result.serverInfo.title, "Epistemic Foundry");
+  assert.equal(first.result.serverInfo.version, SERVER_VERSION);
+  for (const protocolVersion of INITIALIZE_PROTOCOL_VERSIONS) {
+    const response = await handleJsonrpc(initializeRequest(3, protocolVersion), port);
+    assert.equal(response.result.protocolVersion, protocolVersion);
+  }
   assert.deepEqual(listed.result.tools, toolDescriptors());
   assert.equal(port.calls.length, 0);
 });
@@ -107,11 +127,29 @@ test("t01_transport_framing: protocol failures are typed JSON-RPC errors", async
     { jsonrpc: "2.0", method: "notifications/initialized" },
     port,
   );
+  const missingInitializeVersion = await handleJsonrpc(
+    { jsonrpc: "2.0", id: 4, method: "initialize", params: {} },
+    port,
+  );
+  const negotiatedInitializeVersion = await handleJsonrpc(
+    initializeRequest(5, PROTOCOL_VERSION),
+    port,
+  );
+  const nonStringInitializeVersion = await handleJsonrpc(
+    initializeRequest(6, 20251125),
+    port,
+  );
 
   assert.equal(notObject.error.code, JSONRPC_INVALID_REQUEST);
   assert.equal(badVersion.error.code, JSONRPC_INVALID_REQUEST);
   assert.equal(unknownMethod.error.code, JSONRPC_METHOD_NOT_FOUND);
   assert.equal(missingName.error.code, JSONRPC_INVALID_PARAMS);
+  assert.equal(missingInitializeVersion.error.code, JSONRPC_INVALID_PARAMS);
+  assert.equal(
+    negotiatedInitializeVersion.result.protocolVersion,
+    PREFERRED_INITIALIZE_PROTOCOL_VERSION,
+  );
+  assert.equal(nonStringInitializeVersion.error.code, JSONRPC_INVALID_PARAMS);
   assert.equal(notification, null);
   assert.equal(port.calls.length, 0);
 });
@@ -187,14 +225,17 @@ test("t01_transport_framing: http transport failures are typed", async () => {
 test("t01_transport_framing: malformed stdio lines answer parse errors", async () => {
   const written = [];
   const handled = await serveStdio(
-    ["{nope", "", JSON.stringify({ jsonrpc: "2.0", id: 9, method: "initialize" })],
+    ["{nope", "", JSON.stringify(initializeRequest(9))],
     (line) => written.push(line),
     new FixtureHandlerPort(),
   );
 
   assert.equal(handled, 2);
   assert.equal(JSON.parse(written[0]).error.code, JSONRPC_PARSE_ERROR);
-  assert.equal(JSON.parse(written[1]).result.protocolVersion, PROTOCOL_VERSION);
+  assert.equal(
+    JSON.parse(written[1]).result.protocolVersion,
+    INITIALIZE_PROTOCOL_VERSIONS[0],
+  );
 });
 
 test("t01_transport_framing: receipt projection enforces side-effect classes", () => {

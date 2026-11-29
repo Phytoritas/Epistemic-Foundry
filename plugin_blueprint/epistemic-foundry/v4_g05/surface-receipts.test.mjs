@@ -77,12 +77,12 @@ test("g05_receipt: every declaring source is bound by its actual digest", () => 
 
 test("g05_receipt: a changed declaration changes the receipt", (t) => {
   const root = stageSurface(t, (surface) => {
-    surface.surface_version = "4.0.0-g05.2";
+    surface.surface_version = "4.0.0-g05.3";
   });
   const changed = surfaceReceipt(loadSurface({ root }));
 
   assert.notEqual(changed.receipt_hash, receipt.receipt_hash);
-  assert.equal(changed.surface_version, "4.0.0-g05.2");
+  assert.equal(changed.surface_version, "4.0.0-g05.3");
 });
 
 test("g05_receipt: later source drift cannot rewrite a loaded snapshot", (t) => {
@@ -110,7 +110,7 @@ test("g05_receipt: agent policy bytes belong to the loaded snapshot", (t) => {
 
 test("g05_receipt: the receipt records the CLI reality it found", () => {
   assert.equal(receipt.proposed_command_count, 25);
-  assert.equal(receipt.projected_command_count, 22);
+  assert.equal(receipt.projected_command_count, 24);
   assert.deepEqual(
     receipt.projected_commands,
     loaded.projectedCommands.map((row) => ({
@@ -122,6 +122,18 @@ test("g05_receipt: the receipt records the CLI reality it found", () => {
     })),
   );
   assert.deepEqual(receipt.proposed_commands_projected, []);
+  assert.deepEqual(receipt.runtime_commands, [
+    {
+      command: "evolve setup",
+      mutating: true,
+      title: "Qualify and persist an immutable EvolutionRunSpec",
+    },
+    {
+      command: "evolve run",
+      mutating: true,
+      title: "Execute one existing qualified evolution run",
+    },
+  ]);
   assert.equal(receipt.skill_count, 15);
 });
 
@@ -145,6 +157,8 @@ test("g05_receipt: a same-count CLI projection change changes the receipt", () =
 
 test("g05_receipt: every available command is published with its effect class", () => {
   assert.deepEqual(receipt.available_commands, [
+    { command: "evolve run", side_effect_class: "MUTATING_EFFECT" },
+    { command: "evolve setup", side_effect_class: "MUTATING_EFFECT" },
     { command: "parliament execute", side_effect_class: "MUTATING_EFFECT" },
     { command: "parliament plan", side_effect_class: "NON_MUTATING" },
     { command: "replay diff", side_effect_class: "NON_MUTATING" },

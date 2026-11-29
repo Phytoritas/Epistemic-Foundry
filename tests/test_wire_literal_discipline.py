@@ -32,6 +32,15 @@ DECLARING_MODULES: frozenset[str] = frozenset(
         "application/mcp_common/contracts.py",
         "governance/evolution_authority/nodes.py",
         "governance/evolution_authority/registry.py",
+        # G14 promotion is one typed concern split across its provider-neutral
+        # request/result model, A05 decision boundary, E05 transport adapter,
+        # and post-commit reconciliation.  The package initializer only
+        # re-exports that vocabulary; it does not introduce another spelling.
+        "governance/evolution_authority/__init__.py",
+        "governance/evolution_authority/models.py",
+        "governance/evolution_authority/promotion.py",
+        "governance/evolution_authority/reconciliation.py",
+        "effects/v4_e05/promotion_commit_adapter.py",
         "application/mcp_common/transport.py",
         "application/mcp_planning/handlers.py",
         # T02 mutating surface (HD-EF4-T02-SCOPE-20260801-001): ports.py owns
@@ -46,6 +55,7 @@ DECLARING_MODULES: frozenset[str] = frozenset(
         "memory/policy.py",
         "budgets/envelope.py",
         "ingest/comparability.py",
+        "ingest/registry/service.py",
         "evolution_chamber/mutation.py",
         "evolution_chamber/genome.py",
         "evolution_chamber/crossover.py",
@@ -78,6 +88,7 @@ DECLARING_MODULES: frozenset[str] = frozenset(
         "evaluation/bandits.py",
         "evaluation/surrogate.py",
         "validation_bay/replication.py",
+        "validation/v4_v05/cascade_gate.py",
         "statistics/sequential.py",
         "statistics/selective.py",
         "statistics/search_record.py",
@@ -129,6 +140,64 @@ GENERIC_VALUES: frozenset[str] = frozenset(
         "method",
     }
 )
+
+
+# These strings are real fields or values in their own formats. Their
+# spelling also appears in a canonical enum, but the values are independent.
+# Keep each allowance limited to the exact module and spelling.
+DISTINCT_LITERAL_USES: dict[str, dict[str, str]] = {
+    "adapters/v4_t05/literature_actions.py": {
+        "FAILED": "A saved literature planner attempt ended with an error.",
+        "PARTIAL": "The working document paused before the requested rounds finished.",
+        "SUCCEEDED": "A validated planner response is saved and can be reused on resume.",
+        "response": "The saved planner message field, distinct from an argument edge type.",
+        "unresolved": "An array of questions the planner leaves open.",
+    },
+    "adapters/v4_t05/literature_context_cards.py": {
+        "unresolved": "An array of gaps left after rereading source passages.",
+    },
+    "adapters/v4_t05/literature_documents.py": {
+        "title": "Bibliographic metadata, distinct from a document section classification.",
+        "tool": "An NCBI identifier converter query parameter, distinct from a caller role.",
+    },
+    "adapters/v4_t05/literature_experiments.py": {
+        "CONTRADICTED": "The stated prediction conflicts with the observations in one source comparison.",
+        "MIXED": "Preserves the display priority of mixed outcomes in existing comparison rows.",
+        "NOT_TESTED": "The report contains no comparable observation for this prediction.",
+        "PARTIAL": "Some conditions align with the comparison scope, with others unresolved.",
+        "UNASSESSED": "The comparison did not assess whether the result separates predictions.",
+        "UNRESOLVED": "The proposed connection still lacks an explanation in the cited context.",
+        "limitation": "The model's qualification on a source comparison or proposed connection.",
+        "outcome": "The result field of an individual source comparison, distinct from a claim class.",
+    },
+    "adapters/v4_t05/literature_reread.py": {
+        "COMPLETED": "The working document finished its reading batch or its requested rounds.",
+        "FAILED": "A saved rereading attempt ended with an error.",
+        "PARTIAL": "The working document paused before rereading finished.",
+        "SUCCEEDED": "A validated source reader response is saved and can be reused on resume.",
+        "response": "The saved source reader message field, distinct from an argument edge type.",
+        "title": "Bibliographic metadata copied from a source record.",
+        "unresolved": "An array of gaps left after rereading source passages.",
+    },
+    "adapters/v4_t05/literature_research.py": {
+        "COMPLETED": "The working document finished the requested rounds or one planning phase.",
+        "PARTIAL": "The working document paused before the requested rounds finished.",
+        "limitation": "The report prints the qualification stored with a source comparison or insight.",
+        "outcome": "The report prints the finding for the focal expectation in one source comparison.",
+        "title": "An optional bibliographic title in the standalone source packet.",
+        "unresolved": "The report prints the questions left open after planning or rereading.",
+    },
+    "adapters/v4_t05/research_monitor.py": {
+        "COMPLETED": "A legacy single-proposal document has a saved result for display.",
+        "FAILED": "The monitor displays a failed step or legacy single-proposal attempt.",
+        "SUCCEEDED": "A legacy single-proposal document contains a saved response.",
+        "response": "The model message field read from a legacy single-proposal document.",
+        "unresolved": "Projection of saved questions from the standalone literature document.",
+    },
+    "adapters/v4_t05/search_feedback.py": {
+        "outcome": "The ChallengeResult field copied into model context, distinct from a claim class.",
+    },
+}
 
 
 def _schema_enum_values() -> set[str]:
@@ -276,19 +345,28 @@ def test_every_module_holding_schema_vocabulary_is_a_declared_owner() -> None:
     """
     enum_values = _schema_enum_values()
     unexpected: dict[str, list[str]] = {}
+    unused = {
+        module: set(reasons) for module, reasons in DISTINCT_LITERAL_USES.items()
+    }
 
     for path in sorted(SRC.rglob("*.py")):
         relative = path.relative_to(SRC).as_posix()
         if relative in DECLARING_MODULES:
             continue
-        held = sorted(_string_literals(path) & enum_values)
+        found = _string_literals(path) & enum_values
+        collisions = DISTINCT_LITERAL_USES.get(relative, {})
+        held = sorted(found - collisions.keys())
         if held:
             unexpected[relative] = held
+        if relative in unused:
+            unused[relative].difference_update(found)
 
     assert not unexpected, (
         "module(s) hold canonical schema vocabulary without being declared owners: "
         f"{unexpected}"
     )
+    unused = {module: sorted(values) for module, values in unused.items() if values}
+    assert not unused, f"remove unused declarations for distinct literal uses: {unused}"
 
 
 def test_the_scan_actually_finds_schema_vocabulary() -> None:

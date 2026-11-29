@@ -23,6 +23,7 @@ from harness import (
     APPROVER,
     PRINCIPAL,
     TARGET,
+    TRANSITION_TARGET,
     WORKSPACE,
     ApprovalRecord,
     FakeExecutor,
@@ -52,7 +53,7 @@ def test_a_committed_effect_binds_intent_lease_and_receipt(build_harness) -> Non
     mutation = envelope["data"]["mutation"]
     assert mutation["effect_status"] == "SUCCEEDED"
     assert mutation["committed"] is True
-    assert mutation["new_revision"] == "rev-2"
+    assert mutation["new_revision"] == "2"
     assert mutation["reconciliation_required"] is False
     assert mutation["action_intent_id"] == harness.intents.intents[0]["intent_id"]
     assert mutation["capability_lease_id"] == harness.leases.issued[0].lease_id
@@ -64,7 +65,7 @@ def test_a_committed_effect_binds_intent_lease_and_receipt(build_harness) -> Non
         harness.receipts.receipt_attempts[mutation["effect_receipt_id"]]
         == attempt_id
     )
-    assert harness.idempotency.records["key-0001"]["revision"] == 3
+    assert harness.idempotency.records["key-0001-canonical"]["revision"] == 3
 
 
 def test_the_lease_is_issued_before_the_effect_and_revalidated(build_harness) -> None:
@@ -75,7 +76,7 @@ def test_the_lease_is_issued_before_the_effect_and_revalidated(build_harness) ->
     assert len(harness.leases.issued) == 1
     assert harness.leases.revalidations == 1
     lease = harness.leases.issued[0]
-    assert lease.resource_scopes == (f"{WORKSPACE}:{TARGET}",)
+    assert lease.resource_scopes == (f"{WORKSPACE}:{TRANSITION_TARGET}",)
     assert lease.capabilities == (harness.catalog.spec(POLICY_ONLY_TOOL).capability,)
 
 
@@ -131,9 +132,9 @@ def test_a_lease_that_drops_its_approval_binding_blocks_the_effect(
 
 
 def test_a_revision_conflict_blocks_the_effect(build_harness) -> None:
-    harness = build_harness(revisions={(WORKSPACE, TARGET): "rev-9"})
+    harness = build_harness(revisions={(WORKSPACE, TRANSITION_TARGET): "9"})
 
-    envelope, is_error = harness.call(POLICY_ONLY_TOOL, expected_revision="rev-1")
+    envelope, is_error = harness.call(POLICY_ONLY_TOOL, expected_revision="1")
 
     assert is_error is True
     assert envelope["error_code"] == "INVALID_REQUEST"
@@ -143,13 +144,13 @@ def test_a_revision_conflict_blocks_the_effect(build_harness) -> None:
 
 
 def test_a_tool_without_expected_revision_ignores_target_drift(build_harness) -> None:
-    harness = build_harness(revisions={(WORKSPACE, TARGET): "rev-9"})
+    harness = build_harness(revisions={(WORKSPACE, TARGET): "9"})
 
     envelope, is_error = harness.call(NO_REVISION_TOOL)
 
     assert is_error is False
     assert envelope["data"]["mutation"]["expected_revision"] is None
-    assert envelope["data"]["mutation"]["observed_revision"] == "rev-9"
+    assert envelope["data"]["mutation"]["observed_revision"] == "9"
     assert harness.executor.executions == ["mutate_corpus_register"]
 
 
@@ -235,9 +236,9 @@ def test_a_dry_run_key_cannot_be_reused_for_a_live_commit(
 
     assert dry != live
 
-    harness.call(POLICY_ONLY_TOOL, dry_run=True, idempotency_key="shared")
+    harness.call(POLICY_ONLY_TOOL, dry_run=True, idempotency_key="shared-key")
     envelope, is_error = harness.call(
-        POLICY_ONLY_TOOL, dry_run=False, idempotency_key="shared"
+        POLICY_ONLY_TOOL, dry_run=False, idempotency_key="shared-key"
     )
 
     assert is_error is True
@@ -250,9 +251,9 @@ def test_supplying_approvals_after_a_refusal_is_not_an_idempotency_conflict(
 ) -> None:
     harness = build_harness(approvals=[_approval(catalog, APPROVED_TOOL)])
 
-    refused, refused_is_error = harness.call(APPROVED_TOOL, idempotency_key="shared")
+    refused, refused_is_error = harness.call(APPROVED_TOOL, idempotency_key="shared-key")
     accepted, accepted_is_error = harness.call(
-        APPROVED_TOOL, idempotency_key="shared", approval_record_ids=["approval-1"]
+        APPROVED_TOOL, idempotency_key="shared-key", approval_record_ids=["approval-1"]
     )
 
     assert refused_is_error is True
@@ -264,8 +265,8 @@ def test_supplying_approvals_after_a_refusal_is_not_an_idempotency_conflict(
 def test_replaying_a_committed_key_returns_the_stored_receipt(build_harness) -> None:
     harness = build_harness()
 
-    first, _ = harness.call(POLICY_ONLY_TOOL, idempotency_key="once")
-    second, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="once")
+    first, _ = harness.call(POLICY_ONLY_TOOL, idempotency_key="once-only-key")
+    second, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="once-only-key")
 
     assert is_error is False
     assert harness.executor.executions == ["mutate_session_transition"]
@@ -279,9 +280,13 @@ def test_replaying_a_committed_key_returns_the_stored_receipt(build_harness) -> 
 def test_a_reused_key_with_a_different_request_is_a_conflict(build_harness) -> None:
     harness = build_harness()
 
-    harness.call(POLICY_ONLY_TOOL, idempotency_key="once")
+    harness.call(POLICY_ONLY_TOOL, idempotency_key="once-only-key")
+    # The transition route binds target_ref to arguments.session_id, so a
+    # genuinely different request has to move both together.
     envelope, is_error = harness.call(
-        POLICY_ONLY_TOOL, idempotency_key="once", target_ref="target-beta"
+        POLICY_ONLY_TOOL,
+        idempotency_key="once-only-key",
+        arguments_overrides={"session_id": "session_id-2"},
     )
 
     assert is_error is True
@@ -320,20 +325,20 @@ def test_an_attempt_without_a_receipt_is_reconciling_and_never_reexecutes(
     harness = build_harness()
     fingerprint = semantic_fingerprint(
         arguments=call_arguments(
-            harness.catalog, POLICY_ONLY_TOOL, idempotency_key="crashed"
+            harness.catalog, POLICY_ONLY_TOOL, idempotency_key="crashed-key"
         ),
         auth=harness.auth(POLICY_ONLY_TOOL),
         tool=POLICY_ONLY_TOOL,
     )
     harness.idempotency.seed(
-        "crashed",
+        "crashed-key",
         fingerprint,
         intent_id="intent-orphan",
         attempt_id="attempt-orphan",
         receipt_id=None,
     )
 
-    envelope, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="crashed")
+    envelope, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="crashed-key")
 
     assert is_error is True
     assert envelope["details"]["mutation_error_code"] == "EFFECT_RECONCILING"
@@ -400,7 +405,7 @@ def test_replay_adopts_a_receipt_persisted_before_reservation_binding(
             "external_operation_id": "op-receipt-crash",
             "idempotency_key": key,
             "intent_id": intent_id,
-            "new_revision": "rev-2",
+            "new_revision": "2",
             "observed_state_hash": "sha256:" + "0" * 64,
             "reconciliation_required": False,
             "result_artifact_ids": [],
@@ -449,7 +454,7 @@ def test_replay_rejects_an_attempt_tail_bound_to_another_idempotency_key(
             "external_operation_id": "op-cross-key",
             "idempotency_key": "receipt-foreign-key",
             "intent_id": intent_id,
-            "new_revision": "rev-2",
+            "new_revision": "2",
             "observed_state_hash": "sha256:" + "0" * 64,
             "reconciliation_required": False,
             "result_artifact_ids": [],
@@ -472,14 +477,14 @@ def test_a_reservation_without_an_intent_may_safely_continue(build_harness) -> N
     harness = build_harness()
     fingerprint = semantic_fingerprint(
         arguments=call_arguments(
-            harness.catalog, POLICY_ONLY_TOOL, idempotency_key="stub"
+            harness.catalog, POLICY_ONLY_TOOL, idempotency_key="stub-key-01"
         ),
         auth=harness.auth(POLICY_ONLY_TOOL),
         tool=POLICY_ONLY_TOOL,
     )
-    harness.idempotency.seed("stub", fingerprint, intent_id=None, receipt_id=None)
+    harness.idempotency.seed("stub-key-01", fingerprint, intent_id=None, receipt_id=None)
 
-    envelope, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="stub")
+    envelope, is_error = harness.call(POLICY_ONLY_TOOL, idempotency_key="stub-key-01")
 
     assert is_error is False
     assert envelope["data"]["mutation"]["effect_status"] == "SUCCEEDED"
@@ -489,7 +494,7 @@ def test_a_reservation_without_an_intent_may_safely_continue(build_harness) -> N
 def test_an_intent_without_an_attempt_is_not_started_and_may_retry(
     build_harness,
 ) -> None:
-    harness = build_harness(revisions={(WORKSPACE, TARGET): "rev-moved"})
+    harness = build_harness(revisions={(WORKSPACE, TRANSITION_TARGET): "9"})
 
     first, first_is_error = harness.call(
         POLICY_ONLY_TOOL, idempotency_key="not-started"
@@ -500,7 +505,7 @@ def test_an_intent_without_an_attempt_is_not_started_and_may_retry(
     assert harness.idempotency.attempts == {}
     assert harness.executor.executions == []
 
-    harness.revisions.revisions[(WORKSPACE, TARGET)] = "rev-1"
+    harness.revisions.revisions[(WORKSPACE, TRANSITION_TARGET)] = "1"
     second, second_is_error = harness.call(
         POLICY_ONLY_TOOL, idempotency_key="not-started"
     )
@@ -536,7 +541,7 @@ def test_reconciliation_closes_an_unknown_receipt(build_harness) -> None:
     probe = _Probe(
         EffectOutcome(
             external_operation_id="op-remote",
-            new_revision="rev-2",
+            new_revision="2",
             observed_state_hash="sha256:" + "1" * 64,
             status="SUCCEEDED",
         )

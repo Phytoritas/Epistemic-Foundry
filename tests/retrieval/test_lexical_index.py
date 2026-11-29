@@ -178,6 +178,64 @@ def test_nested_paper_layout_is_indexed_by_directory_name(tmp_path: Path) -> Non
     assert [row["document_id"] for row in rows] == ["001_first_paper"]
 
 
+def test_public_corpus_excludes_reserved_holdout_directories(tmp_path: Path) -> None:
+    root = tmp_path / "papers"
+    (root / "001_public_paper").mkdir(parents=True)
+    (root / "001_public_paper" / "text.md").write_text(
+        DOC_HEXOSE_STOMATA, encoding="utf-8"
+    )
+    (root / "002_hidden_holdout").mkdir()
+    (root / "002_hidden_holdout" / "text.md").write_text(
+        "secret holdout label", encoding="utf-8"
+    )
+
+    documents = lexical_index.load_corpus(root)
+
+    assert [document.document_id for document in documents] == ["001_public_paper"]
+    assert all("secret holdout" not in document.body for document in documents)
+
+
+def test_installed_public_policy_is_required_and_excludes_unlisted_layouts(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "docs" / "papers"
+    (root / "001_public_paper").mkdir(parents=True)
+    (root / "001_public_paper" / "text.md").write_text(
+        DOC_HEXOSE_STOMATA, encoding="utf-8"
+    )
+    (root / "002_restricted_holdout").mkdir()
+    (root / "002_restricted_holdout" / "text.md").write_text(
+        "secret holdout label", encoding="utf-8"
+    )
+    (root / "flat.md").write_text("not in the admitted layout", encoding="utf-8")
+    policy = tmp_path / "public-policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "policy_id": "PAPER-CURATION-PUBLISHED-DOCS-V1",
+                "corpus_root_relative": "docs/papers",
+                "document_layout": "one-level-directory/text.md",
+                "confidentiality": "public",
+                "deny_dot_prefixed_entries": True,
+                "deny_reserved_markers": [
+                    "hidden",
+                    "holdout",
+                    "private",
+                    "restricted",
+                    "sealed",
+                ],
+                "deny_symlinks": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    documents = lexical_index.load_corpus(root, public_corpus_policy=policy)
+
+    assert [document.document_id for document in documents] == ["001_public_paper"]
+
+
 def test_empty_corpus_fails_closed(tmp_path: Path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -785,6 +843,19 @@ def test_cli_build_reports_the_snapshot(corpus: Path, tmp_path: Path, capsys) ->
     assert payload["document_count"] == 3
     assert payload["corpus_snapshot_hash"].startswith("sha256:")
     assert db_path.is_file()
+
+
+def test_cli_metadata_only_reads_snapshot_without_search(index, capsys) -> None:
+    db_path, stats = index
+    code = cli_main(
+        ["--json", "retrieve", "query", str(db_path), "--metadata-only"]
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == EXIT_CODES[ExitStatus.PASS]
+    assert payload["metadata_only"] is True
+    assert payload["corpus_snapshot_hash"] == stats["corpus_snapshot_hash"]
+    assert "results" not in payload
 
 
 def test_cli_build_on_a_missing_corpus_fails(tmp_path: Path, capsys) -> None:

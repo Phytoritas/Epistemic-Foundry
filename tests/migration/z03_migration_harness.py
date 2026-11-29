@@ -45,7 +45,6 @@ MIGRATION_CONTRACT_PATH = (
     / "contracts"
     / "evolution-run-spec-v3-to-v4.migration.json"
 )
-MIGRATION_GUIDE_PATH = REPO_ROOT / "docs" / "migration_v2_to_v4.md"
 
 #: The exact terminal outcome the harness assigns a fully-evidenced, hook-re-
 #: trusted upgrade path. It is a Z03-local lifecycle label, deliberately not a
