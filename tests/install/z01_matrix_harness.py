@@ -34,6 +34,8 @@ from pathlib import Path
 
 import yaml
 
+from scripts.release.z02_release_engine import payload_inventory
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MATRIX_PATH = REPO_ROOT / "manifests" / "compatibility_matrix.yaml"
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "epistemic-foundry"
@@ -153,30 +155,6 @@ def record_sha256(record: object) -> str:
         record, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def payload_inventory() -> list[dict]:
-    """Deterministic content-addressed inventory of the declared payload.
-
-    This is the exact fresh-install layout that the sealed ``G04-0001`` real
-    marketplace install produced byte-for-byte; recomputing it is stable because
-    it hashes file bytes only and sorts by POSIX path.
-    """
-
-    entries = []
-    for path in sorted(
-        (p for p in PLUGIN_ROOT.rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(PLUGIN_ROOT).as_posix(),
-    ):
-        data = path.read_bytes()
-        entries.append(
-            {
-                "path": path.relative_to(PLUGIN_ROOT).as_posix(),
-                "byte_size": len(data),
-                "sha256": "sha256:" + hashlib.sha256(data).hexdigest(),
-            }
-        )
-    return entries
 
 
 def compose_g04_marketplace_lifecycle(

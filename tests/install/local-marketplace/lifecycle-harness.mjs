@@ -10,12 +10,12 @@ import {
   assertIsolatedCodexCliEnvironment,
   buildIsolatedCodexCliEnvironment,
 } from "../codex-cli-isolation.mjs";
+import { pluginSource, stagePluginSource } from "../source-payload.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../..",
 );
-const sourcePluginRoot = path.join(repositoryRoot, "plugins", "epistemic-foundry");
 const pluginName = "epistemic-foundry";
 const marketplaceName = "g04-local-marketplace";
 const selector = `${pluginName}@${marketplaceName}`;
@@ -260,7 +260,7 @@ function assertNoRepositoryPath(value, label) {
 }
 
 export function runLocalMarketplaceLifecycle() {
-  assert.equal(fs.existsSync(sourcePluginRoot), true, "source plugin package is missing");
+  const source = pluginSource(repositoryRoot);
   const codexExecutable = resolveCodexExecutable();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "efoundry G04 한글 "));
   const codexHome = path.join(tempRoot, "isolated CODEX_HOME", "상태");
@@ -283,7 +283,6 @@ export function runLocalMarketplaceLifecycle() {
   fs.mkdirSync(emptyCwd, { recursive: true });
   fs.mkdirSync(pluginData, { recursive: true });
   fs.writeFileSync(pluginDataSentinel, pluginDataSentinelBytes);
-  fs.cpSync(sourcePluginRoot, marketplacePluginRoot, { recursive: true, errorOnExist: true });
   fs.mkdirSync(path.join(marketplaceRoot, ".agents", "plugins"), { recursive: true });
   fs.writeFileSync(
     path.join(marketplaceRoot, ".agents", "plugins", "marketplace.json"),
@@ -359,6 +358,7 @@ export function runLocalMarketplaceLifecycle() {
   };
 
   try {
+    stagePluginSource(source, marketplacePluginRoot);
     const versionResult = run(["--version"]);
     const codexVersion = versionResult.stdout.trim();
     const sourceInventory = inventory(marketplacePluginRoot);

@@ -13,6 +13,7 @@ import {
   assertIsolatedCodexCliEnvironment,
   buildIsolatedCodexCliEnvironment,
 } from "../codex-cli-isolation.mjs";
+import { checkoutCommit, pluginSource, stagePluginSource } from "../source-payload.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -20,7 +21,6 @@ const repositoryRoot = path.resolve(
 );
 const pluginName = "epistemic-foundry";
 const repositoryPluginPrefix = `plugins/${pluginName}`;
-const repositoryPluginRoot = path.join(repositoryRoot, ...repositoryPluginPrefix.split("/"));
 const marketplaceName = "installed-dist-local-marketplace";
 const selector = `${pluginName}@${marketplaceName}`;
 const processTimeoutMs = 60_000;
@@ -463,16 +463,6 @@ function spawnInstalledPayload(executable, args, options) {
   return Object.assign(result, { permissionRecord });
 }
 
-function gitText(gitExecutable, args, label) {
-  return spawnBounded(gitExecutable, ["-C", repositoryRoot, ...args], {
-    cwd: repositoryRoot,
-    env: process.env,
-    label,
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: 30_000,
-  }).stdout;
-}
-
 function expectedPayloadTopLevel() {
   const source = fs.readFileSync(
     path.join(repositoryRoot, "manifests", "compatibility_matrix.yaml"),
@@ -492,10 +482,9 @@ function expectedPayloadTopLevel() {
   return entries.sort();
 }
 
-function materializeCurrentPlugin(sourceRoot, destination) {
+function assertExpectedSourcePaths(paths) {
   const expectedTopLevel = expectedPayloadTopLevel();
-  const entries = inventory(sourceRoot);
-  const observedTopLevel = [...new Set(entries.map(({ path: relativePath }) =>
+  const observedTopLevel = [...new Set(paths.map((relativePath) =>
     relativePath.split("/")[0]
   ))].sort();
   assert.deepEqual(
@@ -503,7 +492,7 @@ function materializeCurrentPlugin(sourceRoot, destination) {
     expectedTopLevel,
     "current plugin source does not match compatibility payload.expected_top_level",
   );
-  const entryPaths = new Set(entries.map(({ path: relativePath }) => relativePath));
+  const entryPaths = new Set(paths);
   for (const required of requiredPayloadPaths) {
     assert.equal(
       entryPaths.has(required),
@@ -512,28 +501,6 @@ function materializeCurrentPlugin(sourceRoot, destination) {
     );
   }
 
-  let totalBytes = 0;
-  const copied = [];
-  for (const entry of entries) {
-    const relativePath = entry.path;
-    const sourcePath = path.join(sourceRoot, ...relativePath.split("/"));
-    const bytes = fs.readFileSync(sourcePath);
-    totalBytes += bytes.length;
-    assert.equal(totalBytes <= 512 * 1024 * 1024, true, "current plugin payload exceeds 512 MiB");
-    const destinationPath = path.join(destination, ...relativePath.split("/"));
-    assert.equal(
-      isWithin(path.resolve(destination), path.resolve(destinationPath)),
-      true,
-      `materialized path escaped marketplace plugin root: ${relativePath}`,
-    );
-    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-    fs.writeFileSync(destinationPath, bytes);
-    if (process.platform !== "win32") {
-      fs.chmodSync(destinationPath, fs.statSync(sourcePath).mode & 0o777);
-    }
-    copied.push({ path: relativePath, byte_size: bytes.length, sha256: sha256(bytes) });
-  }
-  return copied;
 }
 
 function inventory(root) {
@@ -1131,9 +1098,9 @@ function configText(configPath) {
 
 export function runInstalledDistExecutionAutomation() {
   const codexExecutable = locateExecutable("codex", "EFOUNDRY_CODEX_EXECUTABLE");
-  const gitExecutable = locateExecutable("git", "EFOUNDRY_GIT_EXECUTABLE");
-  const headCommit = gitText(gitExecutable, ["rev-parse", "HEAD"], "git rev-parse HEAD").trim();
-  assert.match(headCommit, /^[0-9a-f]{40,64}$/u, "HEAD did not resolve to a commit hash");
+  const source = pluginSource(repositoryRoot);
+  assertExpectedSourcePaths(source.paths);
+  const headCommit = source.isCheckout ? checkoutCommit(repositoryRoot) : null;
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "efoundry installed dist "));
   const codexHome = path.join(tempRoot, "isolated CODEX_HOME");
@@ -1160,10 +1127,8 @@ export function runInstalledDistExecutionAutomation() {
     fs.mkdirSync(pluginData, { recursive: true });
     fs.writeFileSync(sentinelPath, sentinelBytes);
 
-    const sourceInventory = materializeCurrentPlugin(
-      repositoryPluginRoot,
-      marketplacePluginRoot,
-    );
+    stagePluginSource(source, marketplacePluginRoot);
+    const sourceInventory = inventory(marketplacePluginRoot);
     const sourceManifest = parseJson(
       fs.readFileSync(path.join(marketplacePluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
       "current plugin manifest",
@@ -1435,7 +1400,7 @@ export function runInstalledDistExecutionAutomation() {
       schema_version: "installed-dist-execution-automation/v2",
       gate: "installed_dist_execution_automation",
       head_commit: headCommit,
-      source_mode: "CURRENT_WORKTREE",
+      source_mode: source.isCheckout ? "CURRENT_WORKTREE" : "SOURCE_ARCHIVE",
       harness_sha256: harnessSha256,
       source_payload_files: sourceInventory.length,
       installed_payload_sha256: inventoryDigest(installedInventory),
