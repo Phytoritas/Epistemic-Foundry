@@ -90,6 +90,31 @@ const sourceClassFor = (relativePath) =>
 const kindFor = (sourceClass) => (sourceClass === "TEST" ? "TEST" : "SOURCE_FILE");
 
 /**
+ * Stable inventory error code for a filesystem read failure.
+ *
+ * The inventory vocabulary is an uppercase code, not a raw errno, and an
+ * unrecognized cause must stay distinguishable from a recognized one rather
+ * than being folded into a single catch-all.
+ */
+const READ_ERROR_CODES = Object.freeze({
+  EACCES: "ACCESS_DENIED",
+  EPERM: "ACCESS_DENIED",
+  ENOENT: "PATH_DISAPPEARED",
+  EBUSY: "PATH_LOCKED",
+  EISDIR: "NOT_A_FILE",
+  EMFILE: "FILE_HANDLE_EXHAUSTED",
+  ENFILE: "FILE_HANDLE_EXHAUSTED",
+  EIO: "READ_IO_FAILED",
+  ELOOP: "SYMLINK_LOOP",
+});
+
+const readErrorCode = (cause) => {
+  const code = cause?.code;
+  if (typeof code !== "string") return "READ_FAILED";
+  return READ_ERROR_CODES[code] ?? "READ_FAILED";
+};
+
+/**
  * Enumerate admissible files under an authorized root.
  *
  * Symlinks are resolved and rejected when they escape the root: a map that
@@ -193,10 +218,18 @@ export const scanRepositoryWorkspace = async ({ workspaceRoot, workspaceId, owne
     let bytes;
     try {
       bytes = await readFile(file.absolute);
-    } catch {
+    } catch (cause) {
       // A file that vanished or cannot be read is recorded, not skipped
       // silently: absence of evidence must stay visible in the inventory.
-      unreadablePaths.push(file.relative);
+      //
+      // The inventory contract is a {path, error_code} record, so the cause is
+      // carried through as a stable code. Pushing a bare string here made
+      // `buildWorkspaceInventory` reject the whole scan, which turned one
+      // unreadable file into a total map failure.
+      unreadablePaths.push({
+        path: file.relative,
+        error_code: readErrorCode(cause),
+      });
       continue;
     }
     contents.set(file.relative, bytes.toString("utf8"));
@@ -237,11 +270,26 @@ export const scanRepositoryWorkspace = async ({ workspaceRoot, workspaceId, owne
     }
   }
 
-  // root_hash seals the exact bytes this scan observed, so a later rescan can
-  // prove whether the workspace shifted underneath the map.
-  const manifest = entities
-    .map((entity) => `${entity.path}\u0000${entity.content_hash}`)
-    .join("\n");
+  // root_hash seals what this scan observed, so a later rescan can prove
+  // whether the workspace shifted underneath the map.
+  //
+  // "Observed" includes the paths that could not be read. Sealing only the
+  // readable entities left a real blind spot: a file that appears AND becomes
+  // unreadable between two scans never enters the readable manifest, so both
+  // scans hash identically while the second workspace contains a region the
+  // map does not cover. The recheck passed and the snapshot published
+  // unreadable_path_count = 0 over a workspace that had one.
+  //
+  // A known-unknown is an observation, so it is sealed like any other. The
+  // error code is included because a path that flips from PATH_LOCKED to
+  // ENOENT is also a change in what the map failed to see.
+  const readableManifest = entities.map(
+    (entity) => `R\u0000${entity.path}\u0000${entity.content_hash}`,
+  );
+  const unreadableManifest = unreadablePaths
+    .map((entry) => `U\u0000${entry.path}\u0000${entry.error_code}`)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const manifest = [...readableManifest, ...unreadableManifest].join("\n");
 
   return {
     root,
@@ -249,7 +297,9 @@ export const scanRepositoryWorkspace = async ({ workspaceRoot, workspaceId, owne
       workspace_id: workspaceId,
       root_hash: sha256(Buffer.from(manifest, "utf8")),
       entities,
-      unreadable_paths: unreadablePaths.sort(),
+      unreadable_paths: unreadablePaths.sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+      ),
     },
     references,
     scannedFileCount: entities.length,

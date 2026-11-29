@@ -1,13 +1,10 @@
-"""T02 mutating tool catalog and the receipt-bound mutation service.
+"""T02 mutating tool catalog and result-contract validation.
 
 The canonical wire literals live in ``contracts/mcp/t02/tool-catalog.yaml``
 (HD-EF4-T02-SCOPE-20260801-001); the sealed T01 catalog is untouched.  This
-module loads and verifies that catalog and executes the frozen authorization
-order with approval verification inside CAPABILITY_AUTHORIZATION, before lease
-issuance.  No mutation is representable without a persisted ActionIntent, a
-valid exact-scope CapabilityLease, and a resolving EffectReceipt; an
-unresolved effect surfaces as UNKNOWN with reconciliation required, never as
-success and never as a claim that nothing happened.
+module loads and verifies the T02 catalog, its existing mutation-result
+payload, and the shared T01 envelopes.  Mutation lifecycle authority belongs
+behind the compound runtime port; this module does not reproduce it.
 """
 
 from __future__ import annotations
@@ -37,7 +34,7 @@ from ..mcp_common.contracts import (
 CATALOG_RELATIVE_PATH: Final = "contracts/mcp/t02/tool-catalog.yaml"
 CATALOG_SET_RELATIVE_PATH: Final = "contracts/mcp/catalog-set.yaml"
 MUTATING_SIDE_EFFECT_CLASS: Final = "MUTATING_EFFECT"
-EXPECTED_MUTATING_TOOL_COUNT: Final = 9
+EXPECTED_MUTATING_TOOL_COUNT: Final = 11
 
 #: Closed mutation subcodes carried in the sealed error envelope's details.
 MUTATION_ERROR_CODES: Final = (
@@ -65,6 +62,9 @@ MUTATION_ERROR_MAPPING: Final = {
 }
 APPROVAL_CLASSES: Final = ("POLICY_CONDITIONAL", "CONSENT_REQUIRED", "HUMAN_REQUIRED")
 RISK_CLASSES: Final = ("low", "medium", "high", "critical")
+_TARGET_REF_MISMATCH_MESSAGE: Final = (
+    "target_ref must match the canonical business target"
+)
 
 _TOOL_FIELDS: Final = frozenset(
     {
@@ -165,6 +165,23 @@ class MutatingToolCatalog:
             dict(envelope_error_schema)
         )
         self._tools = self._verify(document, input_schemas)
+        # Every Forge route binds target_ref to one argument. Selecting the
+        # bindings by catalog position made the mapping depend on declaration
+        # order, so reordering the catalog would silently rebind a tool to the
+        # wrong field or drop it. The identities are named explicitly instead,
+        # and each one must exist in the verified catalog.
+        target_ref_argument_fields = {
+            "foundry.work.classify": "request_id",
+            "foundry.session.open": "session_id",
+            "foundry.session.transition": "session_id",
+        }
+        missing = sorted(set(target_ref_argument_fields) - set(self._tools))
+        if missing:
+            raise ValueError(
+                "the T02 catalog is missing target_ref-bound tools: "
+                + ", ".join(missing)
+            )
+        self._target_ref_argument_fields = target_ref_argument_fields
         self._input_schemas = {
             name: dict(input_schemas[spec.input_schema_path])
             for name, spec in self._tools.items()
@@ -288,7 +305,14 @@ class MutatingToolCatalog:
                 f"arguments do not satisfy the canonical input schema for {name}",
                 {"schema_errors": errors},
             )
-        return {str(key): value for key, value in arguments.items()}
+        validated = {str(key): value for key, value in arguments.items()}
+        target_field = self._target_ref_argument_fields.get(name)
+        if (
+            target_field is not None
+            and validated["target_ref"] != validated["arguments"][target_field]
+        ):
+            raise McpContractError("INVALID_INPUT", _TARGET_REF_MISMATCH_MESSAGE)
+        return validated
 
     def validate_result_payload(self, payload: Mapping[str, Any]) -> None:
         errors = sorted(
@@ -306,7 +330,7 @@ class MutatingToolCatalog:
             raise CatalogIntegrityError(f"mutation error details invalid: {errors}")
 
     def validate_result_envelope(self, envelope: Mapping[str, Any]) -> None:
-        """Shared-envelope check plus the required T02 mutation payload."""
+        """Validate a mutation payload or the sole pre-effect outage form."""
 
         errors = sorted(
             error.message
@@ -315,6 +339,19 @@ class MutatingToolCatalog:
         if errors:
             raise CatalogIntegrityError(f"result envelope invalid: {errors}")
         data = envelope.get("data")
+        if data is None:
+            reason = envelope.get("degradation_reason")
+            if (
+                envelope.get("read_model_state") != "UNAVAILABLE"
+                or not isinstance(reason, str)
+                or not reason.strip()
+                or envelope.get("receipts") != []
+            ):
+                raise CatalogIntegrityError(
+                    "a data-less mutating result must be UNAVAILABLE with a "
+                    "nonempty degradation reason and no receipts"
+                )
+            return
         if not isinstance(data, Mapping):
             raise CatalogIntegrityError(
                 "a mutating result must carry a mutation payload"

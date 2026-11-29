@@ -54,6 +54,16 @@
       "type": "string",
       "minLength": 1
     },
+    "external_backend_state_artifact_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ImportedRunRecord artifact that snapshots a non-authoritative external backend cache at this generation boundary."
+    },
+    "external_backend_state_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Exact D03 content hash of external_backend_state_artifact_id."
+    },
     "checkpoint_hash": {
       "type": "string",
       "minLength": 1,
@@ -78,5 +88,13 @@
     "checkpoint_hash",
     "created_at"
   ],
+  "dependentRequired": {
+    "external_backend_state_artifact_id": [
+      "external_backend_state_hash"
+    ],
+    "external_backend_state_hash": [
+      "external_backend_state_artifact_id"
+    ]
+  },
   "description": "population·archive·bandit·budget·evaluator 해시를 원자적 재개 지점으로 고정한다."
 }

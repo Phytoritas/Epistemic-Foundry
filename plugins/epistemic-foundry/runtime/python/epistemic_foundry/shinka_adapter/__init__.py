@@ -1,6 +1,6 @@
 """Optional, pinned, fail-closed ShinkaEvolve backend adapter.
 
-MASTER_EXECUTION_PROMPT section 9: use ShinkaEvolve only through the adapter
+Use ShinkaEvolve only through the adapter
 contract. Pin an exact revision/digest, record Apache-2.0 obligations, map every
 backend event to Foundry artifacts, and qualify semantic equivalence. Backend
 scores, novelty, archive, islands, lineage, and bandit state are search signals,

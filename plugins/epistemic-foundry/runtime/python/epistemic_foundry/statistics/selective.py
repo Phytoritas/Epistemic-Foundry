@@ -73,7 +73,7 @@ def build_selective_inference_report(
     caller supply them would let the party that selected the candidate also grade
     the bias its selection introduced.
     """
-    if abs(bias_corrected_estimate) > abs(naive_estimate) + 1e-12:
+    if abs(bias_corrected_estimate) > abs(naive_estimate):
         raise SelectiveInferenceRefused(
             f"bias-corrected estimate {bias_corrected_estimate} exceeds the naive estimate "
             f"{naive_estimate} in magnitude; a correction that moves the estimate away from the "

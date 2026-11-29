@@ -1,6 +1,6 @@
 """Legal FORGE phase transitions.
 
-Lifecycle (MASTER_EXECUTION_PROMPT section 4):
+Lifecycle phases:
 
     Interview(optional) -> Frame -> Observe -> Reason -> Gate -> Export/Evolve
 

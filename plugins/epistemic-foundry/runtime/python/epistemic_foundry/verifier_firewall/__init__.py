@@ -1,6 +1,6 @@
 """Verifier Firewall: immutable evaluators and least-privilege holdouts.
 
-Constitutional rules enforced here (MASTER_EXECUTION_PROMPT section 7):
+Rules enforced by the verifier:
 
 * The current `EvaluatorBundle` is immutable for the duration of a run.
 * Hidden and OOD artifacts are least privilege; candidate-generating roles hold
@@ -17,6 +17,7 @@ from .firewall import (
     VerifierFirewall,
     build_evaluator_bundle,
     build_holdout_manifest,
+    holdout_read_policy_hash,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "VerifierFirewall",
     "build_evaluator_bundle",
     "build_holdout_manifest",
+    "holdout_read_policy_hash",
 ]

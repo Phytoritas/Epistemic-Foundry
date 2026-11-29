@@ -11,17 +11,39 @@ distinguishable by a caller from both success and a crash.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
+import math
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, NoReturn, Sequence
 
 from .. import __version__
-from ..contracts import ContractViolation, default_registry
+from ..adapters.v4_t05 import (
+    MAX_RUNTIME_ARTIFACT_BYTES,
+    AdapterGateError,
+    LocalPortConfigurationError,
+    create_installed_local_run_ports,
+    drive_native_evolution,
+    execute_qualified_run,
+    load_evaluator_bundle,
+    load_qualified_run_spec,
+    prepare_research_snapshot,
+)
+from ..contracts import ContractViolation, default_registry, validate_artifact
 from ..contracts.validation import artifact_errors
+from ..domain.evolution_hashing import (
+    canonical_json as evolution_canonical_json,
+)
+from ..domain.hashing import canonical_json, sha256_hex
 from ..domain.status import CapabilityStatus, ExitStatus
+from ..evaluation.v4_q05 import HoldoutResolutionRefused, load_holdout_manifest
+from ..evolution_chamber.run_spec import build_evolution_run_spec
 from ..noetic_ledger import NoeticLedger
 from ..noetic_ledger.ledger import LedgerIntegrityError
+from ..plugin_shell import AlphaInvocationError, alpha_check
 from ..retrieval import lanes as retrieval_lanes
 from ..retrieval import lexical_index
 
@@ -37,6 +59,40 @@ EXIT_CODES: dict[ExitStatus, int] = {
     ExitStatus.INVALIDATED: 70,
     ExitStatus.REPLICATION_FAILED: 80,
 }
+
+_INTERNAL_JSON_MAX_BYTES = 8 * 1024 * 1024
+_INTERNAL_VALIDATION_BATCH_MAX_ITEMS = 256
+_INTERNAL_RUN_MATERIALS_INPUT_MAX_BYTES = 40 * 1024 * 1024
+_INTERNAL_QUALIFIED_RUN_INPUT_MAX_BYTES = 40 * 1024 * 1024
+_INTERNAL_RESEARCH_SNAPSHOT_INPUT_MAX_BYTES = 40 * 1024 * 1024
+_JS_SAFE_INTEGER_MIN = -9_007_199_254_740_991
+_JS_SAFE_INTEGER_MAX = 9_007_199_254_740_991
+_INTERNAL_VALIDATION_MESSAGES: dict[str, str] = {
+    "INPUT_TOO_LARGE": "input exceeds the 8 MiB limit",
+    "QUALIFIED_RUN_INPUT_TOO_LARGE": (
+        "qualified evolution-run input exceeds the 40 MiB limit"
+    ),
+    "INVALID_UTF8": "input is not valid UTF-8",
+    "INVALID_JSON": "input is not valid finite JSON",
+    "ROOT_NOT_OBJECT": "input JSON root must be an object",
+    "SCHEMA_NOT_FOUND": "the requested schema is unavailable",
+    "SCHEMA_VALIDATION_FAILED": "input object does not satisfy the requested schema",
+    "RUN_SPEC_QUALIFICATION_FAILED": (
+        "evolution run materials could not be qualified as one closed set"
+    ),
+    "VALIDATION_INTERNAL_ERROR": "validation could not be completed",
+}
+
+
+def _research_snapshot_transport_bytes(snapshot: Mapping[str, Any]) -> bytes:
+    """Preserve nested domain-canonical self-hashes in exact D03 bytes.
+
+    Evolution state uses safe JCS, but a paper-curation snapshot may embed a
+    legacy ``BudgetEnvelope`` whose self-hash distinguishes ``0.0`` from ``0``.
+    The Node qualification worker stores and returns this byte string without
+    reserializing it, so the domain serializer is the correct outer transport.
+    """
+    return canonical_json(snapshot)
 
 #: What this runtime actually implements. Kept explicit so `efoundry status`
 #: cannot imply a working plugin the bundle does not ship.
@@ -96,38 +152,8 @@ IMPLEMENTED_COMPONENTS = (
     "release",
 )
 
-#: Capabilities the bundle specifies that this runtime does not implement.
-#: Non-empty is the honest state: a component belongs here when its verification
-#: half exists and its execution half does not, so listing it as implemented
-#: would be a release-label claim the evidence does not support (EF4-I33 —
-#: release labels are evidence-derived). Corrected 2026-08-02 after an audit
-#: found all three below were reported as implemented by `efoundry status`:
-#:   providers      — provider-neutrality assertions and untrusted-content
-#:                    wrapping exist; there is no transport anywhere in the
-#:                    repository, so no provider can be invoked or substituted
-#:                    and neutrality is declared rather than demonstrated.
-#:   shinka_adapter — the manifest, isolation and reconciliation contracts exist
-#:                    and are tested; no backend is reachable and B05 records the
-#:                    backend pin as BLOCKED with no digest to pin.
-#: `retrieval` was listed here on 2026-08-02 and moved back to implemented the
-#: same day once a SQLite FTS5 index, query execution and schema-valid lane
-#: receipts shipped with tests. What it implements is bounded and stated in
-#: `retrieval/lanes.py`: three of the eleven canonical lanes execute (LEXICAL,
-#: CITATION_GRAPH, RELATION_GRAPH); the other eight emit explicit UNSEARCHED
-#: sentinels with reasons rather than empty results, so lane coverage is never
-#: overstated.
-#: Advancing any of these requires execution evidence, not another unit test.
-#: `PLUGIN_ALPHA` and above additionally require install-matrix, sandbox, UI and
-#: deployment evidence that no unit test can supply
-#: (`manifests/acceptance_matrix.yaml`).
-#:
-#: Corrected after review: the emitted note used to say these components remain
-#: `SPECIFIED` or `REFERENCE_BLUEPRINT`, which was false of both. The taxonomy
-#: defines `SPECIFIED` as production code not being implied and
-#: `REFERENCE_BLUEPRINT` as a static layout, and each of these ships executable,
-#: tested code. The accurate term for a capability that is partially available
-#: with its limits surfaced is `DEGRADED`, so that is what the status reports.
-#: The list name is kept because callers key on the `specified_only` field.
+# This field describes core component qualification. Installed model drivers
+# and an external Shinka backend have their own configuration and checks.
 SPECIFIED_ONLY_COMPONENTS: tuple[str, ...] = (
     "providers",
     "shinka_adapter",
@@ -159,13 +185,10 @@ def cmd_status(args: argparse.Namespace) -> ExitStatus:
         "specified_only": list(SPECIFIED_ONLY_COMPONENTS),
         "specified_only_status": str(CapabilityStatus.DEGRADED),
         "note": (
-            "Components under 'implemented' ship an executable surface that unit "
-            "gates exercise. Components under 'specified_only' are "
-            f"{CapabilityStatus.DEGRADED}: they also ship executable, tested code, "
-            "but the capability that defines them is unreachable — no provider "
-            "transport exists and no evolution backend is bound — so their gates "
-            "prove the guard rails, not the capability. Neither list is a "
-            "working-plugin or production-readiness claim."
+            "This report describes the Python core. The literature plugin can call "
+            "configured model CLIs. Shinka execution requires a separately "
+            "qualified backend. See release_level for the current production "
+            "qualification status."
         ),
     }
     _emit(payload, as_json=args.json)
@@ -262,6 +285,11 @@ def cmd_retrieve_build(args: argparse.Namespace) -> ExitStatus:
             Path(args.corpus_root),
             Path(args.db_path),
             rebuild=args.rebuild,
+            public_corpus_policy=(
+                Path(args.public_corpus_policy)
+                if args.public_corpus_policy is not None
+                else None
+            ),
         )
     except lexical_index.LexicalIndexError as exc:
         _emit({"outcome": str(ExitStatus.FAIL), "error": str(exc)}, as_json=args.json)
@@ -336,6 +364,22 @@ def cmd_retrieve_query(args: argparse.Namespace) -> ExitStatus:
             as_json=args.json,
         )
         return ExitStatus.BLOCKED
+
+    if args.metadata_only:
+        if args.lane is not None or args.expression is not None:
+            _emit(
+                {
+                    "outcome": str(ExitStatus.FAIL),
+                    "error": "--metadata-only cannot be combined with --lane or --expression",
+                },
+                as_json=args.json,
+            )
+            return ExitStatus.FAIL
+        _emit(
+            {"outcome": str(ExitStatus.PASS), "metadata_only": True, **stats},
+            as_json=args.json,
+        )
+        return ExitStatus.PASS
 
     if args.lane is None:
         if not args.expression:
@@ -442,6 +486,839 @@ def cmd_retrieve_query(args: argparse.Namespace) -> ExitStatus:
     return ExitStatus.PASS
 
 
+def _reject_nonfinite_json_constant(value: str) -> NoReturn:
+    raise AlphaInvocationError(
+        f"alpha-check invocation contains non-finite JSON constant {value!r}"
+    )
+
+
+def _parse_finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise AlphaInvocationError(
+            f"alpha-check invocation contains non-finite JSON number {value!r}"
+        )
+    return parsed
+
+
+def _parse_js_safe_json_float(value: str) -> float:
+    parsed = _parse_finite_json_float(value)
+    try:
+        exact = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError("JSON number has an invalid decimal representation") from error
+
+    if exact == exact.to_integral_value():
+        if not _JS_SAFE_INTEGER_MIN <= exact <= _JS_SAFE_INTEGER_MAX:
+            raise ValueError(
+                "JSON number is outside the JavaScript safe integer range"
+            )
+    elif parsed.is_integer():
+        raise ValueError("fractional JSON number rounds to an integer")
+    return parsed
+
+
+def _reject_duplicate_json_members(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in parsed:
+            raise ValueError("duplicate JSON object member")
+        parsed[key] = value
+    return parsed
+
+
+def _parse_js_safe_json_int(value: str) -> int:
+    parsed = int(value, 10)
+    if not _JS_SAFE_INTEGER_MIN <= parsed <= _JS_SAFE_INTEGER_MAX:
+        raise ValueError("JSON integer is outside the JavaScript safe range")
+    return parsed
+
+
+def _write_internal_json(payload: dict[str, Any]) -> None:
+    sys.stdout.buffer.write(canonical_json(payload))
+    sys.stdout.buffer.flush()
+
+
+def _internal_validation_failure(
+    error_code: str, outcome: ExitStatus
+) -> ExitStatus:
+    _write_internal_json(
+        {
+            "error_code": error_code,
+            "message": _INTERNAL_VALIDATION_MESSAGES[error_code],
+            "ok": False,
+        }
+    )
+    return outcome
+
+
+class _InternalJsonInputError(ValueError):
+    """A fixed-code refusal from the private bounded JSON reader."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(_INTERNAL_VALIDATION_MESSAGES[code])
+        self.code = code
+
+
+def _decode_internal_json_object(raw: bytes) -> dict[str, Any]:
+    """Decode one duplicate-free finite object with JavaScript-safe numbers."""
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _InternalJsonInputError("INVALID_UTF8") from None
+
+    try:
+        payload = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_members,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_js_safe_json_float,
+            parse_int=_parse_js_safe_json_int,
+        )
+    except (AlphaInvocationError, ValueError, RecursionError):
+        raise _InternalJsonInputError("INVALID_JSON") from None
+    if not isinstance(payload, dict):
+        raise _InternalJsonInputError("ROOT_NOT_OBJECT")
+    return payload
+
+
+def _read_internal_json_object(
+    *,
+    allow_arbitrary_integers: bool = False,
+    max_bytes: int = _INTERNAL_JSON_MAX_BYTES,
+    too_large_code: str = "INPUT_TOO_LARGE",
+) -> dict[str, Any]:
+    """Read one finite object, retaining Python integers when C03 is authoritative."""
+    try:
+        raw = sys.stdin.buffer.read(max_bytes)
+        overflow = sys.stdin.buffer.read(1)
+    except OSError:
+        raise _InternalJsonInputError("VALIDATION_INTERNAL_ERROR") from None
+    if overflow:
+        raise _InternalJsonInputError(too_large_code)
+
+    if allow_arbitrary_integers:
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise _InternalJsonInputError("INVALID_UTF8") from None
+        try:
+            payload = json.loads(
+                text,
+                object_pairs_hook=_reject_duplicate_json_members,
+                parse_constant=_reject_nonfinite_json_constant,
+                parse_float=_parse_js_safe_json_float,
+                parse_int=int,
+            )
+        except (AlphaInvocationError, ValueError, RecursionError):
+            raise _InternalJsonInputError("INVALID_JSON") from None
+        if not isinstance(payload, dict):
+            raise _InternalJsonInputError("ROOT_NOT_OBJECT")
+        return payload
+    return _decode_internal_json_object(raw)
+
+
+def cmd_validate_json_stdin(args: argparse.Namespace) -> ExitStatus:
+    """Validate one bounded in-memory object for the bundled Node bridge."""
+    try:
+        payload = _read_internal_json_object()
+    except _InternalJsonInputError as error:
+        return _internal_validation_failure(error.code, ExitStatus.FAIL)
+
+    try:
+        errors = artifact_errors(args.schema, payload)
+    except LookupError:
+        return _internal_validation_failure("SCHEMA_NOT_FOUND", ExitStatus.SPEC_GAP)
+    except Exception:  # noqa: BLE001 - private bridge must never expose a traceback
+        return _internal_validation_failure(
+            "VALIDATION_INTERNAL_ERROR", ExitStatus.FAIL
+        )
+    if errors:
+        return _internal_validation_failure(
+            "SCHEMA_VALIDATION_FAILED", ExitStatus.FAIL
+        )
+
+    try:
+        _write_internal_json(payload)
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        return _internal_validation_failure("INVALID_JSON", ExitStatus.FAIL)
+    return ExitStatus.PASS
+
+
+def cmd_validate_json_batch_stdin(_args: argparse.Namespace) -> ExitStatus:
+    """Validate a bounded set of exact JSON byte strings in one interpreter."""
+    try:
+        transport = _read_internal_json_object()
+        if set(transport) != {"items"} or type(transport["items"]) is not list:
+            raise _InternalJsonInputError("INVALID_JSON")
+        items = transport["items"]
+        if not 1 <= len(items) <= _INTERNAL_VALIDATION_BATCH_MAX_ITEMS:
+            raise _InternalJsonInputError("INVALID_JSON")
+        for item in items:
+            if type(item) is not dict or set(item) != {"payload_base64", "schema"}:
+                raise _InternalJsonInputError("INVALID_JSON")
+            schema = item["schema"]
+            if (
+                type(schema) is not str
+                or not schema
+                or len(schema) > 255
+                or "\0" in schema
+            ):
+                raise _InternalJsonInputError("INVALID_JSON")
+            try:
+                raw = _bounded_canonical_base64(
+                    item["payload_base64"], "payload_base64"
+                )
+            except ValueError:
+                raise _InternalJsonInputError("INVALID_JSON") from None
+            payload = _decode_internal_json_object(raw)
+            try:
+                errors = artifact_errors(schema, payload)
+            except LookupError:
+                return _internal_validation_failure(
+                    "SCHEMA_NOT_FOUND", ExitStatus.SPEC_GAP
+                )
+            except Exception:  # noqa: BLE001 - never expose validator internals
+                return _internal_validation_failure(
+                    "VALIDATION_INTERNAL_ERROR", ExitStatus.FAIL
+                )
+            if errors:
+                return _internal_validation_failure(
+                    "SCHEMA_VALIDATION_FAILED", ExitStatus.FAIL
+                )
+    except _InternalJsonInputError as error:
+        return _internal_validation_failure(error.code, ExitStatus.FAIL)
+
+    try:
+        _write_internal_json({"validated_count": len(items)})
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        return _internal_validation_failure("INVALID_JSON", ExitStatus.FAIL)
+    return ExitStatus.PASS
+
+
+_EVOLUTION_RUN_MATERIAL_TRANSPORT_FIELDS = frozenset(
+    {
+        "evaluator_bundle_base64",
+        "holdout_manifest_base64",
+        "run_spec_base64",
+    }
+)
+
+
+def _parse_c03_run_spec(raw_bytes: bytes) -> dict[str, Any]:
+    """Parse exact RunSpec bytes without narrowing schema-valid integers."""
+    try:
+        payload = json.loads(
+            raw_bytes.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_json_members,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_js_safe_json_float,
+            parse_int=int,
+        )
+    except (AlphaInvocationError, UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError("EvolutionRunSpec is not finite duplicate-free UTF-8 JSON") from None
+    if type(payload) is not dict:
+        raise ValueError("EvolutionRunSpec must be a JSON object")
+    return payload
+
+
+def _qualify_evolution_run_spec_stdin() -> ExitStatus:
+    """Qualify the three setup materials while C03's decimal limit is active."""
+    try:
+        transport = _read_internal_json_object(
+            max_bytes=_INTERNAL_RUN_MATERIALS_INPUT_MAX_BYTES,
+            too_large_code="QUALIFIED_RUN_INPUT_TOO_LARGE",
+        )
+    except _InternalJsonInputError as error:
+        return _internal_validation_failure(error.code, ExitStatus.FAIL)
+
+    try:
+        if set(transport) != _EVOLUTION_RUN_MATERIAL_TRANSPORT_FIELDS:
+            raise ValueError("evolution run material transport has an invalid shape")
+        run_spec_bytes = _bounded_canonical_base64(
+            transport["run_spec_base64"], "run_spec_base64"
+        )
+        evaluator_bundle_bytes = _bounded_canonical_base64(
+            transport["evaluator_bundle_base64"], "evaluator_bundle_base64"
+        )
+        holdout_manifest_bytes = _bounded_canonical_base64(
+            transport["holdout_manifest_base64"], "holdout_manifest_base64"
+        )
+        payload = _parse_c03_run_spec(run_spec_bytes)
+        if artifact_errors("evolution-run-spec", payload):
+            return _internal_validation_failure(
+                "RUN_SPEC_QUALIFICATION_FAILED", ExitStatus.FAIL
+            )
+        rebuilt = build_evolution_run_spec(
+            base_run_spec_id=payload["base_run_spec_id"],
+            objective=payload["objective"],
+            population_types=payload["population_types"],
+            seed_genome_ids=payload["seed_genome_ids"],
+            evaluator_bundle_id=payload["evaluator_bundle_id"],
+            holdout_manifest_id=payload["holdout_manifest_id"],
+            operator_registry_version=payload["operator_registry_version"],
+            max_generations=payload["max_generations"],
+            max_candidates=payload["max_candidates"],
+            budget_envelope_id=payload["budget_envelope_id"],
+            selection_policy=payload["selection_policy"],
+            stop_policy=payload["stop_policy"],
+            random_seed=payload["random_seed"],
+            external_backend_enabled=payload["external_backend_enabled"],
+            resolved_refs=payload["resolved_refs"],
+            evolution_run_id=payload["evolution_run_id"],
+        )
+        if canonical_json(rebuilt) != canonical_json(payload):
+            return _internal_validation_failure(
+                "RUN_SPEC_QUALIFICATION_FAILED", ExitStatus.FAIL
+            )
+        evaluator_bundle = load_evaluator_bundle(
+            raw_bytes=evaluator_bundle_bytes,
+            expected_content_hash=rebuilt["resolved_refs"]["evaluator_bundle"][
+                "content_hash"
+            ],
+            expected_evaluator_id=rebuilt["evaluator_bundle_id"],
+        )
+        holdout_manifest = load_holdout_manifest(
+            raw_bytes=holdout_manifest_bytes,
+            expected_content_hash=rebuilt["resolved_refs"]["holdout_manifest"][
+                "content_hash"
+            ],
+            expected_holdout_id=rebuilt["holdout_manifest_id"],
+        )
+        if (
+            evaluator_bundle["holdout_manifest_id"]
+            != rebuilt["holdout_manifest_id"]
+            or holdout_manifest["evaluator_id"] != rebuilt["evaluator_bundle_id"]
+        ):
+            raise ValueError("evaluator and holdout identities are not closed")
+        canonical_run_spec = canonical_json(rebuilt)
+        _write_internal_json(
+            {
+                "canonical_run_spec_base64": base64.b64encode(
+                    canonical_run_spec
+                ).decode("ascii"),
+                "evaluator_bundle_id": rebuilt["evaluator_bundle_id"],
+                "evaluator_bundle_content_hash": rebuilt["resolved_refs"][
+                    "evaluator_bundle"
+                ]["content_hash"],
+                "evaluator_bundle_hash": evaluator_bundle["bundle_hash"],
+                "evolution_run_id": rebuilt["evolution_run_id"],
+                "holdout_manifest_id": rebuilt["holdout_manifest_id"],
+                "holdout_manifest_content_hash": rebuilt["resolved_refs"][
+                    "holdout_manifest"
+                ]["content_hash"],
+                "holdout_manifest_hash": holdout_manifest["manifest_hash"],
+                "spec_hash": rebuilt["spec_hash"],
+            }
+        )
+    except (
+        AdapterGateError,
+        ContractViolation,
+        HoldoutResolutionRefused,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return _internal_validation_failure(
+            "RUN_SPEC_QUALIFICATION_FAILED", ExitStatus.FAIL
+        )
+    except Exception:  # noqa: BLE001 - the private bridge exposes no traceback
+        return _internal_validation_failure(
+            "VALIDATION_INTERNAL_ERROR", ExitStatus.FAIL
+        )
+    return ExitStatus.PASS
+
+
+def cmd_qualify_evolution_run_spec_stdin(
+    _args: argparse.Namespace,
+) -> ExitStatus:
+    """Qualify one closed RunSpec/evaluator/holdout material set."""
+    previous_limit = sys.get_int_max_str_digits()
+    if previous_limit == 0 or previous_limit >= _INTERNAL_JSON_MAX_BYTES:
+        return _qualify_evolution_run_spec_stdin()
+
+    sys.set_int_max_str_digits(_INTERNAL_JSON_MAX_BYTES)
+    try:
+        return _qualify_evolution_run_spec_stdin()
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+_QUALIFIED_RUN_REQUEST_FIELDS = frozenset(
+    {
+        "authenticated_execution_context",
+        "evaluator_bundle_base64",
+        "generation_limit",
+        "holdout_manifest_base64",
+        "persisted_run_id",
+        "qualified_binding",
+        "resolved_materials",
+        "run_spec_base64",
+        "seed_artifacts",
+        "resume_state",
+    }
+)
+_RESOLVED_MATERIAL_TRANSPORT_FIELDS = frozenset(
+    {"bytes_base64", "content_hash", "reference_name"}
+)
+_SEED_ARTIFACT_TRANSPORT_FIELDS = frozenset(
+    {"artifact_id", "bytes_base64", "content_hash", "manifest"}
+)
+
+
+def _bounded_canonical_base64(value: object, label: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be non-empty canonical base64")
+    maximum_characters = 4 * ((MAX_RUNTIME_ARTIFACT_BYTES + 2) // 3)
+    if len(value) > maximum_characters:
+        raise ValueError(f"{label} exceeds the runtime artifact limit")
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(f"{label} must be canonical base64") from None
+    if (
+        not decoded
+        or len(decoded) > MAX_RUNTIME_ARTIFACT_BYTES
+        or base64.b64encode(decoded).decode("ascii") != value
+    ):
+        raise ValueError(f"{label} must be bounded canonical base64")
+    return decoded
+
+
+def _decode_resolved_materials(value: object) -> list[dict[str, Any]]:
+    if type(value) is not list:
+        raise ValueError("resolved_materials must be a plain list")
+    decoded: list[dict[str, Any]] = []
+    for index, candidate in enumerate(value):
+        if type(candidate) is not dict or set(candidate) != (
+            _RESOLVED_MATERIAL_TRANSPORT_FIELDS
+        ):
+            raise ValueError("resolved material transport has an invalid shape")
+        decoded.append(
+            {
+                "bytes": _bounded_canonical_base64(
+                    candidate["bytes_base64"],
+                    f"resolved_materials[{index}].bytes_base64",
+                ),
+                "content_hash": candidate["content_hash"],
+                "reference_name": candidate["reference_name"],
+            }
+        )
+    return decoded
+
+
+def _decode_seed_artifacts(value: object) -> list[dict[str, Any]]:
+    if type(value) is not list:
+        raise ValueError("seed_artifacts must be a plain list")
+    decoded: list[dict[str, Any]] = []
+    for index, candidate in enumerate(value):
+        if type(candidate) is not dict or set(candidate) != (
+            _SEED_ARTIFACT_TRANSPORT_FIELDS
+        ):
+            raise ValueError("seed artifact transport has an invalid shape")
+        manifest = candidate["manifest"]
+        if type(manifest) is not dict:
+            raise ValueError("seed artifact manifest must be a plain object")
+        decoded.append(
+            {
+                "artifact_id": candidate["artifact_id"],
+                "bytes": _bounded_canonical_base64(
+                    candidate["bytes_base64"],
+                    f"seed_artifacts[{index}].bytes_base64",
+                ),
+                "content_hash": candidate["content_hash"],
+                "manifest": manifest,
+            }
+        )
+    return decoded
+
+
+def _decode_named_files(value: object, label: str) -> dict[str, bytes]:
+    if type(value) is not list:
+        raise ValueError(f"{label} must be a list")
+    result: dict[str, bytes] = {}
+    for index, candidate in enumerate(value):
+        if type(candidate) is not dict or set(candidate) != {"path", "bytes_base64"}:
+            raise ValueError(f"{label}[{index}] has an invalid shape")
+        path = candidate["path"]
+        if type(path) is not str or not path or path in result:
+            raise ValueError(f"{label}[{index}].path is invalid")
+        result[path] = _bounded_canonical_base64(
+            candidate["bytes_base64"], f"{label}[{index}].bytes_base64"
+        )
+    return result
+
+
+def cmd_prepare_research_snapshot_stdin(_args: argparse.Namespace) -> ExitStatus:
+    """Project exact paper-curation inputs to one deterministic public snapshot."""
+    try:
+        payload = _read_internal_json_object(
+            allow_arbitrary_integers=True,
+            max_bytes=_INTERNAL_RESEARCH_SNAPSHOT_INPUT_MAX_BYTES,
+            too_large_code="QUALIFIED_RUN_INPUT_TOO_LARGE",
+        )
+        if set(payload) != {
+            "brief_base64",
+            "evidence_files",
+            "source_files",
+            "seed_genome_files",
+        }:
+            raise ValueError("research snapshot request has an invalid shape")
+        brief_bytes = _bounded_canonical_base64(
+            payload["brief_base64"], "brief_base64"
+        )
+        brief = json.loads(brief_bytes.decode("utf-8", errors="strict"))
+        if type(brief) is not dict:
+            raise ValueError("research brief root must be an object")
+        snapshot = prepare_research_snapshot(
+            brief=brief,
+            evidence_files=_decode_named_files(
+                payload["evidence_files"], "evidence_files"
+            ),
+            source_files=_decode_named_files(payload["source_files"], "source_files"),
+        )
+        snapshot_bytes = _research_snapshot_transport_bytes(snapshot)
+        supporting_artifacts: list[dict[str, Any]] = []
+        raw_supporting = snapshot.get("supporting_artifacts")
+        if type(raw_supporting) is not list or not raw_supporting:
+            raise ValueError("research snapshot has no supporting evidence artifacts")
+        for index, candidate in enumerate(raw_supporting):
+            if type(candidate) is not dict or set(candidate) != {
+                "artifact_id",
+                "artifact_type",
+                "schema_name",
+                "content_hash",
+                "document",
+            }:
+                raise ValueError(
+                    f"supporting_artifacts[{index}] has an invalid shape"
+                )
+            document = candidate["document"]
+            if type(document) is not dict:
+                raise ValueError(
+                    f"supporting_artifacts[{index}].document must be an object"
+                )
+            raw = evolution_canonical_json(document)
+            if (
+                type(candidate["artifact_id"]) is not str
+                or not candidate["artifact_id"]
+                or type(candidate["artifact_type"]) is not str
+                or not candidate["artifact_type"]
+                or candidate["schema_name"] is not None
+                and (
+                    type(candidate["schema_name"]) is not str
+                    or not candidate["schema_name"]
+                )
+                or candidate["content_hash"] != sha256_hex(raw)
+            ):
+                raise ValueError(
+                    f"supporting_artifacts[{index}] does not re-derive"
+                )
+            supporting_artifacts.append(
+                {
+                    "artifact_id": candidate["artifact_id"],
+                    "artifact_type": candidate["artifact_type"],
+                    "bytes_base64": base64.b64encode(raw).decode("ascii"),
+                    "content_hash": candidate["content_hash"],
+                    "schema_name": candidate["schema_name"],
+                }
+            )
+        seed_files = _decode_named_files(
+            payload["seed_genome_files"], "seed_genome_files"
+        )
+        if not seed_files:
+            raise ValueError("research brief must supply at least one seed genome")
+        seed_artifacts: list[dict[str, Any]] = []
+        schemas = (
+            ("hypothesis-genome", "genome_id"),
+            ("challenge-genome", "challenge_genome_id"),
+            ("experiment-genome", "experiment_genome_id"),
+        )
+        for path, raw in sorted(seed_files.items()):
+            document = json.loads(raw.decode("utf-8", errors="strict"))
+            matches: list[tuple[str, str]] = []
+            for schema_name, identity_field in schemas:
+                try:
+                    validate_artifact(schema_name, document)
+                except ContractViolation:
+                    continue
+                matches.append((schema_name, identity_field))
+            if len(matches) != 1:
+                raise ValueError(f"seed genome {path} does not match one canonical schema")
+            schema_name, identity_field = matches[0]
+            artifact_id = document.get(identity_field)
+            if type(artifact_id) is not str or not artifact_id:
+                raise ValueError(f"seed genome {path} has no canonical identity")
+            seed_artifacts.append(
+                {
+                    "artifact_id": artifact_id,
+                    "bytes_base64": base64.b64encode(raw).decode("ascii"),
+                    "content_hash": sha256_hex(raw),
+                    "schema_name": schema_name,
+                    "source_path": path,
+                }
+            )
+    except _InternalJsonInputError as error:
+        # The private reader raises one fixed code per reason, and they are not
+        # the same kind of fact. VALIDATION_INTERNAL_ERROR means stdin I/O
+        # failed, so no request was ever read and nothing is known about the
+        # research material. The remaining codes describe the bytes the caller
+        # supplied and stay a refusal of that material.
+        #
+        # Because this class subclasses ValueError, the content handler below
+        # used to catch every one of them and answer RESEARCH_SNAPSHOT_INVALID,
+        # which told the operator their paper-curation inputs were malformed
+        # even when the transport, not the input, had failed.
+        if error.code == "VALIDATION_INTERNAL_ERROR":
+            return _internal_validation_failure(error.code, ExitStatus.FAIL)
+        _write_internal_json(
+            {
+                "error_code": "RESEARCH_SNAPSHOT_INVALID",
+                "message": (
+                    "paper-curation research snapshot preparation was refused"
+                ),
+                "ok": False,
+            }
+        )
+        return ExitStatus.FAIL
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError):
+        _write_internal_json(
+            {
+                "error_code": "RESEARCH_SNAPSHOT_INVALID",
+                "message": "paper-curation research snapshot preparation was refused",
+                "ok": False,
+            }
+        )
+        return ExitStatus.FAIL
+    digest = sha256_hex(snapshot_bytes)
+    _write_internal_json(
+        {
+            "ok": True,
+            "snapshot_artifact_id": f"PCRS-{digest[7:]}",
+            "snapshot_base64": base64.b64encode(snapshot_bytes).decode("ascii"),
+            "snapshot_content_hash": digest,
+            "seed_artifacts": seed_artifacts,
+            "supporting_artifacts": supporting_artifacts,
+        }
+    )
+    return ExitStatus.PASS
+
+
+def _installed_evolution_driver(
+    *,
+    run_spec: Mapping[str, Any],
+    evaluator_bundle: Mapping[str, Any],
+    resolved_materials: Mapping[str, bytes],
+    evaluator_materials: Mapping[str, bytes],
+    seed_genomes: list[Mapping[str, Any]],
+    execute_candidate: object,
+    evaluate_literature: object,
+    evaluate_hidden: object,
+    resume_state: Mapping[str, Any],
+    admit_candidate: object | None = None,
+    generation_limit: int | None = None,
+    forbidden_material_tokens: tuple[str, ...] = (),
+    forbidden_material_hashes: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Run the installed provider-neutral native/Shinka coordinator."""
+    return drive_native_evolution(
+        run_spec=run_spec,
+        evaluator_bundle=evaluator_bundle,
+        resolved_materials=resolved_materials,
+        evaluator_materials=evaluator_materials,
+        seed_genomes=seed_genomes,
+        execute_candidate=execute_candidate,
+        evaluate_literature=evaluate_literature,
+        evaluate_hidden=evaluate_hidden,
+        admit_candidate=admit_candidate,
+        generation_limit=generation_limit,
+        resume_state=resume_state,
+        forbidden_material_tokens=forbidden_material_tokens,
+        forbidden_material_hashes=forbidden_material_hashes,
+    )
+
+
+def cmd_execute_qualified_evolution_run_stdin(
+    _args: argparse.Namespace,
+) -> ExitStatus:
+    """Reopen a persisted run through T05 and report missing execution ports."""
+    try:
+        payload = _read_internal_json_object(
+            allow_arbitrary_integers=True,
+            max_bytes=_INTERNAL_QUALIFIED_RUN_INPUT_MAX_BYTES,
+            too_large_code="QUALIFIED_RUN_INPUT_TOO_LARGE",
+        )
+    except _InternalJsonInputError as error:
+        return _internal_validation_failure(error.code, ExitStatus.FAIL)
+
+    try:
+        if set(payload) != _QUALIFIED_RUN_REQUEST_FIELDS:
+            raise ValueError("qualified evolution-run request has an invalid shape")
+        authentication = payload["authenticated_execution_context"]
+        binding = payload["qualified_binding"]
+        if (
+            not isinstance(authentication, dict)
+            or not isinstance(binding, dict)
+            or payload["generation_limit"] != 1
+            or authentication.get("workspace_id") != binding.get("workspace_id")
+            or (
+                payload["resume_state"] is not None
+                and type(payload["resume_state"]) is not dict
+            )
+        ):
+            raise ValueError("qualified evolution-run authority is not an object")
+        run_spec_bytes = _bounded_canonical_base64(
+            payload["run_spec_base64"], "run_spec_base64"
+        )
+        evaluator_bundle_bytes = _bounded_canonical_base64(
+            payload["evaluator_bundle_base64"], "evaluator_bundle_base64"
+        )
+        holdout_manifest_bytes = _bounded_canonical_base64(
+            payload["holdout_manifest_base64"], "holdout_manifest_base64"
+        )
+        run_spec = load_qualified_run_spec(
+            raw_bytes=run_spec_bytes,
+            expected_content_hash=binding["run_spec_content_hash"],
+            expected_run_id=payload["persisted_run_id"],
+            expected_spec_hash=binding["spec_hash"],
+        )
+        evaluator_bundle = load_evaluator_bundle(
+            raw_bytes=evaluator_bundle_bytes,
+            expected_content_hash=binding["evaluator_bundle_content_hash"],
+            expected_evaluator_id=binding["evaluator_bundle_id"],
+        )
+        holdout_manifest = load_holdout_manifest(
+            raw_bytes=holdout_manifest_bytes,
+            expected_content_hash=binding["holdout_manifest_content_hash"],
+            expected_holdout_id=binding["holdout_manifest_id"],
+        )
+        if (
+            run_spec["spec_hash"] != binding["spec_hash"]
+            or run_spec["evaluator_bundle_id"] != binding["evaluator_bundle_id"]
+            or run_spec["holdout_manifest_id"] != binding["holdout_manifest_id"]
+            or run_spec["resolved_refs"]["evaluator_bundle"]["content_hash"]
+            != binding["evaluator_bundle_content_hash"]
+            or run_spec["resolved_refs"]["holdout_manifest"]["content_hash"]
+            != binding["holdout_manifest_content_hash"]
+            or evaluator_bundle["holdout_manifest_id"]
+            != holdout_manifest["holdout_id"]
+        ):
+            raise ValueError("qualified local port inputs are not closed")
+        local_ports = create_installed_local_run_ports(
+            evolution_run_id=run_spec["evolution_run_id"],
+            spec_hash=run_spec["spec_hash"],
+            workspace_id=authentication["workspace_id"],
+            evaluator_bundle=evaluator_bundle,
+            holdout_manifest=holdout_manifest,
+            holdout_manifest_bytes=holdout_manifest_bytes,
+            holdout_manifest_content_hash=binding[
+                "holdout_manifest_content_hash"
+            ],
+        )
+        if local_ports.generation_limit not in (None, payload["generation_limit"]):
+            raise LocalPortConfigurationError(
+                "local generation limit conflicts with the one-generation transport"
+            )
+        result = execute_qualified_run(
+            persisted_run_id=payload["persisted_run_id"],
+            authenticated_execution_context=authentication,
+            qualified_binding=binding,
+            run_spec_bytes=run_spec_bytes,
+            evaluator_bundle_bytes=evaluator_bundle_bytes,
+            holdout_manifest_bytes=holdout_manifest_bytes,
+            resolved_materials=_decode_resolved_materials(
+                payload["resolved_materials"]
+            ),
+            seed_artifacts=_decode_seed_artifacts(payload["seed_artifacts"]),
+            drive_run=_installed_evolution_driver,
+            execute_candidate_container=local_ports.execute_candidate_container,
+            evaluate_public_operation=local_ports.evaluate_public,
+            public_evaluator_materials=local_ports.public_evaluator_materials,
+            evaluate_hidden_operation=local_ports.evaluate_hidden,
+            admit_candidate=local_ports.admit_candidate,
+            generation_limit=payload["generation_limit"],
+            resume_state=(
+                payload["resume_state"]
+                if type(payload["resume_state"]) is dict
+                else None
+            ),
+        )
+    except LocalPortConfigurationError:
+        _write_internal_json(
+            {
+                "error_code": "RUN_EXECUTOR_UNAVAILABLE",
+                "message": "run-scoped local execution prerequisites are unavailable",
+                "ok": False,
+            }
+        )
+        return ExitStatus.BLOCKED
+    except AdapterGateError as error:
+        _write_internal_json(
+            {
+                "error_code": error.code,
+                "message": "qualified evolution-run execution was refused",
+                "ok": False,
+            }
+        )
+        return (
+            ExitStatus.BLOCKED
+            if error.code == "RUN_EXECUTOR_UNAVAILABLE"
+            else ExitStatus.FAIL
+        )
+    except (HoldoutResolutionRefused, KeyError, TypeError, ValueError):
+        _write_internal_json(
+            {
+                "error_code": "RUN_BINDING_INVALID",
+                "message": "qualified evolution-run input is invalid",
+                "ok": False,
+            }
+        )
+        return ExitStatus.FAIL
+
+    _write_internal_json({"ok": True, "result": result})
+    return (
+        ExitStatus.PASS
+        if result.get("status") == "COMPLETED"
+        else ExitStatus.BLOCKED
+    )
+
+
+def cmd_evolve_alpha_check(args: argparse.Namespace) -> ExitStatus:
+    """Observe EVOLVE invariants over one ephemeral UTF-8 JSON invocation."""
+    path = Path(args.input_path)
+    try:
+        invocation = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except (OSError, ValueError) as exc:
+        _emit(
+            {
+                "outcome": str(ExitStatus.FAIL),
+                "error": f"cannot read alpha-check invocation {path}: {exc}",
+            },
+            as_json=True,
+        )
+        return ExitStatus.FAIL
+
+    try:
+        observation = alpha_check(invocation)
+    except AlphaInvocationError as exc:
+        _emit(
+            {"outcome": str(ExitStatus.FAIL), "error": str(exc)},
+            as_json=True,
+        )
+        return ExitStatus.FAIL
+
+    # Producing an observation is the CLI success condition.  Individual checks
+    # truthfully remain BLOCKED or UNASSESSED without changing the process exit.
+    _emit(observation, as_json=True)
+    return ExitStatus.PASS
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="efoundry",
@@ -478,6 +1355,10 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("corpus_root", help="corpus directory (read-only)")
     build.add_argument("db_path", help="index database path to write")
     build.add_argument(
+        "--public-corpus-policy",
+        help="authority policy that explicitly classifies the admitted corpus as public",
+    )
+    build.add_argument(
         "--rebuild",
         action="store_true",
         help="rebuild even when the recorded corpus snapshot is unchanged",
@@ -487,6 +1368,11 @@ def build_parser() -> argparse.ArgumentParser:
     query = retrieve_sub.add_parser("query", help="query the lexical index")
     query.add_argument("db_path", help="index database path")
     query.add_argument("--expression", help="FTS5 MATCH expression (lexical lane)")
+    query.add_argument(
+        "--metadata-only",
+        action="store_true",
+        help="read the immutable index snapshot metadata without executing a query",
+    )
     query.add_argument(
         "--lane",
         choices=retrieval_lanes.CANONICAL_LANES,
@@ -530,6 +1416,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--finished-at", default="", help="caller-supplied RFC 3339 end time"
     )
     query.set_defaults(handler=cmd_retrieve_query)
+
+    evolve = sub.add_parser("evolve", help="EVOLVE runtime observations")
+    evolve_sub = evolve.add_subparsers(dest="evolve_command", required=True)
+    alpha = evolve_sub.add_parser(
+        "alpha-check",
+        help="compose existing EVOLVE invariant checks over an ephemeral JSON input",
+    )
+    alpha.add_argument("input_path", help="UTF-8 JSON invocation file")
+    alpha.set_defaults(handler=cmd_evolve_alpha_check)
 
     return parser
 

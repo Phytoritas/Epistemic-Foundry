@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from ..contracts import validate_artifact
-from ..domain.hashing import hash_excluding
+from ..domain.evolution_hashing import hash_excluding
 from ..domain.ids import new_id
 from ..domain.time import utc_now_iso
 
@@ -76,6 +76,8 @@ def build_evolution_checkpoint(
     evaluator_bundle_hash: str,
     budget_state_id: str,
     sequential_testing_ledger_id: str,
+    external_backend_state_artifact_id: str | None = None,
+    external_backend_state_hash: str | None = None,
     checkpoint_id: str | None = None,
     created_at: str | None = None,
 ) -> dict[str, Any]:
@@ -104,6 +106,17 @@ def build_evolution_checkpoint(
             f"checkpoint for run {evolution_run_id} generation {generation} is missing {gaps}; "
             "resuming from a partial capture produces a configuration that never existed"
         )
+    if (external_backend_state_artifact_id is None) != (
+        external_backend_state_hash is None
+    ):
+        raise CheckpointIncomplete(
+            "external backend state artifact ID and hash must be captured together"
+        )
+    if external_backend_state_artifact_id is not None:
+        payload["external_backend_state_artifact_id"] = (
+            external_backend_state_artifact_id
+        )
+        payload["external_backend_state_hash"] = external_backend_state_hash
     payload["checkpoint_hash"] = hash_excluding(payload, "checkpoint_hash")
     validate_artifact("evolution-checkpoint", payload)
     return payload

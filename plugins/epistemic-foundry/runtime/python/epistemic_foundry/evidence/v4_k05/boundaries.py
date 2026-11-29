@@ -835,7 +835,7 @@ def seal_holdout_boundary(
     partition: Mapping[str, Any],
     evaluator_id: str,
     split_strategy: str,
-    acl_policy_hash: str,
+    holdout_read_principal_ids: Sequence[str],
     log_redaction_policy: str,
     cache_isolation_policy: str,
     sealed_at: str,
@@ -899,7 +899,7 @@ def seal_holdout_boundary(
                 record.get("adversarial_partition_handles") or []
             ),
             content_hashes=content_hashes,
-            acl_policy_hash=acl_policy_hash,
+            holdout_read_principal_ids=holdout_read_principal_ids,
             log_redaction_policy=log_redaction_policy,
             cache_isolation_policy=cache_isolation_policy,
             holdout_id=holdout_id,

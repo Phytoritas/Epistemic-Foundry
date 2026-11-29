@@ -57,6 +57,52 @@
       "type": "string",
       "minLength": 1
     },
+    "bridge_protocol": {
+      "const": "foundry-shinka-bridge-v1"
+    },
+    "runtime_artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "python_executable_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "compatibility_runner_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "wheel_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "wheel_inventory_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "dependency_lock_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "source_inventory_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "compatibility_patch_inventory_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "python_executable_digest",
+        "compatibility_runner_digest",
+        "wheel_digest",
+        "wheel_inventory_digest",
+        "dependency_lock_digest",
+        "source_inventory_digest",
+        "compatibility_patch_inventory_digest"
+      ]
+    },
     "manifest_hash": {
       "type": "string",
       "minLength": 1,

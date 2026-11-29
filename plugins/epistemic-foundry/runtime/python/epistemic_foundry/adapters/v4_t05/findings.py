@@ -13,10 +13,14 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from ...domain.hashing import hash_excluding
+from ...domain.evolution_hashing import hash_excluding
 
 #: Every way this package refuses, and why that refusal exists.
 FINDING_CODES: dict[str, str] = {
+    "ARTIFACT_BYTES_UNBOUND": (
+        "resolved qualified-run bytes do not match the D03 exact-byte hash, "
+        "canonical schema, inner self-hash, or qualified logical identity"
+    ),
     "BACKEND_AUTHORITY_LEAK": (
         "an imported backend field was bound onto a Foundry authority surface; "
         "another engine's bookkeeping would become a promotion or evaluator "
@@ -38,9 +42,9 @@ FINDING_CODES: dict[str, str] = {
         "nothing ties the backend's permission to run to a checked profile"
     ),
     "EXECUTOR_UNPROJECTED": (
-        "an executor was requested for a command the sealed tool surface does "
-        "not project; registering it would make the adapter advertise a CLI or "
-        "MCP operation that the host surface cannot route"
+        "an executor was requested for a command no sealed runtime surface "
+        "exposes; registering it would make the adapter advertise a CLI or MCP "
+        "operation that the host cannot route"
     ),
     "IMPORT_COUNTS_UNRECONCILED": (
         "an imported run's candidate identities do not account for one another "
@@ -51,6 +55,18 @@ FINDING_CODES: dict[str, str] = {
         "an input is not the shape this package requires, and continuing would "
         "produce a record it never actually validated"
     ),
+    "RUN_BINDING_INVALID": (
+        "the requested execution does not resolve to one immutable qualified run "
+        "identity, so candidate execution cannot start"
+    ),
+    "RUN_EXECUTOR_UNAVAILABLE": (
+        "no provider-neutral evolution driver or required S05/Q05 runtime port is "
+        "bound, so the qualified run cannot execute"
+    ),
+    "RUN_RESULT_INVALID": (
+        "the evolution driver returned a result that is not finite detached JSON or "
+        "is not bound to the qualified run identity"
+    ),
     "QUALIFICATION_STATUS_UNDECLARED": (
         "the qualification verdict is not one the canonical schema declares, so "
         "downstream readers would have to guess how strong the verdict is"
@@ -60,9 +76,9 @@ FINDING_CODES: dict[str, str] = {
         "record that was sealed and its contents are not evidence of anything"
     ),
     "SURFACE_UNREADABLE": (
-        "the sealed evolution tool surface could not be read as the declaration "
-        "this package requires, so the projected command set is unknown and no "
-        "executor registration can be shown to be honest"
+        "the sealed evolution command surface could not be read as the "
+        "declaration this package requires, so the available command set is "
+        "unknown and no executor registration can be shown to be honest"
     ),
 }
 

@@ -1,16 +1,18 @@
 """Tool-surface honesty for the evolution adapter.
 
-G05 sealed the binding between the evolution skills and the CLI the host
-actually projects, and its declaration records the answer this package needs:
-the evolution commands the specification *proposes* are, with a small handful
-of exceptions, not projected by the tool surface at all.  T05 does not get to
-disagree with that finding by shipping executors for them.
+G05 sealed the binding between the evolution skills and the command surfaces
+the host actually exposes. Its declaration records the answer this package
+needs: most evolution commands the specification *proposes* are unavailable;
+the narrow installed ``evolve setup`` and ``evolve run`` paths are declared
+separately from the MCP projection. T05 does not get to disagree with that finding by shipping
+executors for unavailable commands.
 
 So the descriptor table is derived by reading the G05 declaration rather than
-by listing commands here.  A command is registrable only where the surface
-already projects it; everything the specification proposes but the surface
-does not project is carried forward by name, so the qualification record says
-out loud which parts of the evolution CLI have no executor and why.
+by listing commands here.  A command is registrable only where the generic
+surface projects it and G05 does not reserve it for the installed runtime;
+everything the specification proposes but the surface does not project is
+carried forward by name, so the qualification record says out loud which parts
+of the evolution CLI have no executor and why.
 
 Nothing here executes a command.  The table describes what an executor could
 legally be bound to, and the registration gate refuses the rest.
@@ -37,7 +39,12 @@ EVOLUTION_SURFACE_PATH = (
 
 #: The declaration fields this package reads.  Named here so a surface that
 #: drops one is refused rather than silently projecting an empty command set.
-SURFACE_FIELDS: tuple[str, ...] = ("surface_id", "surface_version", "skills")
+SURFACE_FIELDS: tuple[str, ...] = (
+    "surface_id",
+    "surface_version",
+    "runtime_commands",
+    "skills",
+)
 SKILL_FIELDS: tuple[str, ...] = (
     "skill_id",
     "proposed_commands",
@@ -106,14 +113,46 @@ def _skill_commands(skill: object, position: int) -> tuple[str, list[str], list[
     return skill_id, lists[0], lists[1]
 
 
+def _runtime_commands(document: Mapping[str, Any]) -> set[str]:
+    value = document["runtime_commands"]
+    if not isinstance(value, list):
+        _fail(
+            "SURFACE_UNREADABLE",
+            "runtime_commands is not an array",
+            {"path": EVOLUTION_SURFACE_PATH},
+        )
+    commands: list[str] = []
+    for position, candidate in enumerate(value):
+        entry = require_mapping(candidate, f"runtime_commands[{position}]")
+        if "command" not in entry:
+            _fail(
+                "SURFACE_UNREADABLE",
+                f"runtime_commands[{position}] has no command",
+                {"path": EVOLUTION_SURFACE_PATH, "position": position},
+            )
+        commands.append(
+            require_identifier(
+                entry["command"], f"runtime_commands[{position}].command"
+            )
+        )
+    if len(set(commands)) != len(commands):
+        _fail(
+            "SURFACE_UNREADABLE",
+            "runtime_commands contains a duplicate command",
+            {"path": EVOLUTION_SURFACE_PATH},
+        )
+    return set(commands)
+
+
 def command_projection() -> dict[str, Any]:
     """Split the declared evolution CLI into projected and unprojected halves.
 
     ``proposed_unavailable_commands`` is the G05 finding restated from the
-    declaration itself: a command the specification proposes and the tool
-    surface does not project.  It is the set no executor may be bound to.
+    declaration itself: a command the specification proposes and no declared
+    runtime surface exposes. It is the set no executor may be bound to.
     """
     document = load_evolution_surface()
+    runtime_commands = _runtime_commands(document)
     owners: dict[str, set[str]] = {}
     proposed: set[str] = set()
     available: set[str] = set()
@@ -129,12 +168,23 @@ def command_projection() -> dict[str, Any]:
             "the surface declaration names no command at all",
             {"path": EVOLUTION_SURFACE_PATH},
         )
+    undeclared_runtime = sorted(runtime_commands - available)
+    if undeclared_runtime:
+        _fail(
+            "SURFACE_UNREADABLE",
+            "runtime_commands names commands absent from the skill surface",
+            {
+                "path": EVOLUTION_SURFACE_PATH,
+                "undeclared_runtime_commands": undeclared_runtime,
+            },
+        )
     return {
         "surface_id": require_identifier(document["surface_id"], "surface_id"),
         "surface_version": require_identifier(
             document["surface_version"], "surface_version"
         ),
         "available_commands": sorted(available),
+        "runtime_commands": sorted(runtime_commands),
         "proposed_commands": sorted(proposed),
         "proposed_unavailable_commands": sorted(proposed - available),
         "owning_skill_ids": {
@@ -147,8 +197,9 @@ def tool_descriptors() -> tuple[dict[str, Any], ...]:
     """The adapter's descriptor table for the evolution operations.
 
     One row per declared command, each saying which skill owns it and whether
-    the tool surface projects it.  A row with ``projected`` false is a command
-    this adapter describes and refuses to execute.
+    a declared runtime surface exposes it. The legacy ``projected`` field name
+    is retained for this package contract; false still means this adapter must
+    refuse execution.
     """
     projection = command_projection()
     available = set(projection["available_commands"])
@@ -163,17 +214,23 @@ def tool_descriptors() -> tuple[dict[str, Any], ...]:
 
 
 def registrable_commands() -> tuple[str, ...]:
-    """Commands an executor may legally be bound to."""
-    return tuple(command_projection()["available_commands"])
+    """Generic commands an executor may legally be bound to."""
+    projection = command_projection()
+    runtime_commands = set(projection["runtime_commands"])
+    return tuple(
+        command
+        for command in projection["available_commands"]
+        if command not in runtime_commands
+    )
 
 
 def build_executor_registry(
     *, registry_id: str, executors: Mapping[str, str]
 ) -> dict[str, Any]:
-    """Bind executors to commands, refusing every unprojected one.
+    """Bind executors to commands, refusing every unavailable one.
 
     The refusal is on the whole request rather than per command: a registry
-    that silently dropped the unprojected half would still report success
+    that silently dropped the unavailable half would still report success
     while the caller believed those commands had executors.
     """
     identifier = require_identifier(registry_id, "registry_id")
@@ -185,14 +242,16 @@ def build_executor_registry(
         for command, executor in requested.items()
     }
     projection = command_projection()
-    projected = set(projection["available_commands"])
+    projected = set(projection["available_commands"]) - set(
+        projection["runtime_commands"]
+    )
     unprojected = sorted(set(bindings) - projected)
     if unprojected:
         _fail(
             "EXECUTOR_UNPROJECTED",
-            "the tool surface does not project these commands",
+            "the declared runtime surfaces do not expose these commands",
             {
-                "projected": projection["available_commands"],
+                "projected": sorted(projected),
                 "unprojected": unprojected,
             },
         )

@@ -27,7 +27,9 @@ none of them can make alone:
   hold: a run that cannot account for its population is refused at import, and a
   run that can is still never authority.
 
-Nothing here runs ShinkaEvolve.  Every function returns a record or refuses.
+The sibling ``shinka_bridge`` module owns execution of a separately isolated,
+exactly pinned compatibility wheel.  This module remains the qualification and
+non-authority boundary; none of its record builders starts the backend.
 """
 
 from __future__ import annotations
@@ -187,9 +189,9 @@ def qualify_backend_adapter(
     re-derive its own hash, or that names a different sandbox profile than the
     manifest pins, leaves the executor unbound.
 
-    The proposed-but-unprojected evolution commands are carried into the record
-    from the sealed tool surface, so the qualification states which parts of the
-    proposed CLI it does not and cannot serve.
+    The proposed-but-unavailable evolution commands are carried into the record
+    from the sealed command surface, so the qualification states which parts of
+    the proposed CLI it does not and cannot serve.
     """
     pinned = assert_backend_pinned(manifest)
     declared_statuses = qualification_statuses()
