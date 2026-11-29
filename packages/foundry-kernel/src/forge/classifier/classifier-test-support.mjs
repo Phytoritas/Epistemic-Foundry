@@ -38,7 +38,8 @@ export const classificationInput = ({
 });
 
 export const createClassifierFixture = (t, options = {}) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ef-f01-"));
+  // CI hosts can expose their temporary directory through an OS alias.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ef-f01-")));
   const stateStore = openSQLiteStateStore(path.join(root, "foundry.db"));
   const artifactStore = openContentAddressedArtifactStore(path.join(root, "artifacts"));
   const ledger = createNoeticLedger({ artifactStore, stateStore });
